@@ -136,18 +136,24 @@ numbers, marked as such.
   stock-clock goal, and smooth pacing becomes a real option (SA-nx's case).
 - **Speech and movie streaming** from a CHD at the same time as level loads: watch the disc worker.
 
-## Open decisions for the owner
+## Decisions (the owner, 2026-12-20)
 
-1. **Frame pacing**: if the game runs at 30 fps in play, offer SA-nx's "smooth" pacing as a menu
-   choice (`PORT_PACING_CHOICE ON`) or keep low latency only? Recommendation: decide from the PC
-   boot test's frame counts, then from how both look on the console.
-2. **Translucency**: start with per triangle and no menu row (`PORT_TRANSLUCENCY_ROW OFF`), and add
-   the row only if a capture shows per-pixel sorting matters? Recommendation: yes.
-3. **First-run CPU clock**: the base's goal is stock. Start test builds at stock (0) so every log
-   measures the goal, with the menu's rows for testing above it? Recommendation: stock for test
-   builds; the release default decided from the benchmark.
-4. **Stick defaults**: the base's 20% radial dead zone, round gate. Keep?
-5. **Vibration**: the game supports the Puru Puru pack; dream-recomp has no vibration device.
-   Leave it as a known issue for now, or plan Maple vibration to HD rumble as a base feature?
-6. (Settled 2026-12-20: the PC loop is Claude's, the owner's OK covers building and running
-   dream-recomp this session.)
+1. **Frame rate and pacing**: the owner would like a 60 fps option if it works properly, and
+   asked about LSFG frame generation as in Chansey's base. Not decided until the PC runs measure
+   the real frame rate. Options then: SA-nx's smooth pacing for a 30 fps game; a true 60 fps mode
+   only if the game's timing allows it (to study, a player option, never a default); frame
+   generation (LSFG needs the player's own copy of its shaders; Chansey's base keeps it a player
+   choice and not exact).
+2. **Translucency**: accurate (per pixel) to start, and the menu row always
+   (`PORT_TRANSLUCENCY_ROW ON`). Its GPU cost at stock is measured on the console.
+3. **Clocks**: a fresh install starts at stock (`PORT_FIRST_RUN_CPU_MHZ 0`). The owner tests at
+   stock and also tries the menu's clock rows, which is theirs to choose; every log records the
+   real clocks.
+4. **Stick**: SA-nx 0.6.0's, no dead zone and a square gate (`PORT_STICK_DEADZONE 0`,
+   `PORT_STICK_SQUARE ON`), and the base's default should become the same
+   (`docs/base-candidates.md`).
+5. **Vibration**: the standard controller has no rumble of its own; the Puru Puru pack was a
+   separate add-on in the controller's second slot, and the game supports it. Not an issue: an
+   add-on the original needed. Planned here as a base feature: a Maple vibration device in the
+   controller's second slot that drives the Switch's HD rumble, with a controls-menu row to turn
+   it off. Built after the PC boot loop; it goes to the base if it works.

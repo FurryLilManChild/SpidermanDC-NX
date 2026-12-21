@@ -17,7 +17,8 @@ set(PORT_VERSION "0.1.0")
 # The CPU clock a fresh install starts at, in MHz (0: the system's own 1020). Written to the
 # options file only when none exists. 1224 is the smallest step above stock and what every
 # released Dreamcast port so far defaulted to; settle it from this game's own Switch logs.
-set(PORT_FIRST_RUN_CPU_MHZ 1224)
+# Spider-Man: stock for a fresh install, the goal (the owner, 2026-12-20); the menu raises it.
+set(PORT_FIRST_RUN_CPU_MHZ 0)
 
 # Frame pacing, a per-game decision:
 #   OFF  low latency only: every frame drawn is shown. The rule for 60 fps games (CTDC-nx,
@@ -30,15 +31,18 @@ set(PORT_PACING_CHOICE OFF)
 #   OFF  per triangle everywhere, no menu row (CT2-nx).
 #   ON   a TRANSLUCENCY row (accurate per pixel, per triangle, per strip); the menu's mode applies
 #        in play. Offer it when per-pixel sorting visibly matters (SA-nx: Sonic's eyes).
-set(PORT_TRANSLUCENCY_ROW OFF)
+# Spider-Man: the row always, accurate per pixel the starting mode (the owner, 2026-12-20).
+set(PORT_TRANSLUCENCY_ROW ON)
 
 # The stick for a player with no bindings file yet (both change in CONTROLS and are saved there).
 # The dead zone is radial, one circle for both axes (patch 0045, SA-nx test2.2), in percent.
 # 20 is what CT2-nx and CTDC-nx shipped (then per axis); SA-nx 0.6.0 chose 0, the Dreamcast's
 # own feel. Square stretches the round stick to a square gate so full diagonals reach the
 # corners (SA-nx 0.6.0: ON); OFF is a plain round stick.
-set(PORT_STICK_DEADZONE 20)
-set(PORT_STICK_SQUARE OFF)
+# Spider-Man: SA-nx 0.6.0's stick, no dead zone and a square gate (the owner, 2026-12-20, who
+# wants this as the base's default too: docs/base-candidates.md).
+set(PORT_STICK_DEADZONE 0)
+set(PORT_STICK_SQUARE ON)
 
 # The game's own launcher arguments, appended after the common ones. Typical:
 #   --idle-skip <empty fn>:<return>,<return>   the game's wait loop (docs/optimization-guide.md)
@@ -52,5 +56,7 @@ set(PORT_O2_UNITS ON)
 
 # How many parts the generated C++ is split into. Aim for about 5 MB of C++ per part on the
 # Switch build (the cloud's 7 GB ran out at 16 MB a part); the PC can take bigger ones.
-set(PORT_PARTS_SWITCH 32)
-set(PORT_PARTS_PC 16)
+# Spider-Man's code is about 2.6 times Crazy Taxi 2's (176 MB of C++ in 32 parts): more parts
+# keep each near the 5 MB the Switch build wants (a first guess; the first translation tells).
+set(PORT_PARTS_SWITCH 80)
+set(PORT_PARTS_PC 40)

@@ -174,12 +174,74 @@ function Apply-Patches {
     [IO.File]::WriteAllText($stamp, $want)
 }
 
-# Parallel compile jobs: one per logical core, but no more than one per 3 GB of RAM, since each
-# 10 MB piece of translated game code needs a few GB to compile.
+# Memory the owner's PC keeps for itself while a build or run goes on (SpidermanDC-nx,
+# 2026-12-20: three compiles of 5 MB game units on a PC with 9.7 GB visible filled its memory,
+# Windows paged, and the mouse barely moved). Every number here is in MB.
+$script:ReserveMb   = 3072   # never planned for the build: Windows, the owner's apps, this shell
+$script:PerJobMb    = 3072   # one MSVC or GCC compile of a ~5 MB translated unit, at its peak
+$script:StartMinMb  = 2048   # a build or run does not start with less available than this
+$script:GuardMinMb  = 1024   # below this for 10 s, the memory guard stops our own process tree
+
+function Get-AvailableMb {
+    return [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB)
+}
+
+# Parallel compile jobs: what the memory free right now allows once the reserve is kept, one job
+# per 3 GB, and never more than a quarter of the logical cores (the owner keeps using the PC).
+# Total RAM is not the measure: on 2026-12-20 it gave 3 jobs with 2.8 GB actually free.
 function Get-BuildJobs {
     $cores = [Environment]::ProcessorCount
-    $ramGb = [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
-    return [math]::Max(1, [math]::Min($cores, [math]::Floor($ramGb / 3)))
+    $avail = Get-AvailableMb
+    $byRam = [math]::Floor(($avail - $script:ReserveMb) / $script:PerJobMb)
+    $jobs = [math]::Max(1, [math]::Min([math]::Max(1, [math]::Floor($cores / 4)), $byRam))
+    Write-Host ("Memory available {0:N0} MB, reserve {1:N0} MB: {2} job(s)" -f $avail, $script:ReserveMb, $jobs)
+    return $jobs
+}
+
+# One heavy thing at a time (a build or a game run): a lock file with the owner process id. A lock
+# whose process is gone is stale and taken over.
+$script:HeavyLock = Join-Path $Root 'out\heavy.lock'
+function Enter-Heavy([string]$What) {
+    New-Item -ItemType Directory -Force -Path (Split-Path $script:HeavyLock) | Out-Null
+    if (Test-Path $script:HeavyLock) {
+        $l = (Get-Content $script:HeavyLock -ErrorAction SilentlyContinue | Select-Object -First 1) -split ' ', 2
+        if ($l[0] -match '^\d+$' -and (Get-Process -Id ([int]$l[0]) -ErrorAction SilentlyContinue)) {
+            throw "Another build or run is going on ($($l[1]), process $($l[0])). One at a time: wait for it, or stop it with tools\win\stop_pc_work.ps1."
+        }
+    }
+    $avail = Get-AvailableMb
+    if ($avail -lt $script:StartMinMb) {
+        throw ("Only {0:N0} MB of memory available (at least {1:N0} MB needed to start without slowing the PC). Close something, or try again later." -f $avail, $script:StartMinMb)
+    }
+    Set-Content -Path $script:HeavyLock -Value "$PID $What" -Encoding ascii
+}
+function Exit-Heavy {
+    if (Test-Path $script:HeavyLock) {
+        $l = (Get-Content $script:HeavyLock -ErrorAction SilentlyContinue | Select-Object -First 1) -split ' ', 2
+        if ($l[0] -eq "$PID") { Remove-Item $script:HeavyLock -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# Below-normal priority for a process we start: the owner's mouse, windows and apps come first.
+# Windows gives child processes a below-normal parent's class, so ninja's compilers get it too.
+function Set-Polite($Proc) {
+    try { $Proc.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch {}
+}
+
+# The memory guard, called every few seconds while one of our processes runs: true once available
+# memory has stayed under the floor for two checks in a row (10 s). The caller then stops only its
+# own process tree (taskkill /T on its own process id) and says why; ninja resumes next time.
+$script:GuardLow = 0
+function Test-MemoryGuard {
+    if ((Get-AvailableMb) -lt $script:GuardMinMb) { $script:GuardLow += 1 } else { $script:GuardLow = 0 }
+    return ($script:GuardLow -ge 2)
+}
+function Stop-OwnTree($Proc, [string]$LogName) {
+    $avail = Get-AvailableMb
+    & taskkill.exe /PID $Proc.Id /T /F 2>&1 | Out-Null
+    $msg = "stopped by the memory guard: {0:N0} MB available (floor {1:N0} MB)" -f $avail, $script:GuardMinMb
+    Write-Host $msg
+    if ($LogName) { Write-Log "$LogName.log" "== $msg" }
 }
 
 # Runs a program with its output going straight to a UTF-8 log, and every few seconds shows the
@@ -192,9 +254,12 @@ function Invoke-Logged([string]$Exe, [string[]]$ArgList, [string]$LogName, [stri
     $p = Start-Process -FilePath $Exe -ArgumentList $quoted -NoNewWindow -PassThru `
         -RedirectStandardOutput $out -RedirectStandardError $err -WorkingDirectory $Root
     $null = $p.Handle  # without this, Windows PowerShell 5.1 loses the exit code
+    Set-Polite $p
     $last = ''
+    $guarded = $false
     while (-not $p.HasExited) {
         Start-Sleep -Seconds 5
+        if (Test-MemoryGuard) { Stop-OwnTree $p $LogName; $guarded = $true; break }
         if (Test-Path $out) {
             # Visual Studio prints thousands of C4702 warnings for each big game unit, so look well back
             # (40 lines showed "1 of 26" for half an hour while 11 units had finished).
@@ -208,7 +273,7 @@ function Invoke-Logged([string]$Exe, [string[]]$ArgList, [string]$LogName, [stri
         }
     }
     $p.WaitForExit()
-    $code = $p.ExitCode
+    $code = if ($guarded) { 99 } else { $p.ExitCode }
     $log = Join-Path $LogDir "$LogName.log"
     foreach ($f in @($out, $err)) {
         if (Test-Path $f) {

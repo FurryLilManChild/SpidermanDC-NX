@@ -23,6 +23,20 @@ and Crazy Taxi 2 (built from `C:\DreamBase-NX`) stays the PC regression check fo
   Nothing drives the console; never try to control its folders. The owner writes no code.
   Instructions for them are numbered steps with copy-paste commands of the form
   `powershell -ExecutionPolicy Bypass -File tools\win\<script>.ps1`.
+- **The PC stays usable while Claude works on it** (the owner, 2026-12-20, after a build at 3
+  jobs froze the mouse; this PC shows 9.7 GB of RAM). Built into `tools\win\common.ps1`, so every
+  build and run gets it:
+  - jobs from the memory **available now**, keeping 3 GB for the owner, 3 GB per job, at most a
+    quarter of the cores (1 job at 2.7 GB available);
+  - builds and game runs at below-normal priority (the compilers inherit it);
+  - a memory guard: under 1 GB available for 10 s, the script stops its own process tree and says
+    so (exit 99; ninja resumes next time); nothing starts with under 2 GB available;
+  - one heavy thing at a time (`out\heavy.lock`); `tools\win\stop_pc_work.ps1` stops it, for
+    the owner any time the PC feels slow.
+  Claude's own habits: never run a second heavy command beside a build or run; during a build,
+  check progress only through the build's log files (no `find`, `du` or `tasklist` over build
+  trees); say before starting a build how long it should take; never pass `-Jobs` above what
+  `Get-BuildJobs` gives without the owner's word.
 - Claude stops and asks only for: decisions that change what a player sees or hears, a push, a
   release, and every Switch test.
 - Logs: Switch in `out\sd\switch\switchlogs`, PC runs in `out\pc_runs\<name>\` (and `out\logs`).

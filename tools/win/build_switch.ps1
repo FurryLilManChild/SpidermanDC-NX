@@ -19,6 +19,8 @@
 param([string]$Game = 'spiderman', [switch]$Release, [switch]$Probe, [int]$Jobs = 0, [switch]$Clean)
 . "$PSScriptRoot\common.ps1"
 Start-Log 'build_switch.log' "build_switch $GameId" | Out-Null
+Enter-Heavy 'build_switch'
+trap { Exit-Heavy; break }
 $DevkitPro = 'C:/devkitPro'
 $Nvk = Join-Path $Root '.deps\nvk-sdk'
 $HostDir = Join-Path $Root 'out\build-host'
@@ -120,3 +122,4 @@ $hash = (Get-FileHash $nro -Algorithm SHA256).Hash.ToLower()
 Write-Log 'build_switch.log' "staged $nro $size bytes sha256 $hash"
 Write-Host ("Built in {0:N0} min: {1} ({2:N0} bytes)" -f $sw.Elapsed.TotalMinutes, $nro, $size)
 Write-Host "SHA-256 $hash"
+Exit-Heavy

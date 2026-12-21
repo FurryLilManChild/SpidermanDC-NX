@@ -29,8 +29,73 @@ entry = 0x8C010000           # the first instruction
 # Addresses discovery does not reach, and regions the program copies and runs elsewhere, both go
 # here. Run the launcher with --suggest-config FILE and it writes them for you.
 [functions]
-# Seeds from boot reports (suggested.toml), each with its evidence. None yet: no boot test run.
-extra = []
+# Call targets the PC run boot1 (2026-12-20, 120 guest s, no presses, black screen) reached
+# untranslated: 65 targets, 120,315 calls, from its suggested.toml. 0x0C05B6F0 alone was 103,552.
+extra = [0x0C04A59A,  # boot1: 1 call
+         0x0C04A5A4,  # boot1: 1 call
+         0x0C05B6F0,  # boot1: 103,552 calls
+         0x0C05B73A,  # boot1: 4 calls
+         0x0C05B7CC,  # boot1: 6 calls
+         0x0C05B7D6,  # boot1: 9 calls
+         0x0C05B812,  # boot1: 13 calls
+         0x0C05B88A,  # boot1: 6 calls
+         0x0C05B91E,  # boot1: 11 calls
+         0x0C05B92E,  # boot1: 63 calls
+         0x0C087770,  # boot1: 5 calls
+         0x0C0877A0,  # boot1: 5 calls
+         0x0C0877E0,  # boot1: 205 calls
+         0x0C087820,  # boot1: 5 calls
+         0x0C089F20,  # boot1: 2 calls
+         0x0C08E640,  # boot1: 31 calls
+         0x0C08E6E8,  # boot1: 10 calls
+         0x0C08EFC0,  # boot1: 18 calls
+         0x0C08F278,  # boot1: 1 call
+         0x0C08F380,  # boot1: 45 calls
+         0x0C08F776,  # boot1: 2 calls
+         0x0C08F8CC,  # boot1: 11 calls
+         0x0C08F9E0,  # boot1: 7 calls
+         0x0C08FC16,  # boot1: 1 call
+         0x0C08FF00,  # boot1: 36 calls
+         0x0C09006A,  # boot1: 1 call
+         0x0C090900,  # boot1: 218 calls
+         0x0C092540,  # boot1: 40 calls
+         0x0C092920,  # boot1: 1 call
+         0x0C092928,  # boot1: 50 calls
+         0x0C093A6C,  # boot1: 1 call
+         0x0C093A98,  # boot1: 69 calls
+         0x0C093B10,  # boot1: 17 calls
+         0x0C093B2A,  # boot1: 2 calls
+         0x0C093B38,  # boot1: 1 call
+         0x0C093B46,  # boot1: 3 calls
+         0x0C093B54,  # boot1: 3 calls
+         0x0C094520,  # boot1: 1 call
+         0x0C0A2AE0,  # boot1: 1 call
+         0x0C0A9FE0,  # boot1: 15 calls
+         0x0C0A9FE6,  # boot1: 8 calls
+         0x0C0AA020,  # boot1: 3 calls
+         0x0C0AB26E,  # boot1: 4 calls
+         0x0C0AB274,  # boot1: 4 calls
+         0x0C0AB2A6,  # boot1: 1 call
+         0x0C0AB2BE,  # boot1: 2 calls
+         0x0C0AB2CA,  # boot1: 4 calls
+         0x0C0AB30A,  # boot1: 1 call
+         0x0C0AB316,  # boot1: 1 call
+         0x0C0ABB16,  # boot1: 1 call
+         0x0C0AC644,  # boot1: 5 calls
+         0x0C0AE5C0,  # boot1: 1 call
+         0x0C0B0A30,  # boot1: 3 calls
+         0x0C0BEE80,  # boot1: 446 calls
+         0x0C0CB060,  # boot1: 1 call
+         0x0C148900,  # boot1: 90 calls
+         0x0C148B4E,  # boot1: 1 call
+         0x0C148C66,  # boot1: 2 calls
+         0x0C148CE6,  # boot1: 5 calls
+         0x0C14BDE0,  # boot1: 37 calls
+         0x0C14F0C0,  # boot1: 5 calls
+         0x0C15D580,  # boot1: 1 call
+         0x0C16CD8C,  # boot1: 1,350 calls
+         0x0C1725E0,  # boot1: 1 call
+         0x0C18AB32]  # boot1: 7,950 calls
 
 # Exception and interrupt stubs the startup copies below the program. VBR = 0x8C000000, as in
 # Crazy Taxi 2 and Zombie Revenge. Evidence (2026-12-20): the three stubs are byte for byte Crazy

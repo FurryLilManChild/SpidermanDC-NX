@@ -25,9 +25,11 @@
 # (tools\read_run.py: how the run ended, speed, untranslated calls, errors).
 param([string]$Name = 'run', [int]$Seconds = 120, [string]$Press = '', [string]$Replay = '',
       [string]$Record = '', [int]$ShotEvery = 15, [int]$Seed = 1, [switch]$FreshCard,
-      [switch]$Sound, [switch]$Profile, [string]$Extra = '', [string]$Game = 'crazytaxi2')
+      [switch]$Sound, [switch]$Profile, [string]$Extra = '', [string]$Game = 'spiderman')
 . "$PSScriptRoot\common.ps1"
 if (-not (Test-Path $GameExe)) { throw 'Not built yet. Run tools\win\build_pc.ps1 first.' }
+Enter-Heavy "run_pc $Name"
+trap { Exit-Heavy; break }
 if ($Name -notmatch '^[A-Za-z0-9_.-]+$') { throw "-Name '$Name': letters, digits, '.', '-' and '_' only" }
 
 $RunDir = Join-Path $Root "out\pc_runs\$Name"
@@ -65,10 +67,13 @@ $err = Join-Path $RunDir 'stderr.tmp'
 $p = Start-Process -FilePath $GameExe -ArgumentList $quoted -PassThru -WorkingDirectory $RunDir `
     -RedirectStandardOutput $out -RedirectStandardError $err
 $null = $p.Handle  # without this, Windows PowerShell 5.1 loses the exit code
+Set-Polite $p
 Write-Host "run $Name started (pid $($p.Id)), up to $Seconds game seconds"
 $limit = (Get-Date).AddSeconds($Seconds * 3 + 120)
 $killed = $false
+$guarded = $false
 while (-not $p.HasExited) {
+    if (Test-MemoryGuard) { Stop-OwnTree $p ''; $guarded = $true; $killed = $true; break }
     if ((Get-Date) -gt $limit) {
         Stop-Process -Id $p.Id -Force
         $killed = $true
@@ -83,7 +88,9 @@ $text = "== run $Name  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  exit $code`r`n
 foreach ($f in @($out, $err)) {
     if (Test-Path $f) { $text += [IO.File]::ReadAllText($f); Remove-Item $f -Force }
 }
-if ($killed) { $text += "`r`n== stopped by run_pc.ps1: still running $($Seconds * 3 + 120) real seconds after the start`r`n" }
+if ($guarded) { $text += "`r`n== stopped by run_pc.ps1's memory guard: under $($script:GuardMinMb) MB available`r`n" }
+elseif ($killed) { $text += "`r`n== stopped by run_pc.ps1: still running $($Seconds * 3 + 120) real seconds after the start`r`n" }
 [IO.File]::WriteAllText($log, $text, (New-Object Text.UTF8Encoding $false))
 
 & python -I (Join-Path $Root 'tools\read_run.py') $RunDir
+Exit-Heavy

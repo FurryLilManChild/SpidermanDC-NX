@@ -8,6 +8,8 @@ param([switch]$Clean, [switch]$Trace, [string]$Game = 'spiderman')
 . "$PSScriptRoot\common.ps1"
 if ($Trace) { Use-TraceBuild }
 Start-Log 'build_pc.log' 'build_pc' | Out-Null
+Enter-Heavy 'build_pc'
+trap { Exit-Heavy; break }
 Enter-DevShell
 
 if (-not (Test-Path (Join-Path $Root "games\$GameId\extracted\fs\1ST_READ.BIN"))) {
@@ -48,3 +50,4 @@ if ($rc -ne 0) { throw "Build failed (exit $rc) after $([int]$sw.Elapsed.TotalMi
 Copy-Item (Join-Path $Sdl3Dir 'lib\x64\SDL3.dll') (Split-Path $GameExe) -Force
 Write-Host ("Built in {0:N0} min: {1}" -f $sw.Elapsed.TotalMinutes, $GameExe)
 Write-Host 'Next: tools\win\boot_test.ps1'
+Exit-Heavy
