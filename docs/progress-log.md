@@ -4,6 +4,25 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-21 (night): where movie time goes (switch-test2 profile)
+
+- The movie stacks (`stacks_movie`, 10,585 samples, symbolized against switch-test2's ELF; scratch
+  scripts prof3/prof4/stk.py): the CRI Sofdec server 0x0C02ABEC (called from 0x0C03CF90, from
+  0x0C03CFC0) is in 64% of all movie stacks even though stacks are cut at 10 frames; most of the
+  rest are deeper Sofdec frames. Real non-Sofdec time: about 6% pacing sleep in `Spg::on_line`,
+  about 2% present, about 1% the YUV converter DMA.
+- Inside the server, a dispatcher (0x0C03369A, through function tables at 0x8C0566BC and
+  0x8C0567A8) runs three modules: 0x0C02F622 (25%, the demuxer: copies through 0x0C0303B4 and
+  memcpy 0x0C19D944), 0x0C02E884 (19%, MPEG-1 video: 0x0C036C34, 0x0C036D98, 0x0C037404), and
+  0x0C02C0E8 (19%, reaches the ADX code at 0x0C041xxx).
+- Why it is slow: CRI's code is many tiny functions and table calls. Function entry (prologue
+  plus `__aarch64_read_tp`) is 9.4% of guest samples in movies against 2.9% in play; the movie
+  workload costs about 18 Switch cycles per guest cycle against about 6 in play.
+- Consequence: a native picture decode alone would gain about 1.2x (the video module is 19%).
+  Movies need the whole Sofdec player native (demux, MPEG-1, ADX), hooked at the game's mwPly
+  calls (banners: mwSfd 2.27, MPV 1.31, SFD 1.31, CRI DCT 1.18). Sofdec plus its calls is the
+  bulk of the 99% busy game thread; with it native the rest is under 15%.
+
 ## 2026-12-21 (evening): switch-test2 read
 
 - **Build**: the profile's module range 0xdf2248000..0xdf7a88000 (92.5 MB) matches switch-test2;
