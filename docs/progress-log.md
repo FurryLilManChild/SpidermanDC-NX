@@ -22,6 +22,11 @@ and the PC run names (`out\pc_runs\<name>\`). The base's own history is in Dream
   Movies need the whole Sofdec player native (demux, MPEG-1, ADX), hooked at the game's mwPly
   calls (banners: mwSfd 2.27, MPV 1.31, SFD 1.31, CRI DCT 1.18). Sofdec plus its calls is the
   bulk of the 99% busy game thread; with it native the rest is under 15%.
+- The game's mwPly calls, from the functions that use each error string (first map, to be
+  checked): mwPlyCreateSofdec in 0x0C029C24, mwPlyStartFname 0x0C02A13C (0x0C02A240 and
+  0x0C02A27A are other Start forms), stop and status near 0x0C02A36E and 0x0C02A3DC, the decode
+  server 0x0C02AB5C and 0x0C02ABEC, the texture server near 0x0C02ADBA, GetTime and pause near
+  0x0C02B278, compose mode 0x0C02B5A2, InitSofdec 0x0C02B66E.
 
 ## 2026-12-21 (evening): switch-test2 read
 
