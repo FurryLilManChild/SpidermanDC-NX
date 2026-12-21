@@ -1,0 +1,150 @@
+diff --git a/render/include/dream/render/input.h b/render/include/dream/render/input.h
+index a13b4e3..cb29631 100644
+--- a/render/include/dream/render/input.h
++++ b/render/include/dream/render/input.h
+@@ -16,6 +16,8 @@
+ #include <string>
+ #include <string_view>
+ 
++#include "dream/render/port_identity.h"
++
+ namespace dream::render {
+ 
+ // The pad's inputs as things a player binds. The stick directions are separate entries because a
+@@ -78,17 +80,19 @@ struct Bindings {
+     DeviceBindings keyboard;
+     DeviceBindings gamepad;
+     // Percent of an axis's travel ignored around the centre. A worn stick steers on its own
+-    // without one, which reads as a physics bug rather than as a hardware fault.
+-    int deadzone_percent = 20;
+-    // Ramp a digital trigger to full over about 150 ms rather than jumping. A keyboard accelerator
+-    // is otherwise fully down or fully up, which for a driving game is most of why a pad matters.
+-    // CTDC-nx: off by default (FurryLilManChild, 2026-11-03). A digital trigger, such as the Switch's ZL and ZR,
+-    // is fully down the moment it is pressed. Still a row in the controls menu for anyone who
+-    // wants it; analogue triggers are never ramped either way.
++    // without one, which reads as a physics bug rather than as a hardware fault. SA-nx 0.6.0: 0,
++    // the Dreamcast's own feel; CONTROLS > DEAD ZONE raises it for a drifting stick.
++    // DreamBase-NX: the default is the port's (PORT_STICK_DEADZONE, 20 unless set).
++    int deadzone_percent = DREAM_PORT_STICK_DEADZONE;
++    // Ramp a digital trigger to full over about 150 ms rather than jumping. Off by default: a
++    // pressed trigger reads fully pressed at once (CTDC-nx, SA-nx). The CONTROLS screen can turn
++    // it on; analogue triggers are never ramped either way.
+     bool trigger_ramp = false;
+     // SA-nx: stretch the round stick so full diagonals reach the corners (x and y both full), as on
+-    // a square-gated stick. Off by default; CONTROLS > STICK SHAPE.
+-    bool stick_square = false;
++    // a square-gated stick, which the Dreamcast pad's stick reads as. On by default (SA-nx 0.6.0);
++    // CONTROLS > STICK SHAPE.
++    // DreamBase-NX: the default is the port's (PORT_STICK_SQUARE, off unless set).
++    bool stick_square = DREAM_PORT_STICK_SQUARE != 0;
+ 
+     static Bindings defaults();
+     std::string to_text() const;
+diff --git a/render/include/dream/render/port_identity.h b/render/include/dream/render/port_identity.h
+index 82689e6..58b3e5d 100644
+--- a/render/include/dream/render/port_identity.h
++++ b/render/include/dream/render/port_identity.h
+@@ -34,3 +34,12 @@
+ #ifndef DREAM_PORT_TRANSLUCENCY_ROW
+ #define DREAM_PORT_TRANSLUCENCY_ROW 0
+ #endif
++// The stick's defaults for a player with no bindings file yet (SA-nx 0.6.0 chose 0 and square).
++// Dead zone in percent of the stick's travel, radial (SA-nx test2.2).
++#ifndef DREAM_PORT_STICK_DEADZONE
++#define DREAM_PORT_STICK_DEADZONE 20
++#endif
++// 1: the round stick is stretched to the square along the same direction (STICK SHAPE row).
++#ifndef DREAM_PORT_STICK_SQUARE
++#define DREAM_PORT_STICK_SQUARE 0
++#endif
+diff --git a/render/src/input.cpp b/render/src/input.cpp
+index 4b7cf4b..44834e1 100644
+--- a/render/src/input.cpp
++++ b/render/src/input.cpp
+@@ -199,7 +199,8 @@ Bindings Bindings::from_text(std::string_view text, std::string* warnings) {
+     };
+     DeviceBindings* current = nullptr;
+     // Version 1 files wrote trigger_ramp = 1 as the old default whenever any control changed, so
+-    // their ramp setting is not a player's choice and is ignored.
++    // their ramp setting is not a player's choice and is ignored. They wrote the old 20% dead zone
++    // the same way, so it is ignored too and the current default (0) applies.
+     int version = 1;
+     std::string line;
+     std::istringstream in{std::string(text)};
+@@ -233,7 +234,9 @@ Bindings Bindings::from_text(std::string_view text, std::string* warnings) {
+                 // Clamped rather than rejected: a nonsensical number should not cost the whole
+                 // file, and a 100% dead zone would mean a stick that never moves.
+                 try {
+-                    out.deadzone_percent = std::clamp(std::stoi(value), 0, 90);
++                    const int pct = std::clamp(std::stoi(value), 0, 90);
++                    if (version >= 2)
++                        out.deadzone_percent = pct;
+                 } catch (...) {
+                     warn("line " + std::to_string(lineno) + ": deadzone is not a number: " + value);
+                 }
+diff --git a/render/tests/test_input.cpp b/render/tests/test_input.cpp
+index 49e91e1..5c16fa3 100644
+--- a/render/tests/test_input.cpp
++++ b/render/tests/test_input.cpp
+@@ -91,7 +91,7 @@ TEST_CASE("a damaged file leaves the game playable") {
+     CHECK(b.keyboard[PadControl::A].text() == "key:Space");       // the good line applied
+     CHECK(b.keyboard[PadControl::B].text() == "key:X");           // the bad one kept its default
+     CHECK(b.keyboard[PadControl::Start].text() == "key:Return");  // absent lines keep theirs
+-    CHECK(b.deadzone_percent == 20);
++    CHECK(b.deadzone_percent == DREAM_PORT_STICK_DEADZONE);  // the port's default
+     CHECK(w.find("banana") != std::string::npos);
+     CHECK(w.find("nonsense") != std::string::npos);
+     CHECK(w.find("notacontrol") != std::string::npos);
+@@ -107,8 +107,8 @@ TEST_CASE("an empty value unbinds deliberately, and survives a round trip") {
+ }
+ 
+ TEST_CASE("a silly dead zone is clamped, not obeyed") {
+-    CHECK(Bindings::from_text("deadzone = 5000\n").deadzone_percent == 90);
+-    CHECK(Bindings::from_text("deadzone = -3\n").deadzone_percent == 0);
++    CHECK(Bindings::from_text("version = 2\ndeadzone = 5000\n").deadzone_percent == 90);
++    CHECK(Bindings::from_text("version = 2\ndeadzone = -3\n").deadzone_percent == 0);
+ }
+ 
+ TEST_CASE("bindings: triggers are full at once unless the player turns the ramp on") {
+@@ -154,10 +154,20 @@ TEST_CASE("stick_axis: square stretches the circle to the corners, axes unchange
+     CHECK(y == doctest::Approx(1.0f));
+ }
+ 
+-TEST_CASE("bindings: stick shape is saved and defaults to round") {
++TEST_CASE("bindings: stick shape is saved and defaults to the port's choice") {
+     using dream::render::Bindings;
+-    CHECK(Bindings::defaults().stick_square == false);
++    CHECK(Bindings::defaults().stick_square == (DREAM_PORT_STICK_SQUARE != 0));
+     Bindings a = Bindings::defaults();
+-    a.stick_square = true;
+-    CHECK(Bindings::from_text(a.to_text()).stick_square == true);
++    a.stick_square = !a.stick_square;
++    CHECK(Bindings::from_text(a.to_text()).stick_square == a.stick_square);
++}
++
++TEST_CASE("bindings: a version 1 file's dead zone is the old default and is ignored") {
++    using dream::render::Bindings;
++    CHECK(Bindings::defaults().deadzone_percent == DREAM_PORT_STICK_DEADZONE);
++    CHECK(Bindings::from_text("deadzone = 33\n").deadzone_percent == DREAM_PORT_STICK_DEADZONE);
++    CHECK(Bindings::from_text("version = 2\ndeadzone = 25\n").deadzone_percent == 25);
++    Bindings a = Bindings::defaults();
++    a.deadzone_percent = 15;
++    CHECK(Bindings::from_text(a.to_text()).deadzone_percent == 15);
+ }
+diff --git a/render/tests/test_input_menu.cpp b/render/tests/test_input_menu.cpp
+index 8017c1c..5f3b6de 100644
+--- a/render/tests/test_input_menu.cpp
++++ b/render/tests/test_input_menu.cpp
+@@ -153,9 +153,9 @@ TEST_CASE("drawing clips and does not care about tiny frames") {
+ TEST_CASE("the stick shape row toggles round and square") {
+     InputMenu m = opened();
+     m.move(-1);  // the row above the first binding
+-    CHECK_FALSE(m.bindings().stick_square);
++    const bool start = m.bindings().stick_square;  // the port's default
+     m.adjust(1, 2);
+-    CHECK(m.bindings().stick_square);
++    CHECK(m.bindings().stick_square != start);
+     CHECK(m.activate() == InputMenu::Action::Save);
+-    CHECK_FALSE(m.bindings().stick_square);
++    CHECK(m.bindings().stick_square == start);
+ }

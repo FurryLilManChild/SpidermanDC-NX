@@ -1,0 +1,56 @@
+# <Game> (<region>, <product number> <version>): copy this folder to games/<id>/ (tools/new_port.py
+# does it), then fill in the values. <id> is lower case letters, digits and _: it names every
+# file in the SD card folder (<id>.nro, <id>.toml, <id>.log).
+
+# The port's name (the repo's; in logs, the NACP author and crash reports) and the game's name
+# as players see it (messages, the homebrew menu).
+set(PORT_APP "<Game>-nx")
+set(PORT_TITLE "<Game>")
+# The SD card folder: sdmc:/switch/<this>/. New ports use the port's name, the same as the repo.
+# Left out, it is <id> (what CT2-nx and SA-nx shipped with: crazytaxi2, sonicadv).
+set(PORT_SD_FOLDER "<Game>-nx")
+# The port menu's header. Empty: PORT_TITLE in capitals.
+set(PORT_BANNER "")
+# Shown in the homebrew menu. Development builds stay 0.1.0 until a release number is picked.
+set(PORT_VERSION "0.1.0")
+
+# The CPU clock a fresh install starts at, in MHz (0: the system's own 1020). Written to the
+# options file only when none exists. 1224 is the smallest step above stock and what every
+# released Dreamcast port so far defaulted to; settle it from this game's own Switch logs.
+set(PORT_FIRST_RUN_CPU_MHZ 1224)
+
+# Frame pacing, a per-game decision:
+#   OFF  low latency only: every frame drawn is shown. The rule for 60 fps games (CTDC-nx,
+#        ZombieRev-nx, CT2-nx).
+#   ON   the port menu also offers "smooth" (keep the last frame up while the render thread is
+#        still drawing). Only for a 30 fps game (SA-nx).
+set(PORT_PACING_CHOICE OFF)
+
+# Translucency:
+#   OFF  per triangle everywhere, no menu row (CT2-nx).
+#   ON   a TRANSLUCENCY row (accurate per pixel, per triangle, per strip); the menu's mode applies
+#        in play. Offer it when per-pixel sorting visibly matters (SA-nx: Sonic's eyes).
+set(PORT_TRANSLUCENCY_ROW OFF)
+
+# The stick for a player with no bindings file yet (both change in CONTROLS and are saved there).
+# The dead zone is radial, one circle for both axes (patch 0045, SA-nx test2.2), in percent.
+# 20 is what CT2-nx and CTDC-nx shipped (then per axis); SA-nx 0.6.0 chose 0, the Dreamcast's
+# own feel. Square stretches the round stick to a square gate so full diagonals reach the
+# corners (SA-nx 0.6.0: ON); OFF is a plain round stick.
+set(PORT_STICK_DEADZONE 20)
+set(PORT_STICK_SQUARE OFF)
+
+# The game's own launcher arguments, appended after the common ones. Typical:
+#   --idle-skip <empty fn>:<return>,<return>   the game's wait loop (docs/optimization-guide.md)
+#   --whole-game          the port menu's resolution on every screen (any game but SA1)
+# Leave --idle-skip out until the first Switch profile names the loop.
+set(PORT_LAUNCH_ARGS --whole-game)
+
+# Translated units at -O2 -fno-strict-aliasing (ON). Measure it: CTDC-nx gained about 15%,
+# SA-nx nothing.
+set(PORT_O2_UNITS ON)
+
+# How many parts the generated C++ is split into. Aim for about 5 MB of C++ per part on the
+# Switch build (the cloud's 7 GB ran out at 16 MB a part); the PC can take bigger ones.
+set(PORT_PARTS_SWITCH 32)
+set(PORT_PARTS_PC 16)

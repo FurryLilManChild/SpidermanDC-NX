@@ -1,0 +1,122 @@
+# Builds a game for the Switch on this PC with devkitPro for Windows (C:\devkitPro), as the owner's
+# other ports build, and stages the SD card's folder:
+#   out\sd\switch\<id>\<id>.nro    out\sd\switch\<id>\<id>.toml (the config with the SD card's paths)
+#   out\<id>-switch.elf            kept for crash offsets
+#   powershell -ExecutionPolicy Bypass -File tools\win\build_switch.ps1 [-Game <id>] [-Release] [-Probe] [-Jobs N] [-Clean]
+#   -Release  a release build (no end-of-run report, no profiler, quick exit); only the launcher's
+#             own unit changes, so it is a few steps on top of a development build
+#   -Probe    only the deko3d frame probe (tools/frameprobe), staged as frameprobe.nro
+# The disc and 1ST_READ.BIN are game data and are copied by tools\win\stage_switch.ps1, not here.
+#
+# What it needs:
+#   C:\devkitPro        devkitA64, libnx, switch-sdl2, switch-zlib (devkitPro's installer)
+#   .deps\nvk-sdk       mesa-switch NVK, which devkitPro does not ship: tools\fetch_nvk.py, run
+#                       here on first use (2026-12-19; before, the Dreamcast ports built in a cloud
+#                       machine inside ghcr.io/danfromtico/switch-dev-legacy-vulkan)
+#   the Vulkan SDK      glslc compiles the renderer's shaders on this PC (setup_pc.ps1 installs it)
+#   Visual Studio       the translator runs on this PC, so it is built for it (out\build-host)
+# Logs: out\logs\build_switch*.log
+param([string]$Game = 'spiderman', [switch]$Release, [switch]$Probe, [int]$Jobs = 0, [switch]$Clean)
+. "$PSScriptRoot\common.ps1"
+Start-Log 'build_switch.log' "build_switch $GameId" | Out-Null
+$DevkitPro = 'C:/devkitPro'
+$Nvk = Join-Path $Root '.deps\nvk-sdk'
+$HostDir = Join-Path $Root 'out\build-host'
+$SwitchDir = Join-Path $Root 'out\build-switch'
+$Sd = Join-Path $Root "out\sd\switch\$SdFolder"
+
+# 1. Everything the build reads, checked first.
+$need = @(
+    @("$DevkitPro\devkitA64\bin\aarch64-none-elf-g++.exe", 'devkitA64 (devkitPro installer, Switch development)'),
+    @("$DevkitPro\libnx\lib\libnx.a", 'libnx'),
+    @("$DevkitPro\cmake\Switch.cmake", 'devkitPro''s CMake files'),
+    @("$DevkitPro\portlibs\switch\include\SDL2\SDL.h", 'switch-sdl2'),
+    @("$DevkitPro\portlibs\switch\lib\libz.a", 'switch-zlib'),
+    @("$DevkitPro\tools\bin\elf2nro.exe", 'switch-tools (elf2nro, nacptool)')
+)
+if (-not $Probe) { $need += , @((Join-Path $Root "games\$GameId\extracted\fs\1ST_READ.BIN"), "the extracted disc (tools\win\extract_disc.ps1 -Game $GameId)") }
+$missing = @($need | Where-Object { -not (Test-Path $_[0]) } | ForEach-Object { "  $($_[1]): no $($_[0])" })
+if ($missing.Count) { $missing | Write-Host; throw 'Missing, so nothing was built. Tell Claude.' }
+if (-not (Test-Path (Join-Path $Nvk 'lib\libvulkan.a'))) {
+    Write-Host 'Fetching NVK (once, about 420 MB) ...'
+    & python -I (Join-Path $Root 'tools\fetch_nvk.py') | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Fetching NVK failed. Tell Claude.' }
+}
+
+Enter-DevShell
+Apply-Patches
+$Cmake = Find-WinTool 'cmake'
+$Ninja = Find-WinTool 'ninja'
+$ErrorActionPreference = 'Continue'
+
+# 2. The translator, for this PC.
+if (-not (Test-Path (Join-Path $HostDir 'build.ninja'))) {
+    $rc = Invoke-Logged $Cmake @('-S', (Join-Path $Root 'dream-recomp'), '-B', $HostDir, '-G', 'Ninja',
+        "-DCMAKE_MAKE_PROGRAM=$Ninja", '-DCMAKE_BUILD_TYPE=Release', '-DDREAM_BUILD_TESTS=OFF',
+        '-DDREAM_RENDERER=OFF', '-DDREAM_WERROR=OFF', '-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /bigobj') 'build_switch_host' '^--'
+    if ($rc -ne 0) { throw "Configuring the translator failed (exit $rc). Logs are in out\logs; tell Claude." }
+}
+$rc = Invoke-Logged $Cmake @('--build', $HostDir, '--target', 'dream-translate') 'build_switch_host'
+if ($rc -ne 0) { throw "Building the translator failed (exit $rc). Logs are in out\logs; tell Claude." }
+$Translate = (Join-Path $HostDir 'translator\dream-translate.exe').Replace('\', '/')
+
+# 3. Configure for the Switch with switch\cmake\switch-windows.cmake: devkitPro's own toolchain
+# file runs only under MSYS2's CMake. Its installer sets DEVKITPRO to the MSYS2 form
+# (/opt/devkitpro), which CMake on Windows cannot open (TFU-nx, 2026-11-12).
+$env:DEVKITPRO = $DevkitPro
+$env:DEVKITA64 = "$DevkitPro/devkitA64"
+$parts = (Get-PortValue 'PORT_PARTS_SWITCH') | Select-Object -First 1
+if (-not $parts) { $parts = 32 }
+if ($Clean -and (Test-Path $SwitchDir)) { Remove-Item $SwitchDir -Recurse -Force }
+$Toolchain = (Join-Path $Root 'switch\cmake\switch-windows.cmake').Replace('\', '/')
+$rc = Invoke-Logged $Cmake @('-S', $Root, '-B', $SwitchDir, '-G', 'Ninja', "-DCMAKE_MAKE_PROGRAM=$Ninja",
+    "-DCMAKE_TOOLCHAIN_FILE=$Toolchain", '-DCMAKE_BUILD_TYPE=Release',
+    '-DDREAM_DEV_INTERPRETER=ON', '-DDREAM_BUILD_TESTS=OFF', '-DDREAM_WERROR=OFF',
+    "-DDREAM_TRANSLATE_PARTS=$parts", "-DDREAMBASE_RELEASE=$(if ($Release) { 'ON' } else { 'OFF' })",
+    "-DDREAMBASE_GAME=$GameId", "-DDREAMBASE_FRAMEPROBE=$(if ($Probe) { 'ON' } else { 'OFF' })",
+    "-DDREAM_HOST_TRANSLATE=$Translate", "-DNVK_SDK=$($Nvk.Replace('\', '/'))") 'build_switch_configure' '^--'
+if ($rc -ne 0) { throw "Configuring the Switch build failed (exit $rc). Logs are in out\logs; tell Claude." }
+# A launcher built without the renderer stops on the Switch at once (CTDC-nx switch-test1 and 2).
+$cache = Get-Content (Join-Path $SwitchDir 'CMakeCache.txt')
+if ($cache -match '^DREAM_GLSLC:FILEPATH=.*NOTFOUND') { throw 'No glslc: the renderer would be left out. Install the Vulkan SDK (setup_pc.ps1).' }
+if (-not ($cache -match '^DREAM_RENDERER:BOOL=ON')) { throw 'The renderer is off. Tell Claude.' }
+Write-Log 'build_switch.log' "release $Release, probe $Probe, parts $parts"
+
+# 4. Build. The first build compiles all the game code for the Switch (about as long as the PC's).
+if ($Jobs -le 0) { $Jobs = Get-BuildJobs }
+$target = if ($Probe) { 'frameprobe_nro' } else { "${GameId}_boot_nro" }
+Write-Host "Building $target with $Jobs parallel jobs ..."
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$rc = Invoke-Logged $Cmake @('--build', $SwitchDir, '--target', $target, '--parallel', "$Jobs") 'build_switch'
+$sw.Stop()
+Write-Log 'build_switch.log' ("== build time {0:N0} s" -f $sw.Elapsed.TotalSeconds)
+if ($rc -ne 0) { throw "Build failed (exit $rc) after $([int]$sw.Elapsed.TotalMinutes) min. Logs are in out\logs; tell Claude." }
+
+# 5. Stage.
+New-Item -ItemType Directory -Force -Path $Sd | Out-Null
+if ($Probe) {
+    $nro = Join-Path $Sd 'frameprobe.nro'
+    Copy-Item (Join-Path $SwitchDir 'tools\frameprobe\frameprobe.nro') $nro -Force
+    Copy-Item (Join-Path $SwitchDir 'tools\frameprobe\frameprobe.elf') (Join-Path $Root 'out\frameprobe-switch.elf') -Force
+    New-Item -ItemType Directory -Force -Path (Join-Path $Sd 'frameprobe') | Out-Null
+    Write-Host "Captures go in $Sd\frameprobe (capture-NNN.ta, .vram, .vram.regs)."
+} else {
+    $nro = Join-Path $Sd "$GameId.nro"
+    Copy-Item (Join-Path $SwitchDir "games\$GameId\${GameId}_boot.nro") $nro -Force
+    Copy-Item (Join-Path $SwitchDir "games\$GameId\${GameId}_boot.elf") (Join-Path $Root "out\$GameId-switch.elf") -Force
+    # The config pointed at the SD card's layout (relative to sdmc:/switch/<id>/), as build.sh does;
+    # other disc versions (games\<id>\<id>_<version>.toml) read 1ST_READ_<VERSION>.BIN.
+    $tomls = @(Get-Item (Join-Path $Root "games\$GameId\$GameId.toml")) + @(Get-ChildItem (Join-Path $Root "games\$GameId") -Filter "${GameId}_*.toml")
+    foreach ($t in $tomls) {
+        $boot = '1ST_READ.BIN'
+        if ($t.BaseName -ne $GameId) { $boot = '1ST_READ_' + $t.BaseName.Substring($GameId.Length + 1).ToUpper() + '.BIN' }
+        $text = (Get-Content $t.FullName -Raw) -replace '(?m)^image = ".*/([^/"]*\.(gdi|chd))"', 'image = "disc/$1"'
+        $text = $text -replace '(?m)^path = ".*1ST_READ[^"]*"', "path = `"$boot`""
+        [IO.File]::WriteAllText((Join-Path $Sd $t.Name), $text, (New-Object Text.UTF8Encoding $false))
+    }
+}
+$size = (Get-Item $nro).Length
+$hash = (Get-FileHash $nro -Algorithm SHA256).Hash.ToLower()
+Write-Log 'build_switch.log' "staged $nro $size bytes sha256 $hash"
+Write-Host ("Built in {0:N0} min: {1} ({2:N0} bytes)" -f $sw.Elapsed.TotalMinutes, $nro, $size)
+Write-Host "SHA-256 $hash"

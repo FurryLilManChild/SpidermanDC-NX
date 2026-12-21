@@ -1,0 +1,520 @@
+diff --git a/cmake/DreamAddGame.cmake b/cmake/DreamAddGame.cmake
+index da92cd9..12e1142 100644
+--- a/cmake/DreamAddGame.cmake
++++ b/cmake/DreamAddGame.cmake
+@@ -1,4 +1,4 @@
+-# dream_add_game(<id> [TITLE "Name"] [BOOT_TEST])
++# dream_add_game(<id> [TITLE "Name"] [BOOT_TEST] [VARIANTS <id>...])
+ #
+ # Everything a recompiled title needs: translate its binary at build time, compile the generated
+ # units, and link them with the runtime into a `<id>_boot` launcher.
+@@ -25,12 +25,11 @@ set(DREAM_TRANSLATE_PARTS 1 CACHE STRING
+ set(DREAM_TRANSLATE_EXTRA_FLAGS "" CACHE STRING
+     "Extra dream-translate flags for the game units (--trace, --no-irq); development trees only")
+ 
+-function(dream_add_game id)
+-  cmake_parse_arguments(ARG "BOOT_TEST" "TITLE" "" ${ARGN})
+-  if(NOT ARG_TITLE)
+-    set(ARG_TITLE ${id})
+-  endif()
+-
++# SA-nx: one configuration's translation (the custom command and its list of units), so that one
++# launcher can hold several versions of a game (VARIANTS). Sets <out_units> in the caller; empty
++# when the configuration's binary is absent.
++function(_dream_translation id title out_units)
++  set(ARG_TITLE ${title})
+   set(_dir ${CMAKE_CURRENT_SOURCE_DIR})
+   set(_toml_path ${_dir}/${id}.toml)
+   if(NOT EXISTS ${_toml_path})
+@@ -47,6 +46,7 @@ function(dream_add_game id)
+   endif()
+   set(_bin ${_dir}/${CMAKE_MATCH_1})
+   if(NOT EXISTS ${_bin})
++    set(${out_units} "" PARENT_SCOPE)
+     return()  # nobody's disc here: not an error, just nothing to build
+   endif()
+ 
+@@ -135,6 +135,27 @@ function(dream_add_game id)
+     DEPENDS ${_translate_dep} ${_toml_path} ${_symbols} ${_bin} ${_extra_deps}
+     COMMENT "Translating ${ARG_TITLE}"
+     VERBATIM)
++  set(${out_units} ${_units} PARENT_SCOPE)
++endfunction()
++
++function(dream_add_game id)
++  cmake_parse_arguments(ARG "BOOT_TEST" "TITLE" "VARIANTS" ${ARGN})
++  if(NOT ARG_TITLE)
++    set(ARG_TITLE ${id})
++  endif()
++
++  set(_dir ${CMAKE_CURRENT_SOURCE_DIR})
++  set(_toml_path ${_dir}/${id}.toml)
++  _dream_translation(${id} "${ARG_TITLE}" _units)
++  if(NOT _units)
++    return()  # nobody's disc here: not an error, just nothing to build
++  endif()
++  # SA-nx: VARIANTS: other versions of the game (their own <variant>.toml next to this one, with
++  # [game] variant = true), translated into the same launcher; the disc picks one at start.
++  foreach(_v IN LISTS ARG_VARIANTS)
++    _dream_translation(${_v} "${ARG_TITLE} (${_v})" _vunits)
++    list(APPEND _units ${_vunits})
++  endforeach()
+ 
+   add_executable(${id}_boot ${DREAM_ROOT}/runtime/boot/boot_main.cpp
+     ${DREAM_ROOT}/runtime/boot/profiler.cpp ${_units})  # SA-nx: profiler.cpp (--profile)
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 315ff28..78a9f8c 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -1071,13 +1071,15 @@ struct Live {
+     bool on_character_select() {
+         if (whole_game_)  // ZombieRev-nx: Sonic Adventure's addresses mean nothing here
+             return false;
+-        const std::uint32_t screen = memory_.read32(0x0C760CF0u),
+-                            flag = memory_.read32(0x0C4C7714u);
++        // Per version ([port] charsel_words); the PAL addresses by default.
++        const std::uint32_t screen = memory_.read32(charsel_screen_addr),
++                            flag = memory_.read32(charsel_flag_addr);
+         if (screen != seen_screen_ || flag != seen_flag_) {
+             seen_screen_ = screen;
+             seen_flag_ = flag;
+-            std::printf("screen words: 0x8C760CF0=%u 0x8C4C7714=%u (%llu renders)\n", screen, flag,
+-                        static_cast<unsigned long long>(rendered));
++            std::printf("screen words: 0x%08X=%u 0x%08X=%u (%llu renders)\n",
++                        charsel_screen_addr | 0x80000000u, screen, charsel_flag_addr | 0x80000000u,
++                        flag, static_cast<unsigned long long>(rendered));
+         }
+         return screen == 5 && flag == 0;
+     }
+@@ -1595,6 +1597,8 @@ struct Live {
+     bool skipped_last_present_ = false;
+     bool job_in_game_ = true, job_charsel_ = false;
+     std::uint32_t seen_screen_ = ~0u, seen_flag_ = ~0u;
++    // SA-nx: the two words on_character_select reads ([port] charsel_words); PAL by default.
++    std::uint32_t charsel_screen_addr = 0x0C760CF0u, charsel_flag_addr = 0x0C4C7714u;
+     int menu_logged_ = -1, logged_translucency_ = -1;
+     std::uint64_t presents_unwaited = 0, perf_unwaited_at = 0;  // CTDC-nx: no-wait presents
+     int present_ab_s_ = -1;          // CT2-nx: CT2_PRESENT_AB seconds, 0 off, -1 not read yet
+@@ -2340,6 +2344,11 @@ int main(int argc, char** argv) {
+     // at any speed, with or without a window.
+     std::string record_input, replay_input;
+     std::vector<std::string> hide_files;  // --hide-file NAME[,NAME]
++    // SA-nx: --alt-config FILE (repeatable): other versions of the game in this program. The disc's
++    // product number picks the configuration whose [game] product matches.
++    std::vector<std::string> alt_configs;
++    std::string charsel_arg;  // SA-nx: --charsel-words SCREEN_ADDR,FLAG_ADDR
++    bool boot_sr_given = false;
+     std::string options_file;             // SA-nx: --options FILE (the port menu)
+     std::string profile_path;  // SA-nx: --profile FILE
+     std::uint32_t boot_sr = 0x400000F1u;  // --boot-sr VALUE
+@@ -2468,7 +2477,10 @@ int main(int argc, char** argv) {
+         else if (!std::strcmp(argv[i], "--profile") && i + 1 < argc)
+             profile_path = argv[++i];
+         else if (!std::strcmp(argv[i], "--boot-sr") && i + 1 < argc)
++        {
+             boot_sr = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
++            boot_sr_given = true;
++        }
+         else if (!std::strcmp(argv[i], "--hide-file") && i + 1 < argc) {
+             std::string rest = argv[++i];
+             while (!rest.empty()) {
+@@ -2495,6 +2507,10 @@ int main(int argc, char** argv) {
+             pipeline_cache_file = argv[++i];
+         else if (!std::strcmp(argv[i], "--idle-skip") && i + 1 < argc)
+             idle_skip = argv[++i];
++        else if (!std::strcmp(argv[i], "--alt-config") && i + 1 < argc)
++            alt_configs.push_back(argv[++i]);
++        else if (!std::strcmp(argv[i], "--charsel-words") && i + 1 < argc)
++            charsel_arg = argv[++i];
+         else if (!std::strcmp(argv[i], "--play-modules") && i + 1 < argc)
+             play_modules_arg = argv[++i];
+         else if (!std::strcmp(argv[i], "--whole-game"))
+@@ -2576,6 +2592,7 @@ int main(int argc, char** argv) {
+         return 2;
+     }
+     std::unique_ptr<dream::gdrom::Disc> disc;
++    std::string disc_product, disc_version, disc_boot_name;
+     if (cfg.disc_image) {
+         // SA-nx (release 0.5.0): a dump named differently from the configuration is still found
+         // when it is the only GDI or CHD in that folder, so players need not rename theirs.
+@@ -2605,13 +2622,91 @@ int main(int argc, char** argv) {
+             disc = std::make_unique<HidingDisc>(std::move(disc), hide_files);
+             std::printf("disc: hiding %zu file(s) from the game\n", hide_files.size());
+         }
++        // SA-nx: which version of the game is in the drive. IP.BIN is the first sector of the
++        // game area: product number at 0x40, boot file name at 0x60.
++        std::uint8_t ip[2048];
++        if (const auto* hd = disc->hd_track(); hd && disc->read_user(hd->lba, ip)) {
++            auto field = [&](int at, int n) {
++                std::string s(reinterpret_cast<const char*>(ip) + at, static_cast<std::size_t>(n));
++                while (!s.empty() && (s.back() == ' ' || s.back() == '\0'))
++                    s.pop_back();
++                return s;
++            };
++            disc_product = field(0x40, 10);
++            disc_version = field(0x4A, 6);
++            disc_boot_name = field(0x60, 16);
++            std::printf("disc: %s %s, boot file %s\n", disc_product.c_str(), disc_version.c_str(),
++                        disc_boot_name.c_str());
++        }
++        auto matches = [&](const dream::translator::GameConfig& g) {
++            return g.product == disc_product && (g.version.empty() || g.version == disc_version);
++        };
++        if (!disc_product.empty() && !cfg.product.empty() && !matches(cfg)) {
++            bool switched = false;
++            for (const auto& alt : alt_configs) {
++                dream::translator::GameConfig other;
++                std::string why;
++                if (!dream::translator::load_game_config(alt, other, why)) {
++                    std::fprintf(stderr, "alt config %s: %s\n", alt.c_str(), why.c_str());
++                    continue;
++                }
++                if (matches(other)) {
++                    std::printf("disc: %s is not %s; using %s (%s)\n", disc_product.c_str(),
++                                cfg.product.c_str(), alt.c_str(), other.region.c_str());
++                    other.disc_image = cfg.disc_image;  // the disc already open
++                    cfg = std::move(other);
++                    switched = true;
++                    break;
++                }
++            }
++            if (!switched) {
++                // A version this program was not built for runs different code at the same
++                // addresses: refuse rather than crash somewhere later.
++                std::string known = cfg.product + " " + cfg.version;
++                for (const auto& alt : alt_configs) {
++                    dream::translator::GameConfig other;
++                    std::string why;
++                    if (dream::translator::load_game_config(alt, other, why))
++                        known += ", " + other.product + " " + other.version;
++                }
++                std::fprintf(stderr,
++                             "disc: %s %s is a version this build does not support (it supports"
++                             " %s)\n",
++                             disc_product.c_str(), disc_version.c_str(), known.c_str());
++                return 3;
++            }
++        }
+     }
++    // SA-nx: a program holding several versions makes the chosen one's translations live.
++    if (const auto names = dream::sh4::registered_variants(); !names.empty()) {
++        if (!dream::sh4::select_variant(cfg.id)) {
++            std::string list;
++            for (const auto& n : names) list += (list.empty() ? "" : ", ") + n;
++            std::fprintf(stderr, "no translation of %s in this program (it has %s)\n",
++                         cfg.id.c_str(), list.c_str());
++            return 2;
++        }
++        std::printf("translation: %s\n", cfg.id.c_str());
++    }
++    // Version settings from the configuration unless given on the command line.
++    if (idle_skip.empty())
++        idle_skip = cfg.port_idle_skip;
++    if (play_modules_arg.empty())
++        play_modules_arg = cfg.port_play_modules;
++    if (charsel_arg.empty())
++        charsel_arg = cfg.port_charsel;
++    if (!boot_sr_given && cfg.port_boot_sr)
++        boot_sr = cfg.port_boot_sr;
+     // SA-nx (release 0.5.0): the boot program comes off the disc the first time, so a player only
+     // copies the disc image. Found through the disc's ISO 9660 file system, whose extents on a
+     // GD-ROM are disc LBAs (dcdisc iso9660.py), and written next to the configuration.
+     if (disc && !std::filesystem::exists(cfg.binary_path)) {
+         std::string why;
+-        if (extract_boot_file(*disc, cfg.binary_path.filename().string(), cfg.binary_path, why))
++        // The disc's own boot file name (IP.BIN), so a version's copy can have its own name next
++        // to the configuration (1ST_READ_US.BIN) and still be found on the disc.
++        const std::string on_disc =
++            disc_boot_name.empty() ? cfg.binary_path.filename().string() : disc_boot_name;
++        if (extract_boot_file(*disc, on_disc, cfg.binary_path, why))
+             std::printf("boot program: %s written from the disc\n", cfg.binary_path.string().c_str());
+         else
+             std::fprintf(stderr, "boot program: cannot take %s from the disc: %s\n",
+@@ -2955,6 +3050,12 @@ int main(int argc, char** argv) {
+         // unless --scale fixed one size for the whole run.
+         live->dynamic_scale = !scale_given;
+         live->whole_game_ = whole_game;
++        if (const auto comma = charsel_arg.find(','); comma != std::string::npos) {
++            live->charsel_screen_addr = static_cast<std::uint32_t>(
++                std::strtoul(charsel_arg.substr(0, comma).c_str(), nullptr, 0)) & 0x1FFFFFFFu;
++            live->charsel_flag_addr = static_cast<std::uint32_t>(
++                std::strtoul(charsel_arg.substr(comma + 1).c_str(), nullptr, 0)) & 0x1FFFFFFFu;
++        }
+         for (std::size_t at = 0; at < play_modules_arg.size();) {
+             const auto comma = play_modules_arg.find(',', at);
+             live->play_modules.push_back(static_cast<std::uint32_t>(
+diff --git a/runtime/include/dream/runtime/sh4/abi.h b/runtime/include/dream/runtime/sh4/abi.h
+index e9dd589..95dc5ca 100644
+--- a/runtime/include/dream/runtime/sh4/abi.h
++++ b/runtime/include/dream/runtime/sh4/abi.h
+@@ -4,6 +4,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -39,6 +40,16 @@ struct NonLocalReturn {
+ // generates. Tables from several units are merged.
+ void register_functions(const FunctionEntry* entries, std::size_t count) noexcept;
+ 
++// SA-nx: one program can hold several versions of a game (Sonic Adventure PAL and US: the same
++// code at different addresses). A version's units register here under its name and stay out of
++// the live table until select_variant names it; then its tables join the live one and every other
++// version's are dropped. Returns false when nothing was registered under that name.
++void register_variant_functions(const char* variant, const FunctionEntry* entries,
++                                std::size_t count) noexcept;
++bool select_variant(const std::string& variant) noexcept;
++// The names registered, sorted; empty for a program built from one version.
++std::vector<std::string> registered_variants();
++
+ // Looks the guest address up in the merged table. Returns nullptr when untranslated. Entries with
+ // a signature are only returned when `m` is given and the words match memory at `address`.
+ GuestFn find_function(std::uint32_t address, ::dream::Memory* m = nullptr) noexcept;
+diff --git a/runtime/src/sh4/abi_bare.cpp b/runtime/src/sh4/abi_bare.cpp
+index 76971dd..51b60e4 100644
+--- a/runtime/src/sh4/abi_bare.cpp
++++ b/runtime/src/sh4/abi_bare.cpp
+@@ -1,5 +1,6 @@
+ // Harness implementation of the emitted-code ABI: a function table, direct calls, and hard
+ // failures for anything that needs the real runtime (exceptions, interrupts, untranslated code).
++#include <map>
+ #include <algorithm>
+ #include <csetjmp>
+ #include <cstdio>
+@@ -115,6 +116,42 @@ void register_functions(const FunctionEntry* entries, std::size_t count) noexcep
+     });
+ }
+ 
++namespace {
++struct VariantTables {
++    std::vector<std::pair<const FunctionEntry*, std::size_t>> tables;
++};
++std::map<std::string, VariantTables>& variants() {
++    static std::map<std::string, VariantTables> v;  // filled by static initialisers
++    return v;
++}
++}  // namespace
++
++void register_variant_functions(const char* variant, const FunctionEntry* entries,
++                                std::size_t count) noexcept {
++    variants()[variant].tables.emplace_back(entries, count);
++}
++
++bool select_variant(const std::string& variant) noexcept {
++    auto& v = variants();
++    const auto it = v.find(variant);
++    if (it == v.end())
++        return false;
++    // Register the whole version in one go: register_functions sorts after each table.
++    std::vector<FunctionEntry> all;
++    for (const auto& [entries, count] : it->second.tables)
++        all.insert(all.end(), entries, entries + count);
++    register_functions(all.data(), all.size());
++    v.clear();  // the other versions are never wanted in this run
++    return true;
++}
++
++std::vector<std::string> registered_variants() {
++    std::vector<std::string> out;
++    for (const auto& kv : variants())
++        out.push_back(kv.first);
++    return out;
++}
++
+ namespace {
+ std::uint32_t g_interp_lo = 0, g_interp_hi = 0;
+ // Individually hidden functions, in addition to the range. A contiguous range can say "somewhere
+diff --git a/tests/sh4/CMakeLists.txt b/tests/sh4/CMakeLists.txt
+index 311afb5..f3ab984 100644
+--- a/tests/sh4/CMakeLists.txt
++++ b/tests/sh4/CMakeLists.txt
+@@ -47,11 +47,16 @@ foreach(entry IN LISTS DREAM_SH4_PROGRAMS)
+   # own name (ENTRY:END:name), so one C unit can host many harness entries.
+   list(GET spec_list 0 first_spec)
+   string(REGEX REPLACE "^[^:]*:[^:]*:" "" entry_fn "${first_spec}")
+-  string(APPEND _program_table "    {\"${name}\", &dream::gen::${entry_fn}},\n")
++  # SA-nx: a --variant unit lives in dream::gen::<variant> (its tests name it themselves).
++  set(_ns dream::gen)
++  if(extra_flags MATCHES "--variant;([A-Za-z0-9_]+)")
++    set(_ns dream::gen::${CMAKE_MATCH_1})
++  endif()
++  string(APPEND _program_table "    {\"${name}\", &${_ns}::${entry_fn}},\n")
+   foreach(s IN LISTS spec_list)
+     string(REGEX REPLACE "^[^:]*:[^:]*:" "" fn "${s}")
+     if(NOT fn STREQUAL s AND NOT fn STREQUAL name)
+-      string(APPEND _program_table "    {\"${fn}\", &dream::gen::${fn}},\n")
++      string(APPEND _program_table "    {\"${fn}\", &${_ns}::${fn}},\n")
+     endif()
+   endforeach()
+ endforeach()
+diff --git a/tests/sh4/programs/programs.cmake b/tests/sh4/programs/programs.cmake
+index c37342c..aeadfc5 100644
+--- a/tests/sh4/programs/programs.cmake
++++ b/tests/sh4/programs/programs.cmake
+@@ -29,6 +29,9 @@ set(DREAM_SH4_PROGRAMS
+   # (CTDC-nx's p15 is there) to 0x8c090000 (0x8c080000 is p4_variant's).
+   "p4_dispatch|p4_calls.bin|0x8c090000|0x8c090000:0x8c090022:calls_d 0x8c090022:0x8c090026:inc_d 0x8c090026:0x8c09002c:dbl_d|--overlay --full-signature --dispatch-calls"
+   "c1_fullsig|../cprogs/c1_idioms.bin|0x8c070000|0x8c070280:0x8c070526:fib_full|--overlay --full-signature"
++  # SA-nx: one program holding two versions of a game: p4 registered as version "vtest", live only
++  # once select_variant names it.
++  "p4_variant|p4_calls.bin|0x8c080000|0x8c080000:0x8c080022:calls_v 0x8c080022:0x8c080026:inc_v 0x8c080026:0x8c08002c:dbl_v|--variant vtest"
+   # GCC-compiled C unit (tests/sh4/cprogs, `make specs` prints this line)
+   "c1_idioms|../cprogs/c1_idioms.bin|0x8c010000|0x8c010000:0x8c010024:div_mod 0x8c010028:0x8c010072:udiv_mix 0x8c010080:0x8c0100e4:dense_switch 0x8c0100e8:0x8c010100:mul64 0x8c010100:0x8c010132:sub64 0x8c010134:0x8c010178:pack_bytes 0x8c010180:0x8c0101d6:vec_transform 0x8c0101d8:0x8c010222:sort_words 0x8c010224:0x8c010246:dot3 0x8c010248:0x8c01026a:clamp_scale 0x8c010270:0x8c01027c:float_to_fixed 0x8c010280:0x8c010526:fib 0x8c01052c:0x8c010552:str_len 0x8c010554:0x8c010574:mem_copy 0x8c010578:0x8c0106b8:udivsi3_i4i 0x8c01059e:0x8c0105d4:udivsi3_i4i_059e 0x8c0105cc:0x8c0105d4:udivsi3_i4i_05cc 0x8c0105d4:0x8c010648:udivsi3_i4i_05d4 0x8c010648:0x8c010796:sdivsi3_i4i 0x8c010674:0x8c0106b8:sdivsi3_i4i_0674 0x8c01069a:0x8c0106b8:sdivsi3_i4i_069a"
+ )
+diff --git a/tests/sh4/test_programs.cpp b/tests/sh4/test_programs.cpp
+index fa1f423..df144ae 100644
+--- a/tests/sh4/test_programs.cpp
++++ b/tests/sh4/test_programs.cpp
+@@ -388,3 +388,22 @@ TEST_CASE("c1_fullsig: a whole-extent signature sees a change at the end of the
+     m.write16(0x8C070524, static_cast<std::uint16_t>(m.read16(0x8C070524) ^ 0x0100u));
+     CHECK(dream::sh4::find_function(0x8C070280u, &m) == nullptr);
+ }
++
++TEST_CASE("p4_variant: a version's functions are live only after select_variant") {
++    // SA-nx: the PAL and US Sonic Adventure translations in one program.
++    dream::BareMemory m;
++    load_image(m, "p4_calls.bin", 0x8C080000);
++    CHECK(dream::sh4::find_function(0x8C080000u, &m) == nullptr);
++    const auto names = dream::sh4::registered_variants();
++    REQUIRE(names.size() == 1);
++    CHECK(names[0] == "vtest");
++    CHECK_FALSE(dream::sh4::select_variant("other"));
++    REQUIRE(dream::sh4::select_variant("vtest"));
++    CHECK(dream::sh4::find_function(0x8C080000u, &m) == &dream::gen::vtest::calls_v);
++    CHECK(dream::sh4::registered_variants().empty());
++    Ctx c = fresh();
++    c.next_event = ~std::uint64_t{0};
++    c.r[4] = 7;
++    dream::gen::vtest::calls_v(c, m);
++    CHECK(c.r[0] == ((7u + 1) * 2) + 100 + 5);
++}
+diff --git a/translator/include/dream/translator/config/game_config.h b/translator/include/dream/translator/config/game_config.h
+index 66401f8..21f8b4d 100644
+--- a/translator/include/dream/translator/config/game_config.h
++++ b/translator/include/dream/translator/config/game_config.h
+@@ -36,6 +36,16 @@ struct GameConfig {
+     std::filesystem::path dir;  // directory of the config file; relative paths resolve against it
+ 
+     std::string id, title, region, product;
++    // SA-nx: [game] variant = true: this config is one version of a game sharing a program with
++    // others; its units register under `id` (EmitOptions::variant) and the launcher picks one.
++    bool variant = false;
++    std::string version;  // SA-nx: [game] version, as IP.BIN gives it ("V1.005"); empty = any
++    // SA-nx: [port] settings that belong to one version of the game (addresses differ between the
++    // PAL and US builds). The launcher's own options of the same name take precedence.
++    std::string port_idle_skip;     // idle_skip = "FUNCTION:CALLER,CALLER"
++    std::string port_play_modules;  // play_modules = "W,W,..." first words of gameplay modules
++    std::string port_charsel;       // charsel_words = "SCREEN_ADDR,FLAG_ADDR"
++    std::uint32_t port_boot_sr = 0; // boot_sr; 0 = unset
+     std::string sha1_1st_read, chd_sha1;
+     std::optional<std::filesystem::path>
+         disc_image;  // [disc] image, resolved; the GDI/CHD to mount
+diff --git a/translator/include/dream/translator/emit.h b/translator/include/dream/translator/emit.h
+index 5936aaf..384f66a 100644
+--- a/translator/include/dream/translator/emit.h
++++ b/translator/include/dream/translator/emit.h
+@@ -68,6 +68,11 @@ struct EmitOptions {
+     // unit's callee even when another file, identical in the caller but not in the callee, is
+     // the one in RAM.
+     bool dispatch_calls = false;
++    // SA-nx: one program holding several versions of a game (Sonic Adventure PAL and US). The
++    // unit's functions go in namespace dream::gen::<variant> and register with
++    // register_variant_functions, so the boot code can make one version's table the live one
++    // (select_variant). Empty: dream::gen and register_functions, as before.
++    std::string variant;
+     // Split the unit's function bodies over this many translation units (SA-nx). A 6.7 MB binary
+     // emits about 160 MB of C++, which no compiler handles well as one file. Part 0 also holds the
+     // registration table; the other parts land in EmitResult::extra_sources.
+diff --git a/translator/src/config/game_config.cpp b/translator/src/config/game_config.cpp
+index 8ce740f..d864242 100644
+--- a/translator/src/config/game_config.cpp
++++ b/translator/src/config/game_config.cpp
+@@ -96,6 +96,12 @@ bool finish(const toml::table& t, const std::filesystem::path& dir, GameConfig&
+         !get_str(t["disc"]["sha1_1st_read"], "disc.sha1_1st_read", c.sha1_1st_read, error, false) ||
+         !get_str(t["disc"]["chd_sha1"], "disc.chd_sha1", c.chd_sha1, error, false))
+         return false;
++    c.variant = t["game"]["variant"].value_or(false);
++    c.version = t["game"]["version"].value_or(std::string{});
++    c.port_idle_skip = t["port"]["idle_skip"].value_or(std::string{});
++    c.port_play_modules = t["port"]["play_modules"].value_or(std::string{});
++    c.port_charsel = t["port"]["charsel_words"].value_or(std::string{});
++    c.port_boot_sr = static_cast<std::uint32_t>(t["port"]["boot_sr"].value_or(std::int64_t{0}));
+     std::string disc_image;
+     if (!get_str(t["disc"]["image"], "disc.image", disc_image, error, false))
+         return false;
+diff --git a/translator/src/emit/emit.cpp b/translator/src/emit/emit.cpp
+index e5ad485..37315d3 100644
+--- a/translator/src/emit/emit.cpp
++++ b/translator/src/emit/emit.cpp
+@@ -2249,12 +2249,34 @@ EmitResult emit_unit(const Image& image, const std::vector<FunctionSpec>& functi
+             src << ", nullptr, 0";
+         src << ", " << hexu(f.end) << ", &" << f.name << "__resume},\n";
+     }
+-    src << "};\nstruct Registrar {\n    Registrar() { register_functions(kTable, sizeof kTable / "
+-           "sizeof kTable[0]); }\n} registrar;\n"
+-        << "}  // namespace\n}  // namespace dream::gen\n";
++    if (options.variant.empty())
++        src << "};\nstruct Registrar {\n    Registrar() { register_functions(kTable, sizeof kTable / "
++               "sizeof kTable[0]); }\n} registrar;\n";
++    else
++        src << "};\nstruct Registrar {\n    Registrar() { register_variant_functions(\""
++            << options.variant << "\", kTable, sizeof kTable / sizeof kTable[0]); }\n} registrar;\n";
++    src << "}  // namespace\n}  // namespace dream::gen\n";
+     hdr << "}  // namespace dream::gen\n";
+     result.source = src.str();
+     result.header = hdr.str();
++    if (!options.variant.empty()) {
++        // Each version's functions in their own namespace: both versions have a function at
++        // most addresses, under the same generated names.
++        const std::string ns = "dream::gen::" + options.variant;
++        auto rename = [&](std::string& s) {
++            for (const char* from : {"namespace dream::gen {", "}  // namespace dream::gen\n"}) {
++                const std::string f(from);
++                std::string t = f;
++                t.replace(t.find("dream::gen"), 10, ns);
++                for (std::size_t at = s.find(f); at != std::string::npos; at = s.find(f, at + t.size()))
++                    s.replace(at, f.size(), t);
++            }
++        };
++        rename(result.source);
++        rename(result.header);
++        for (auto& x : result.extra_sources)
++            rename(x);
++    }
+     return result;
+ }
+ 
+diff --git a/translator/src/main.cpp b/translator/src/main.cpp
+index 4a66c35..4b97420 100644
+--- a/translator/src/main.cpp
++++ b/translator/src/main.cpp
+@@ -36,7 +36,8 @@ int usage(int code) {
+                  "--out FILE.cpp\n"
+                  "                       [--header FILE.h] [--no-fold] [--trace] [--no-irq] [--no-local-regs] "
+                  "[--symbols FILE.tsv]\n"
+-                 "                       [--overlay] [--full-signature] [--dispatch-calls]\n"
++                 "                       [--overlay] [--full-signature] [--dispatch-calls]"
++                 " [--variant NAME]\n"
+                  "  dream-translate symbols --ghidra functions.json --out symbols.tsv "
+                  "[--keep-conflicts]\n"
+                  "  dream-translate game --config games/ID/ID.toml --out-dir DIR [--no-fold] "
+@@ -183,6 +184,8 @@ int cmd_emit(int argc, char** argv) {
+             opt.full_signature = true;
+         else if (!std::strcmp(argv[i], "--dispatch-calls"))
+             opt.dispatch_calls = true;
++        else if (!std::strcmp(argv[i], "--variant") && i + 1 < argc)
++            opt.variant = argv[++i];
+         else if (!std::strcmp(argv[i], "--functions") && i + 1 < argc) {
+             std::string err;
+             if (!dream::translator::load_functions_json(argv[++i], fns, err)) {
+@@ -497,6 +500,8 @@ int cmd_game(int argc, char** argv) {
+         std::fprintf(stderr, "%s\n", err.c_str());
+         return 2;
+     }
++    if (cfg.variant)
++        opt.variant = cfg.id;  // every unit of this config, the main one and each relocation
+     dream::translator::Image img;
+     if (!load_image(cfg.binary_path.string(), cfg.link_address, img)) {
+         std::fprintf(stderr, "cannot read %s\n", cfg.binary_path.string().c_str());

@@ -1,0 +1,71 @@
+# Spider-Man, T13008N V1.000 (2001-03-16), USA (Treyarch, published by Activision)
+# Started from `dcdisc new-game`'s output (2026-12-20), then the VBR stubs added by hand from the
+# disc's own bytes. Everything here is read off the disc or is the standard Katana layout;
+# nothing from the disc is ever committed.
+
+[game]
+id = "spiderman"
+title = "Spider-Man"
+region = "USA"
+product = "T13008N"
+
+[disc]
+image = "../../assets/Spider-Man (USA).chd"
+
+[binary]
+path = "extracted/fs/1ST_READ.BIN"
+load_address = 0x8C010000    # where the console's BIOS loads the file
+link_address = 0x0C010000    # the same RAM through a different address; what the code assumes
+entry = 0x8C010000           # the first instruction
+
+# Code files besides 1ST_READ.BIN: none (2026-12-20). `dcdisc shortlist` (full, not --fast) counts
+# one file scoring as SH-4 code, and a scan of all 842 files agrees: only 1ST_READ.BIN passes
+# (5.22 prologue/epilogue ops per KB, literal-pool pointer ratio 0.93). AUDIO64.DRV (18,608 bytes)
+# is the sound processor's ARM driver, not SH-4. Every file was also tried through PRS and zlib
+# and the output scored: no hidden module (out/logs/scan_compressed.log). The high-entropy .PSX
+# files are model and texture data. A boot report would show a missed code family as untranslated
+# calls far from the main program.
+
+# Addresses discovery does not reach, and regions the program copies and runs elsewhere, both go
+# here. Run the launcher with --suggest-config FILE and it writes them for you.
+[functions]
+# Seeds from boot reports (suggested.toml), each with its evidence. None yet: no boot test run.
+extra = []
+
+# Exception and interrupt stubs the startup copies below the program. VBR = 0x8C000000, as in
+# Crazy Taxi 2 and Zombie Revenge. Evidence (2026-12-20): the three stubs are byte for byte Crazy
+# Taxi 2's code (only their literal pointers into the program differ), and the startup routine
+# that copies them (literals at 0x0C0486E0..0x0C0487DC) matches Crazy Taxi 2's word for word
+# (66 of 80 words) apart from its pointers, so they land at the same offsets. The sizes are the
+# copy routine's own end pointers (0x8C04890C, 0x8C04887C, 0x8C0488D8); Crazy Taxi 2's toml
+# used 0x34 for the first, 4 bytes past its end. Stubs patch their own literal pool, so every
+# literal is read at run time (no_fold). To confirm in the first boot report: no untranslated
+# calls at 0x8C000000..0x8C000660. Never give the 0x600 stub extra `entries` (CTDC-nx
+# switch-test3 faulted at boot).
+[[relocations]]
+source = 0x0C0488DC
+size = 0x30
+dest = 0x8C000000
+no_fold = true
+
+[[relocations]]
+source = 0x0C048848
+size = 0x34
+dest = 0x8C000100
+no_fold = true
+
+[[relocations]]
+source = 0x0C048848
+size = 0x34
+dest = 0x8C000400
+no_fold = true
+
+[[relocations]]
+source = 0x0C048880
+size = 0x58
+dest = 0x8C000600
+no_fold = true
+
+# The same copy routine also names 0x8C048A74, 0x8C048C14 and 0x8C048C1C (Crazy Taxi 2's at the
+# same places: 0x0C16640C, 0x0C1665AC, 0x0C1665B4). Crazy Taxi 2 needed nothing for them; the
+# first boot report says whether this game does.

@@ -1,0 +1,58 @@
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 070ee9d..da8b0c0 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -1109,8 +1109,11 @@ struct Live {
+         // CTDC-nx: the renderer is the render thread's while a render is in flight (no-wait
+         // present), so saving, screenshots and captures wait for it first.
+         const bool want_save = presented % 300 == 0;
++        // DreamBase-NX 0050: --screenshot-every N, a screenshot every Nth presented frame, for a
++        // PC test run nobody watches (tools/win/run_pc.ps1).
+         const bool want_shot = window.pressed(dream::render::vk::Control::Screenshot) ||
+-                               (screenshot_at && presented == screenshot_at);
++                               (screenshot_at && presented == screenshot_at) ||
++                               (screenshot_every && presented % screenshot_every == 0);
+         const bool capture_key = window.pressed(dream::render::vk::Control::Capture);
+ #ifdef __SWITCH__
+         // SA-nx Test 2.3: the right stick is bound only to step --ta-tags; it never captures.
+@@ -1892,6 +1895,7 @@ struct Live {
+     // frame, for a run with nobody at the keyboard. These were environment variables, which is
+     // fine for a one-off and wrong for something the documentation tells people to use.
+     std::uint64_t screenshot_at = 0, capture_at = 0;
++    std::uint64_t screenshot_every = 0;  // --screenshot-every N (DreamBase-NX 0050)
+     std::chrono::steady_clock::time_point fps_mark{};
+     std::uint64_t fps_frames_at_mark = 0;
+     double fps_guest_at_mark = 0;
+@@ -2444,6 +2448,7 @@ void usage(const char* argv0, std::FILE* out) {
+         "  --dump-aram FILE       the 2 MB of sound RAM at the stop\n"
+         "  --dump FILE            a memory range at the stop\n"
+         "  --screenshot-at N      write a screenshot at the Nth presented frame (F12 by hand)\n"
++        "  --screenshot-every N   write a screenshot every Nth presented frame\n"
+         "  --capture-at N         write a full frame capture at the Nth (F11 by hand)\n"
+         "  --wav FILE             record the audio as 16-bit stereo 44.1 kHz\n"
+         "  --sample N             sample the CPU every N cycles (--sample-file FILE)\n"
+@@ -2643,6 +2648,7 @@ int main(int argc, char** argv) {
+     // --suggest-config FILE: the TOML this run earned, ready to paste into the game's config.
+     std::string suggest_config;
+     std::uint64_t screenshot_at = 0, capture_at = 0;
++    std::uint64_t screenshot_every = 0;
+     unsigned scale = 1;
+     bool scale_given = false;  // SA-nx: otherwise the port menu's resolution
+     std::string play_modules_arg;  // SA-nx: --play-modules W,W,... (pick_target)
+@@ -2798,6 +2804,8 @@ int main(int argc, char** argv) {
+             suggest_config = argv[++i];
+         else if (!std::strcmp(argv[i], "--screenshot-at") && i + 1 < argc)
+             screenshot_at = std::strtoull(argv[++i], nullptr, 0);
++        else if (!std::strcmp(argv[i], "--screenshot-every") && i + 1 < argc)
++            screenshot_every = std::strtoull(argv[++i], nullptr, 0);
+         else if (!std::strcmp(argv[i], "--capture-at") && i + 1 < argc)
+             capture_at = std::strtoull(argv[++i], nullptr, 0);
+         else if (!std::strcmp(argv[i], "--rtc-seed") && i + 1 < argc)
+@@ -3330,6 +3338,7 @@ int main(int argc, char** argv) {
+         live->shot_presented = shot_presented;
+         live->window.set_present_mode(present_mode);
+         live->screenshot_at = screenshot_at;
++        live->screenshot_every = screenshot_every;
+         live->capture_at = capture_at;
+         // The window names the title being run. The config is the only place that name is written
+         // down for a human, and a config without one still gets a window with a name on it.

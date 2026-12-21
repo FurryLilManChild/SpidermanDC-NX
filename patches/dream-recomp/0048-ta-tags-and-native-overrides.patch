@@ -1,0 +1,731 @@
+diff --git a/render/src/vk/window_switch.cpp b/render/src/vk/window_switch.cpp
+index e3cdb1e..9e66ec1 100644
+--- a/render/src/vk/window_switch.cpp
++++ b/render/src/vk/window_switch.cpp
+@@ -69,7 +69,7 @@ const u64 kNav[static_cast<unsigned>(Control::Count)] = {
+     HidNpadButton_ZL,       // LeftTrigger
+     HidNpadButton_ZR,       // RightTrigger
+     0,                      // Screenshot: the console's own capture button does this
+-    0,                      // Capture
++    HidNpadButton_StickR,   // Capture: SA-nx Test 2.3, steps --ta-tags (right stick click)
+     0,                      // ToggleFps: in the port menu
+     0,                      // Menu: Minus, below
+     HidNpadButton_B,        // Back
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 78a9f8c..1ebbeb0 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -8,6 +8,8 @@
+ // Exit code 0 when the run reached the requested stop (the first TA FIFO write with --stop-on-ta,
+ // otherwise the frame or time limit), 1 on a fault, 2 on a setup error.
+ #include <algorithm>
++#include <array>
++#include <map>
+ #include <cctype>
+ #include <chrono>
+ #include <cstdio>
+@@ -156,6 +158,178 @@ void print_guest_backtrace() {
+ // written region can be worked out precisely enough to be safe, --framebuffer-writeback turns it
+ // on and the default leaves video memory alone. Flycast reaches the same conclusion from the other
+ // direction: its framebuffer emulation is off unless a title needs it.
++// SA-nx (Test 2.3, --ta-tags): which game code sends each translucent polygon, to find the
++// character drawing for a CHARACTERS translucency mode (characters per pixel, the rest per
++// triangle).
++//
++// A polygon's header reaches the Tile Accelerator either straight from the CPU (a store-queue
++// burst into the FIFO) or by channel 2 DMA out of a RAM buffer the CPU filled earlier with
++// store-queue bursts. Either way the code is identified at the moment it wrote the header: its
++// return address (PR) and the first four return addresses found on the guest stack above it (a
++// word that points just past a jsr/bsr in RAM). Headers that reach the FIFO by DMA from RAM no
++// burst wrote are counted as "unknown".
++//
++// The counts go to the log every 10 seconds and to the end-of-run report. Clicking the right
++// stick hides the next most frequent source (its polygons drawn with blend factors zero and
++// one), with its number shown after the FPS counter, so a video names what each source draws.
++struct TaTagDiag {
++    using Sig = std::array<std::uint32_t, 5>;
++    struct Source {
++        Sig sig{};
++        std::uint64_t total = 0, window = 0;
++        std::uint32_t textures[4]{};
++        unsigned ntex = 0;
++    };
++    dream::sh4::Ctx* ctx = nullptr;
++    const std::uint8_t* ram = nullptr;
++    std::vector<std::uint16_t> chunk_tag = std::vector<std::uint16_t>(1u << 19, 0);  // RAM / 32
++    std::map<Sig, std::uint16_t> ids;  // signature -> id (1-based)
++    std::vector<Source> sources{Source{}};  // [0]: unknown
++    std::uint64_t headers = 0, from_dma = 0, from_cpu = 0;
++    int hidden = 0;          // a source id, 0 for none
++    unsigned hide_step = 0;  // how far down the ranking the right stick has gone
++
++    static bool is_header(std::uint32_t pcw) {
++        const unsigned type = pcw >> 29;
++        return (type == 4 || type == 5) && ((pcw >> 24) & 7u) == 2u;
++    }
++    std::uint32_t ram16(std::uint32_t phys) const {
++        const std::uint32_t o = phys & 0x00FFFFFEu;
++        return static_cast<std::uint32_t>(ram[o]) | (static_cast<std::uint32_t>(ram[o + 1]) << 8);
++    }
++    std::uint32_t ram32(std::uint32_t phys) const {
++        return ram16(phys) | (ram16(phys + 2) << 16);
++    }
++    bool is_return(std::uint32_t v) const {
++        const std::uint32_t phys = v & 0x1FFFFFFFu;
++        if ((v & 1u) || phys < 0x0C010004u || phys >= 0x0D000000u)
++            return false;
++        const std::uint32_t h = ram16(phys - 4);
++        return (h & 0xF0FFu) == 0x400Bu || (h & 0xF000u) == 0xB000u || (h & 0xF0FFu) == 0x0003u;
++    }
++    std::uint16_t current() {
++        Sig sig{};
++        sig[0] = ctx->pr & 0x1FFFFFFFu;
++        unsigned n = 1;
++        const std::uint32_t sp = ctx->r[15] & 0x1FFFFFFCu;
++        if ((sp & 0x1C000000u) == 0x0C000000u)
++            for (std::uint32_t i = 0; i < 64 && n < sig.size(); ++i) {
++                const std::uint32_t v = ram32(sp + 4 * i);
++                if (is_return(v) && (v & 0x1FFFFFFFu) != sig[n - 1])
++                    sig[n++] = v & 0x1FFFFFFFu;
++            }
++        auto it = ids.find(sig);
++        if (it != ids.end())
++            return it->second;
++        if (sources.size() >= 0xFFFF)
++            return 0;
++        const auto id = static_cast<std::uint16_t>(sources.size());
++        Source src;
++        src.sig = sig;
++        sources.push_back(src);
++        ids.emplace(sig, id);
++        return id;
++    }
++    void sq_ram(std::uint32_t dest, const std::uint32_t* words) {
++        const std::uint32_t slot = (dest & 0x00FFFFFFu) >> 5;
++        chunk_tag[slot] = is_header(words[0]) ? current() : 0;
++    }
++    std::uint64_t next_log = 0;
++    void header(std::vector<std::uint32_t>& stream, std::size_t at, std::uint32_t feed_src) {
++        ++headers;
++        if (ctx->cycles >= next_log) {  // every 10 guest seconds
++            if (next_log)
++                log_window(static_cast<double>(ctx->cycles) / 200e6);
++            next_log = ctx->cycles + 2'000'000'000ull;
++        }
++        std::uint16_t id;
++        if (feed_src) {
++            ++from_dma;
++            id = chunk_tag[(feed_src & 0x00FFFFFFu) >> 5];
++        } else {
++            ++from_cpu;
++            id = current();
++        }
++        Source& s = sources[id];
++        ++s.total;
++        ++s.window;
++        const std::uint32_t tcw = stream[at + 3] & 0x001FFFFFu;  // texture address, 8-byte units
++        bool seen = false;
++        for (unsigned i = 0; i < s.ntex; ++i) seen = seen || s.textures[i] == tcw;
++        if (!seen && s.ntex < 4)
++            s.textures[s.ntex++] = tcw;
++        if (hidden && id == hidden)
++            stream[at + 2] = (stream[at + 2] & 0x03FFFFFFu) | (0u << 29) | (1u << 26);
++    }
++    std::vector<std::uint16_t> ranking(bool window) const {
++        std::vector<std::uint16_t> r;
++        for (std::size_t i = 1; i < sources.size(); ++i)
++            if ((window ? sources[i].window : sources[i].total) > 0)
++                r.push_back(static_cast<std::uint16_t>(i));
++        std::sort(r.begin(), r.end(), [&](std::uint16_t a, std::uint16_t b) {
++            return window ? sources[a].window > sources[b].window
++                          : sources[a].total > sources[b].total;
++        });
++        return r;
++    }
++    std::string describe(std::uint16_t id) const {
++        const Source& s = sources[id];
++        char buf[256];
++        std::snprintf(buf, sizeof buf,
++                      "#%u pr %08x stack %08x %08x %08x %08x tex %05x %05x %05x %05x", id, s.sig[0],
++                      s.sig[1], s.sig[2], s.sig[3], s.sig[4], s.ntex > 0 ? s.textures[0] : 0,
++                      s.ntex > 1 ? s.textures[1] : 0, s.ntex > 2 ? s.textures[2] : 0,
++                      s.ntex > 3 ? s.textures[3] : 0);
++        return buf;
++    }
++    // Right stick: hide the next source down the last window's ranking (none after the 12th).
++    void step() {
++        const auto r = ranking(false);
++        hide_step = (hide_step + 1) % 13;
++        hidden = hide_step == 0 || hide_step > r.size() ? 0 : r[hide_step - 1];
++        if (hidden)
++            std::printf("[tags] hiding %s\n", describe(static_cast<std::uint16_t>(hidden)).c_str());
++        else
++            std::printf("[tags] hiding nothing\n");
++        std::fflush(stdout);
++    }
++    void log_window(double guest_s) {
++        const auto r = ranking(true);
++        std::uint64_t sum = sources[0].window;
++        for (auto id : r) sum += sources[id].window;
++        std::printf("[tags] %.0f s: %llu translucent headers, unknown %llu\n", guest_s,
++                    static_cast<unsigned long long>(sum),
++                    static_cast<unsigned long long>(sources[0].window));
++        for (std::size_t i = 0; i < r.size() && i < 10; ++i)
++            std::printf("[tags]   %6llu %s\n", static_cast<unsigned long long>(sources[r[i]].window),
++                        describe(r[i]).c_str());
++        for (auto& s : sources) s.window = 0;
++        std::fflush(stdout);
++    }
++    std::string report() const {
++        std::string out;
++        char buf[160];
++        std::snprintf(buf, sizeof buf,
++                      "translucent polygon sources (--ta-tags): %llu headers, %llu by DMA, %llu "
++                      "from the CPU, %llu unknown, %zu sources\n",
++                      static_cast<unsigned long long>(headers),
++                      static_cast<unsigned long long>(from_dma),
++                      static_cast<unsigned long long>(from_cpu),
++                      static_cast<unsigned long long>(sources[0].total), sources.size() - 1);
++        out += buf;
++        const auto r = ranking(false);
++        for (std::size_t i = 0; i < r.size() && i < 60; ++i) {
++            std::snprintf(buf, sizeof buf, "  %10llu ",
++                          static_cast<unsigned long long>(sources[r[i]].total));
++            out += buf;
++            out += describe(r[i]);
++            out += "\n";
++        }
++        return out;
++    }
++};
++TaTagDiag* g_tags = nullptr;
++
+ struct Live {
+     Live(dream::mem::DcMemory& memory, const dream::pvr::Core& pvr) : memory_(memory), pvr_(pvr) {}
+     ~Live() { stop_render_thread(); }  // SA-nx: before what the render thread uses goes away
+@@ -872,9 +1046,9 @@ struct Live {
+         // takes the held copy through the CPU path; the colour image has the texture in it.
+         if (from_renderer && gpu_present && !holding_frame && !menu.is_open() && !port.is_open()) {
+             presenter.copy_from(cmd, off_->colour_image(), shown.width, shown.height);
+-            if (show_fps)
++            if (show_fps || g_tags)
+                 draw_counter_tile(shown.width);
+-            if (show_fps && !counter_tile.empty())
++            if ((show_fps || g_tags) && !counter_tile.empty())
+                 presenter.overlay(cmd, counter_tile.data(), counter_x, counter_y, counter_w,
+                                   counter_h);
+             finish_present(image, cmd);
+@@ -937,8 +1111,15 @@ struct Live {
+         const bool want_save = presented % 300 == 0;
+         const bool want_shot = window.pressed(dream::render::vk::Control::Screenshot) ||
+                                (screenshot_at && presented == screenshot_at);
+-        const bool want_capture = window.pressed(dream::render::vk::Control::Capture) ||
+-                                  (capture_at && presented == capture_at) || capture_due_;
++        const bool capture_key = window.pressed(dream::render::vk::Control::Capture);
++#ifdef __SWITCH__
++        // SA-nx Test 2.3: the right stick is bound only to step --ta-tags; it never captures.
++        const bool capture_by_key = false;
++#else
++        const bool capture_by_key = capture_key && !g_tags;
++#endif
++        const bool want_capture =
++            capture_by_key || (capture_at && presented == capture_at) || capture_due_;
+         capture_due_ = false;
+         if (want_save || want_shot || want_capture)
+             render_wait();
+@@ -951,6 +1132,10 @@ struct Live {
+         }
+         if (want_shot)
+             screenshot();
++        // SA-nx Test 2.3: with translucent polygon tags on, the capture key (the right stick on
++        // the Switch) steps the hidden source instead of capturing.
++        if (capture_key && g_tags)
++            g_tags->step();
+         if (want_capture)
+             capture();
+     }
+@@ -959,7 +1144,7 @@ struct Live {
+     // the GPU (Presenter::overlay). The translucent panel the CPU path blends is opaque here,
+     // since the pixels underneath are not on the CPU to blend with.
+     void draw_counter_tile(std::uint32_t frame_width) {
+-        char line[96];
++        char line[112];
+         std::snprintf(line, sizeof line, "%.1f FPS  %.2fX%s%s%s%s%s%s", fps_shown, speed_shown,
+                       present_ab_s_ > 0 ? (present_ab_wait_ ? "  WAIT" : "  NO WAIT") : "",
+                       translucency_ab_mode_.load() >= 0 ? "  " : "",
+@@ -967,6 +1152,10 @@ struct Live {
+                       depth_ab_mode_.load() >= 0 ? "  " : "",
+                       depth_ab_mode_.load() >= 0 ? depth_label(depth_ab_mode_.load()) : "",
+                       clip_ab_mode_.load() < 0 ? "" : clip_ab_mode_.load() ? "  CLIP ON" : "  CLIP OFF");
++        if (g_tags) {  // SA-nx Test 2.3: the hidden translucent source
++            const std::size_t used = std::strlen(line);
++            std::snprintf(line + used, sizeof line - used, "  TAG %d", g_tags->hidden);
++        }
+         dream::render::TextStyle style;
+         style.scale = std::max(2u, 2u * (frame_width / kGuestWidth));
+         style.bg = 0;
+@@ -1429,7 +1618,7 @@ struct Live {
+     // Drawn into the frame the presenter is about to upload, so its size follows --scale and it
+     // stays the same size relative to the picture however the window is resized.
+     void draw_counter(std::uint32_t* px, std::uint32_t w, std::uint32_t h) {
+-        char line[96];
++        char line[112];
+         std::snprintf(line, sizeof line, "%.1f FPS  %.2fX%s%s%s%s%s%s", fps_shown, speed_shown,
+                       present_ab_s_ > 0 ? (present_ab_wait_ ? "  WAIT" : "  NO WAIT") : "",
+                       translucency_ab_mode_.load() >= 0 ? "  " : "",
+@@ -1437,6 +1626,10 @@ struct Live {
+                       depth_ab_mode_.load() >= 0 ? "  " : "",
+                       depth_ab_mode_.load() >= 0 ? depth_label(depth_ab_mode_.load()) : "",
+                       clip_ab_mode_.load() < 0 ? "" : clip_ab_mode_.load() ? "  CLIP ON" : "  CLIP OFF");
++        if (g_tags) {  // SA-nx Test 2.3: the hidden translucent source
++            const std::size_t used = std::strlen(line);
++            std::snprintf(line + used, sizeof line - used, "  TAG %d", g_tags->hidden);
++        }
+         dream::render::TextStyle style;
+         // One text pixel per two guest pixels at --scale 1, and the same apparent size at every
+         // scale above it, so the counter neither disappears nor swamps the picture.
+@@ -1721,6 +1914,48 @@ struct SerialCapture final : dream::mem::MmioHandler {
+     }
+ };
+ 
++// SA-nx (Test 2.3): the running configuration, for naming the overlay file an untranslated
++// target belonged to (report_text). Set once the disc has picked its configuration.
++const dream::translator::GameConfig* g_report_cfg = nullptr;
++
++// Which overlay files ([[relocations]] with a file) held these 32 bytes at this address: the
++// module or cutscene that was in RAM when the target was reached.
++std::string overlay_holders(std::uint32_t phys, const std::array<std::uint8_t, 32>& bytes) {
++    static std::unordered_map<std::string, std::vector<char>> cache;
++    std::string out;
++    if (!g_report_cfg)
++        return out;
++    for (const auto& r : g_report_cfg->relocations) {
++        if (r.file.empty())
++            continue;
++        const std::uint32_t dest = r.dest & 0x1FFFFFFFu;
++        if (phys < dest || phys >= dest + r.size)
++            continue;
++        const std::filesystem::path path =
++            r.file.is_absolute() ? r.file : g_report_cfg->dir / r.file;
++        auto it = cache.find(path.string());
++        if (it == cache.end()) {
++            std::vector<char> data;
++            if (std::FILE* f = std::fopen(path.string().c_str(), "rb")) {
++                char chunk[65536];
++                std::size_t n;
++                while ((n = std::fread(chunk, 1, sizeof chunk, f)) > 0)
++                    data.insert(data.end(), chunk, chunk + n);
++                std::fclose(f);
++            }
++            it = cache.emplace(path.string(), std::move(data)).first;
++        }
++        const std::size_t off = r.source + (phys - dest);
++        if (off + 32 > it->second.size() || std::memcmp(it->second.data() + off, bytes.data(), 32))
++            continue;
++        char buf[160];
++        std::snprintf(buf, sizeof buf, "%s%s+0x%zx", out.empty() ? "" : ", ",
++                      r.file.filename().string().c_str(), off);
++        out += buf;
++    }
++    return out;
++}
++
+ std::string report_text(dream::System& sys, dream::hle::Bios& bios, const dream::pvr::Core& pvr,
+                         const char* stop, double host_seconds, const std::vector<char>& image,
+                         std::uint32_t image_base, const dream::maple::Bus& maple,
+@@ -1965,6 +2200,30 @@ std::string report_text(dream::System& sys, dream::hle::Bios& bios, const dream:
+             s += buf;
+         }
+     }
++    // Overlay targets: the file whose bytes were in RAM when the target was reached.
++    for (const auto& rec : sys.untranslated.records()) {
++        const std::uint32_t phys = rec.addr & 0x1FFFFFFFu;
++        const auto it = sys.untranslated_bytes.find(phys);
++        if (it == sys.untranslated_bytes.end())
++            continue;
++        const std::uint32_t link = phys | 0x0C000000u;
++        if (link >= image_base && link < image_base + image.size())
++            continue;  // the main program: the loop above covers it
++        std::string held = overlay_holders(phys, it->second);
++        if (held.empty()) {
++            // The overlay files are not next to the configuration (the Switch reads them from
++            // the disc): the bytes themselves, matched against the files afterwards.
++            held = "bytes";
++            for (std::uint8_t b : it->second) {
++                std::snprintf(buf, sizeof buf, " %02x", b);
++                held += buf;
++            }
++        }
++        std::snprintf(buf, sizeof buf, "  0x%08x: in ", rec.addr);
++        s += buf;
++        s += held;
++        s += "\n";
++    }
+     std::snprintf(buf, sizeof buf, "unmapped memory accesses: %llu\n",
+                   static_cast<unsigned long long>(sys.memory.faults().total()));
+     s += buf;
+@@ -2363,6 +2622,7 @@ int main(int argc, char** argv) {
+     std::string pipeline_cache_file;  // SA-nx: --pipeline-cache FILE (default on the Switch)
+     std::string idle_skip;            // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...]
+     bool quick_exit = false;          // SA-nx: --quick-exit, no end-of-run report
++    bool ta_tags = false;             // SA-nx Test 2.3: --ta-tags (TaTagDiag)
+     bool render_thread = true;        // SA-nx: --no-render-thread
+ #ifdef __SWITCH__
+     bool aica_thread = true;  // SA-nx: --aica-thread / --no-aica-thread
+@@ -2406,6 +2666,8 @@ int main(int argc, char** argv) {
+             config = argv[++i];
+         else if (!std::strcmp(argv[i], "--quick-exit"))
+             quick_exit = true;
++        else if (!std::strcmp(argv[i], "--ta-tags"))
++            ta_tags = true;
+         else if (!std::strcmp(argv[i], "--report") && i + 1 < argc)
+             report = argv[++i];
+         else if (!std::strcmp(argv[i], "--stop-on-ta"))
+@@ -2774,6 +3036,20 @@ int main(int argc, char** argv) {
+     dream::pvr::Core pvr(sys.sched, sys.holly, sys.spg, sys.memory);
+     sys.memory.map_mmio(dream::pvr::Core::kRegBase, dream::pvr::Core::kRegEnd, &pvr);
+     sys.memory.map_mmio(dream::pvr::Core::kFifoBase, dream::pvr::Core::kFifoEnd, &pvr);
++    // SA-nx Test 2.3: --ta-tags (TaTagDiag).
++    TaTagDiag tag_diag;
++    if (ta_tags) {
++        tag_diag.ctx = &sys.ctx;
++        tag_diag.ram = sys.memory.ram();
++        g_tags = &tag_diag;
++        sys.memory.on_sq_ram = [](std::uint32_t dest, const std::uint32_t* words) {
++            g_tags->sq_ram(dest, words);
++        };
++        pvr.ta.on_translucent_header = [&pvr](std::size_t at) {
++            g_tags->header(pvr.ta.stream, at, pvr.ta_feed_src);
++        };
++        std::printf("[tags] recording translucent polygon sources; the right stick hides one\n");
++    }
+     // The hook fires before the chunk is parsed, so `ta.chunks` is still zero when the stop
+     // throws; the success check below has to read this flag rather than the counter.
+     bool reached_ta = false;
+@@ -3697,6 +3973,7 @@ int main(int argc, char** argv) {
+     // configuration. Building them (every untranslated call target, every relocation candidate,
+     // the device counters) took about a minute on the Switch after the player quit; a release
+     // has no use for them.
++    g_report_cfg = &cfg;
+     const std::string text = quick_exit ? std::string()
+                                         : report_text(sys, bios, pvr, stop, host_s, bytes,
+                                                       cfg.link_address, maple, pad_ptr, card_ptr,
+@@ -3719,6 +3996,8 @@ int main(int argc, char** argv) {
+                         static_cast<unsigned long long>(card_ptr->block_writes),
+                         static_cast<unsigned long long>(card_ptr->saves));
+     }
++    if (g_tags && !quick_exit)
++        std::fputs(g_tags->report().c_str(), stdout);
+     if (!quick_exit) {
+         const std::string rel = suggest_relocations(sys, bytes, cfg.link_address, cfg.load_address,
+                                                     ipbin, cfg.relocations);
+@@ -3806,6 +4085,8 @@ int main(int argc, char** argv) {
+     if (!report.empty()) {
+         std::ofstream o(report);
+         o << text;
++        if (g_tags && !quick_exit)
++            o << g_tags->report();
+     }
+     if (stop_on_ta && !reached_ta && rc == 0)
+         rc = 1;
+diff --git a/runtime/include/dream/runtime/mem/dc_memory.h b/runtime/include/dream/runtime/mem/dc_memory.h
+index 15fea86..b5c54e5 100644
+--- a/runtime/include/dream/runtime/mem/dc_memory.h
++++ b/runtime/include/dream/runtime/mem/dc_memory.h
+@@ -169,6 +169,8 @@ public:
+     // guest's cycle count here, so a timer or drive status read sees the present rather than the
+     // last interrupt poll (Katana's syTmrGetCount busy-waits on TMU0 between polls).
+     std::function<void()> on_device_access;
++    // SA-nx (Test 2.3, --ta-tags): every store-queue burst that lands in RAM (dest, its 8 words).
++    std::function<void(std::uint32_t dest, const std::uint32_t* words)> on_sq_ram;
+     // Development write watch: stores that touch [watch_lo, watch_hi) call on_watch_write with
+     // the guest address and value (the launcher's DREAM_WATCH_WRITE).
+     // (watch_lo and watch_hi are Memory's, so the inline store path can see them.)
+diff --git a/runtime/include/dream/runtime/pvr/core.h b/runtime/include/dream/runtime/pvr/core.h
+index c79bb89..ee95aba 100644
+--- a/runtime/include/dream/runtime/pvr/core.h
++++ b/runtime/include/dream/runtime/pvr/core.h
+@@ -47,6 +47,9 @@ public:
+     std::uint64_t chunks = 0, invalid = 0;
+     unsigned current_list = 7;          // 7: none open
+     std::vector<std::uint32_t> stream;  // raw parameter words since the last list init
++    // SA-nx (Test 2.3, --ta-tags): each translucent polygon or sprite header, by the index of its
++    // first word in `stream` (the hook may edit the header there).
++    std::function<void(std::size_t at)> on_translucent_header;
+ 
+     // Sizes from the parameter control word (Flycast TaTypeLut): a 64-byte polygon header is an
+     // intensity-coloured textured polygon with offset colour, or an intensity two-volume polygon;
+@@ -90,6 +93,9 @@ public:
+     const std::uint32_t* reg_block() const noexcept { return regs_.data(); }
+ 
+     Ta ta;
++    // SA-nx (Test 2.3): the RAM address the chunk being fed came from (channel 2 DMA), 0 for the
++    // CPU writing the FIFO itself.
++    std::uint32_t ta_feed_src = 0;
+     std::function<void()> on_first_ta_data;
+     // Called when the guest starts a render, with the parameter stream that render will draw.
+     // The renderer (and the launcher's --dump-ta) hangs off this.
+diff --git a/runtime/include/dream/runtime/sh4/native_override.h b/runtime/include/dream/runtime/sh4/native_override.h
+new file mode 100644
+index 0000000..6bfbd18
+--- /dev/null
++++ b/runtime/include/dream/runtime/sh4/native_override.h
+@@ -0,0 +1,20 @@
++#pragma once
++// SA-nx: a hand-written native replacement for a translated function (Test 2.3: the movie
++// player's IDCT). Kept out of abi.h, which every translated unit includes: a change there
++// recompiles the whole game.
++#include <cstddef>
++#include <cstdint>
++
++#include "dream/runtime/sh4/abi.h"
++
++namespace dream::sh4 {
++
++// Registered by a static initialiser; when a table is registered (or a variant selected), every
++// entry at that address takes `fn` in place of its translation, keeping its signature and its
++// resume function, so an overlay still runs it only while its own bytes are in RAM and an
++// interrupted call still resumes in the translation.
++void register_native_override(std::uint32_t address, GuestFn fn) noexcept;
++// How many table entries the overrides replaced (for the log).
++std::size_t native_overrides_applied() noexcept;
++
++}  // namespace dream::sh4
+diff --git a/runtime/include/dream/runtime/system.h b/runtime/include/dream/runtime/system.h
+index cdb4e69..a3f4d71 100644
+--- a/runtime/include/dream/runtime/system.h
++++ b/runtime/include/dream/runtime/system.h
+@@ -11,6 +11,7 @@
+ #include <stdexcept>
+ #include <string>
+ #include <utility>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include "dream/runtime/holly/intc.h"
+@@ -75,6 +76,11 @@ public:
+     // (target, call site) of the first untranslated calls, for the launcher report.
+     std::vector<std::pair<std::uint32_t, std::uint32_t>> untranslated_sites;
+     mem::FaultLog untranslated;  // call targets with no translation (size field = 4, write = 0)
++    // SA-nx (Test 2.3): the 32 bytes at each untranslated target when it was first reached (the
++    // first 512 targets). Overlay code (modules, cutscenes) is gone from RAM by the end of the
++    // run, so the report names the file that held it from these bytes instead.
++    std::unordered_map<std::uint32_t, std::array<std::uint8_t, 32>> untranslated_bytes;
++    void note_untranslated_bytes(::dream::Memory& m, std::uint32_t target);
+     // Dev interpreter (DREAM_DEV_INTERPRETER only; zero otherwise)
+     std::uint64_t interpreter_runs = 0, interpreted_instructions = 0, interpreter_native_calls = 0;
+ 
+diff --git a/runtime/src/holly/sysblock.cpp b/runtime/src/holly/sysblock.cpp
+index 3b884c1..35861bf 100644
+--- a/runtime/src/holly/sysblock.cpp
++++ b/runtime/src/holly/sysblock.cpp
+@@ -105,8 +105,10 @@ void SysBlock::ch2_dma() {
+         std::uint32_t words[8];
+         for (std::uint32_t off = 0; off + 32 <= len; off += 32) {
+             for (unsigned k = 0; k < 8; ++k) words[k] = memory_.read32(src + off + 4 * k);
++            pvr_.ta_feed_src = src + off;
+             pvr_.write_burst(pvr::Core::kFifoBase + dst, words);
+         }
++        pvr_.ta_feed_src = 0;
+         ch2_ta_bytes += len;
+         // The YUV converter has its own end-of-transfer interrupt, separate from the channel-2 one
+         // below: hardware raises it when the converter has consumed the macroblocks it was told to
+diff --git a/runtime/src/mem/dc_memory.cpp b/runtime/src/mem/dc_memory.cpp
+index 47637cb..55662fa 100644
+--- a/runtime/src/mem/dc_memory.cpp
++++ b/runtime/src/mem/dc_memory.cpp
+@@ -456,6 +456,8 @@ void DcMemory::sq_flush(std::uint32_t a) {
+             }
+         std::memcpy(t.bytes, words, 32);
+         note_vram_write(t.bytes, 32);
++        if (on_sq_ram)
++            on_sq_ram(dest, words);
+         // A burst into RAM is eight stores as far as anything watching memory is concerned. Until
+         // this was here the hash and the watch saw none of them.
+         if (tracing_writes())
+diff --git a/runtime/src/pvr/core.cpp b/runtime/src/pvr/core.cpp
+index 876a4c2..49294bb 100644
+--- a/runtime/src/pvr/core.cpp
++++ b/runtime/src/pvr/core.cpp
+@@ -103,6 +103,8 @@ void Ta::feed(const std::uint32_t words[8]) {
+             }
+             if (current_list < 5)
+                 ++lists[current_list].polygons;
++            if (current_list == 2 && on_translucent_header)
++                on_translucent_header(stream.size() - 8);
+             const bool v64 = vertex_is_64(pcw);
+             if (header_is_64(pcw))
+                 state_ = v64 ? kPlhv64 : kPlhv32;
+@@ -117,6 +119,8 @@ void Ta::feed(const std::uint32_t words[8]) {
+                 ++lists[current_list].sprites;
+                 ++lists[current_list].chunks;
+             }
++            if (current_list == 2 && on_translucent_header)
++                on_translucent_header(stream.size() - 8);
+             state_ = kPlv64;  // sprite vertices are 64 bytes
+             return;
+         case kVertex:
+diff --git a/runtime/src/sh4/abi_bare.cpp b/runtime/src/sh4/abi_bare.cpp
+index 51b60e4..f4c130b 100644
+--- a/runtime/src/sh4/abi_bare.cpp
++++ b/runtime/src/sh4/abi_bare.cpp
+@@ -11,6 +11,7 @@
+ #include <vector>
+ 
+ #include "dream/runtime/sh4/abi.h"
++#include "dream/runtime/sh4/native_override.h"
+ #include "dream/runtime/sh4/idle_skip.h"
+ #ifdef DREAM_DEV_INTERPRETER
+ #include "dream/runtime/devinterp/replay.h"
+@@ -99,6 +100,20 @@ void flush_fn_cache() noexcept {
+ 
+ }  // namespace
+ 
++namespace {
++std::vector<std::pair<std::uint32_t, GuestFn>>& native_overrides() {
++    static std::vector<std::pair<std::uint32_t, GuestFn>> v;  // filled by static initialisers
++    return v;
++}
++std::size_t g_overrides_applied = 0;
++}  // namespace
++
++void register_native_override(std::uint32_t address, GuestFn fn) noexcept {
++    native_overrides().emplace_back(address & 0x1FFFFFFFu, fn);
++}
++
++std::size_t native_overrides_applied() noexcept { return g_overrides_applied; }
++
+ void register_functions(const FunctionEntry* entries, std::size_t count) noexcept {
+     flush_fn_cache();
+     // Keyed by physical address so every RAM alias (P0/P1/P2/P3) of an entry resolves in O(log n).
+@@ -114,6 +129,13 @@ void register_functions(const FunctionEntry* entries, std::size_t count) noexcep
+             return a.address < b.address;
+         return (a.signature != nullptr) > (b.signature != nullptr);
+     });
++    // SA-nx: native replacements (register_native_override).
++    for (const auto& [address, fn] : native_overrides())
++        for (auto& e : t)
++            if (e.address == address && e.fn != fn) {
++                e.fn = fn;
++                ++g_overrides_applied;
++            }
+ }
+ 
+ namespace {
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index ce729df..d4ce57f 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -154,9 +154,20 @@ void System::on_rte(sh4::Ctx& c, ::dream::Memory& m) {
+     // The emitted `return` after rte() unwinds to enter_exception's call site.
+ }
+ 
++void System::note_untranslated_bytes(::dream::Memory& m, std::uint32_t target) {
++    const std::uint32_t phys = target & 0x1FFFFFFFu;
++    if (untranslated_bytes.size() >= 512 || untranslated_bytes.count(phys))
++        return;
++    std::array<std::uint8_t, 32> b{};
++    for (std::uint32_t i = 0; i < 32; ++i)
++        b[i] = static_cast<std::uint8_t>(m.read8((phys | 0x80000000u) + i));
++    untranslated_bytes.emplace(phys, b);
++}
++
+ void System::on_untranslated(sh4::Ctx& c, ::dream::Memory& m, std::uint32_t target) {
+     // Recorded either way: the log is what the next translate pass reads (ADR 2).
+     untranslated.record(target, 4, false);
++    note_untranslated_bytes(m, target);
+     if (untranslated_sites.size() < 32)
+         untranslated_sites.emplace_back(target, c.pc);
+ #ifdef DREAM_DEV_INTERPRETER
+@@ -179,6 +190,7 @@ void System::on_untranslated(sh4::Ctx& c, ::dream::Memory& m, std::uint32_t targ
+ 
+ void System::on_resume(sh4::Ctx& c, ::dream::Memory& m, std::uint32_t pc) {
+     untranslated.record(pc, 4, false);
++    note_untranslated_bytes(m, pc);
+     if (untranslated_sites.size() < 32)
+         untranslated_sites.emplace_back(pc, c.pc);
+ #ifdef DREAM_DEV_INTERPRETER
+diff --git a/runtime/tests/test_pvr.cpp b/runtime/tests/test_pvr.cpp
+index 3575775..559dab5 100644
+--- a/runtime/tests/test_pvr.cpp
++++ b/runtime/tests/test_pvr.cpp
+@@ -180,3 +180,29 @@ TEST_CASE("pvr: YUV converter, direct video memory writes match the write32 path
+     CHECK(fast.second == slow.second);
+     CHECK(std::count(fast.first.begin(), fast.first.end(), 0) < 64);  // it wrote the texture
+ }
++
++TEST_CASE("pvr: the translucent header hook sees translucent polygons and sprites only (SA-nx)") {
++    Rig r;
++    std::vector<std::size_t> seen;
++    r.core.ta.on_translucent_header = [&](std::size_t at) { seen.push_back(at); };
++    r.list_init();
++    r.chunk(Rig::pcw(pvr::kPolygonOrModVol, pvr::kOpaque, 0x02));
++    r.chunk(Rig::pcw(pvr::kVertex, 0, 0, true));
++    r.chunk(Rig::pcw(pvr::kEndOfList, pvr::kOpaque));
++    r.chunk(Rig::pcw(pvr::kPolygonOrModVol, pvr::kTranslucent, 0x02));  // chunk 3
++    r.chunk(Rig::pcw(pvr::kVertex, 0, 0, true));
++    r.chunk(Rig::pcw(pvr::kSprite, pvr::kTranslucent, 0x08));  // chunk 5
++    r.chunk(Rig::pcw(pvr::kVertex, 0, 0, true));
++    r.chunk(Rig::pcw(pvr::kVertex, 0, 0, true));
++    r.chunk(Rig::pcw(pvr::kEndOfList, pvr::kTranslucent));
++    REQUIRE(seen.size() == 2);
++    CHECK(seen[0] == 3 * 8);
++    CHECK(seen[1] == 5 * 8);
++    // A burst into RAM reports to on_sq_ram; the FIFO bursts above did not.
++    std::vector<std::uint32_t> rams;
++    r.sys.memory.on_sq_ram = [&](std::uint32_t dest, const std::uint32_t*) { rams.push_back(dest); };
++    r.sys.memory.set_qacr(0, 3u << 2);  // area 3: system RAM
++    r.sys.memory.sq_flush(0xE0000040u);
++    REQUIRE(rams.size() == 1);
++    CHECK((rams[0] & 0x1FFFFFFFu) == 0x0C000040u);
++}
+diff --git a/translator/src/main.cpp b/translator/src/main.cpp
+index 4b97420..dfbb49d 100644
+--- a/translator/src/main.cpp
++++ b/translator/src/main.cpp
+@@ -398,6 +398,20 @@ void write_functions_json(const std::string& path,
+     o << "  ]\n}\n";
+ }
+ 
++// SA-nx: writes `text` to `path` unless the file already holds exactly that.
++void write_if_changed(const std::string& path, const std::string& text) {
++    {
++        std::ifstream in(path, std::ios::binary);
++        if (in) {
++            std::string old((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++            if (old == text)
++                return;
++        }
++    }
++    std::ofstream o(path, std::ios::binary);
++    o << text;
++}
++
+ // Translate one image view (the main binary or a relocated copy) into DIR/<stem>.{cpp,h,json}.
+ int translate_view(const dream::translator::GameConfig& cfg, const dream::translator::Image& img,
+                    const std::vector<std::uint32_t>& seeds, const std::string& stem,
+@@ -430,16 +444,14 @@ int translate_view(const dream::translator::GameConfig& cfg, const dream::transl
+     }
+     const auto res = dream::translator::emit_unit(img, fns, opt);
+     const auto base = out_dir / stem;
+-    {
+-        std::ofstream o(base.string() + ".cpp");
+-        o << res.source;
+-        for (std::size_t i = 0; i < res.extra_sources.size(); ++i) {
+-            std::ofstream op(base.string() + "_part" + std::to_string(i + 1) + ".cpp");
+-            op << res.extra_sources[i];
+-        }
+-        std::ofstream h(base.string() + ".h");
+-        h << res.header;
+-    }
++    // SA-nx: a unit whose text has not changed is left alone, file time and all. The build runs
++    // the translation with restat, so only the units a config change actually touched are
++    // compiled again (a seed in the main program no longer recompiles every module and cutscene).
++    write_if_changed(base.string() + ".cpp", res.source);
++    for (std::size_t i = 0; i < res.extra_sources.size(); ++i)
++        write_if_changed(base.string() + "_part" + std::to_string(i + 1) + ".cpp",
++                         res.extra_sources[i]);
++    write_if_changed(base.string() + ".h", res.header);
+     write_functions_json(base.string() + ".functions.json", fns, r);
+     {
+         std::ofstream rep(base.string() + ".report.txt");

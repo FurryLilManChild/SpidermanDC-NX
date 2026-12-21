@@ -1,0 +1,4 @@
+# The patches carry dream-recomp's own line endings (some sources are CRLF): never convert them.
+*.patch -text
+# Scripts run on Linux (the Switch build) need LF.
+*.sh text eol=lf

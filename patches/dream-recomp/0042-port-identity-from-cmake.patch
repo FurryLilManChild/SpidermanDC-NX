@@ -1,0 +1,183 @@
+diff --git a/render/include/dream/render/port_identity.h b/render/include/dream/render/port_identity.h
+new file mode 100644
+index 0000000..82689e6
+--- /dev/null
++++ b/render/include/dream/render/port_identity.h
+@@ -0,0 +1,36 @@
++// DreamBase-NX: what makes a port this game's rather than another's. The values come from the
++// port's games/<id>/port.cmake: cmake/DreamBasePort.cmake writes them to dream_port_config.h in
++// the build directory and puts that directory on every target's include path.
++// Before the base, each port changed these lines by hand in its own patches (CTDC-nx, ZombieRev-nx
++// and CT2-nx 0025 and 0026, CT2-nx 0039). The defaults are CT2-nx 0.5.0's behaviour, so a build
++// that sets nothing acts as the base's example game did.
++#pragma once
++
++#if defined(__has_include)
++#if __has_include("dream_port_config.h")
++#include "dream_port_config.h"
++#endif
++#endif
++
++// The app's folder on the SD card. Options, bindings and the pipeline cache live there.
++#ifndef DREAM_PORT_SD_DIR
++#define DREAM_PORT_SD_DIR "sdmc:/switch/dreambase"
++#endif
++// The game id: file names in that folder (<id>_options.txt, <id>_pipelines.bin).
++#ifndef DREAM_PORT_ID
++#define DREAM_PORT_ID "dreambase"
++#endif
++// The port menu's header.
++#ifndef DREAM_PORT_BANNER
++#define DREAM_PORT_BANNER "DREAMBASE"
++#endif
++// 0: low latency only (every drawn frame shown; the rule for 60 fps games, FurryLilManChild on CTDC-nx).
++// 1: the FRAME PACING row offers "smooth" too (SA-nx's choice for a 30 fps game).
++#ifndef DREAM_PORT_PACING_CHOICE
++#define DREAM_PORT_PACING_CHOICE 0
++#endif
++// 0: no TRANSLUCENCY row; per triangle everywhere (CT2-nx, FurryLilManChild 2026-11-06).
++// 1: the row is offered, and the menu's mode applies in play (SA-nx, CTDC-nx, ZombieRev-nx).
++#ifndef DREAM_PORT_TRANSLUCENCY_ROW
++#define DREAM_PORT_TRANSLUCENCY_ROW 0
++#endif
+diff --git a/render/include/dream/render/port_menu.h b/render/include/dream/render/port_menu.h
+index 464fda9..092bdbc 100644
+--- a/render/include/dream/render/port_menu.h
++++ b/render/include/dream/render/port_menu.h
+@@ -11,6 +11,8 @@
+ #include <string>
+ #include <string_view>
+ 
++#include "dream/render/port_identity.h"
++
+ namespace dream::render {
+ 
+ struct PortOptions {
+@@ -42,6 +44,7 @@ struct PortOptions {
+     // the render thread is behind).
+     // CTDC-nx and ZombieRev-nx: always 1. Both are 60 fps games that must show every frame they
+     // draw, so smooth is not offered and an options file cannot turn it back on (FurryLilManChild, 2026-11-04).
++    // DreamBase-NX: DREAM_PORT_PACING_CHOICE 1 offers smooth again (a 30 fps game's choice).
+     int pacing = 1;
+ 
+     std::string to_text() const;
+@@ -109,9 +112,9 @@ private:
+         if (row == kSnapshot)
+             return show_snapshot;
+         if (row == kPacing)
+-            return false;  // CTDC-nx: no frame pacing choice (see PortOptions::pacing)
++            return DREAM_PORT_PACING_CHOICE != 0;  // CTDC-nx: none for 60 fps games
+         if (row == kTranslucency)
+-            return false;  // CT2-nx: per triangle always (FurryLilManChild, 2026-11-06)
++            return DREAM_PORT_TRANSLUCENCY_ROW != 0;  // CT2-nx: per triangle always
+         return (row != kCpu && row != kGpu && row != kMem) || clock_;
+     }
+ 
+diff --git a/render/src/port_menu.cpp b/render/src/port_menu.cpp
+index c4753c7..3ea3599 100644
+--- a/render/src/port_menu.cpp
++++ b/render/src/port_menu.cpp
+@@ -94,7 +94,7 @@ PortOptions PortOptions::from_text(std::string_view text) {
+         else if (key == "MEM_MHZ" && to_int(value, v))
+             o.mem_mhz = kMemSteps[step_index(kMemSteps, v)];
+         else if (key == "PACING")
+-            o.pacing = 1;  // CTDC-nx: low latency only, whatever the file says
++            o.pacing = DREAM_PORT_PACING_CHOICE && value == "smooth" ? 0 : 1;  // CTDC-nx: else latency only
+         else if (key == "SCALE")
+             o.scale = value == "1.5" ? 150 : (value == "2" || value == "3") ? 200 : 100;
+         else if (key == "TRANSLUCENCY")
+@@ -134,7 +134,9 @@ void PortMenu::adjust(int delta) {
+             options_.volume = std::clamp(options_.volume + delta * 10, 0, 100);
+             break;
+         case kPacing:
+-            break;  // CTDC-nx: hidden, low latency only
++            if (DREAM_PORT_PACING_CHOICE)
++                options_.pacing = options_.pacing == 1 ? 0 : 1;
++            break;  // CTDC-nx: hidden, low latency only, unless the port offers the choice
+         case kScale: {
+             static constexpr int kSteps[] = {100, 150, 200};
+             int i = options_.scale == 200 ? 2 : options_.scale == 150 ? 1 : 0;
+@@ -222,7 +224,7 @@ void PortMenu::draw(std::uint32_t* rgba, unsigned pitch, unsigned width, unsigne
+     fill_rect(rgba, pitch, width, height, cx, cy, card_w, banner_h, kUiOrange);
+     const TextStyle banner{kUiWhite, 0, s};
+     draw_text(rgba, pitch, width, height, cx + pad, cy + pad / 2 + static_cast<int>(s),
+-              "CRAZY TAXI 2", banner);
++              DREAM_PORT_BANNER, banner);
+ 
+     const int left = cx + pad, right = cx + card_w - pad;
+     int y = cy + banner_h + pad;
+diff --git a/render/src/vk/window_switch.cpp b/render/src/vk/window_switch.cpp
+index d9e64e0..f15981d 100644
+--- a/render/src/vk/window_switch.cpp
++++ b/render/src/vk/window_switch.cpp
+@@ -7,6 +7,7 @@
+ // the same binding screen work on both, and the Dreamcast's buttons sit where they did on a
+ // desktop pad.
+ #include <mutex>
++#include "dream/render/port_identity.h"
+ #include <switch.h>
+ #define VK_USE_PLATFORM_VI_NN 1
+ #include <vulkan/vulkan.h>
+@@ -565,7 +566,7 @@ void Window::destroy() {
+ 
+ // Beside the game, so the bindings travel with the app folder on the SD card.
+ std::string default_bindings_path() {
+-    return "sdmc:/switch/crazytaxi2/bindings.txt";
++    return DREAM_PORT_SD_DIR "/bindings.txt";
+ }
+ 
+ }  // namespace dream::render::vk
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index b6841ff..315ff28 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -85,6 +85,7 @@ void (*dream_port_on_thread)(const char* name) = nullptr;
+ #include "dream/render/display_list.h"
+ #include "dream/render/framebuffer.h"
+ #include "dream/render/input_menu.h"
++#include "dream/render/port_identity.h"
+ #include "dream/render/port_menu.h"
+ #include "dream/render/overlay.h"
+ #include "dream/render/vk/offscreen.h"
+@@ -1087,8 +1088,11 @@ struct Live {
+         const int ab_mode = translucency_ab_mode_.load();
+         // CT2-nx: the menu has no translucency row, so an options file that still names a mode
+         // does not pick one either: per triangle everywhere, unless the a/b is cycling them.
+-        (void)accurate_here;
+-        const int mode = ab_mode >= 0 ? ab_mode : 3;
++        // DreamBase-NX: a port with the row (DREAM_PORT_TRANSLUCENCY_ROW 1) gets SA-nx's rule back,
++        // the menu's mode in play and on character select, per triangle elsewhere.
++        const int mode = ab_mode >= 0                                  ? ab_mode
++                         : DREAM_PORT_TRANSLUCENCY_ROW && accurate_here ? options.translucency
++                                                                        : 3;
+         const bool per_pixel = mode == 0 || mode == 2;
+         off_->allow_oit = per_pixel;
+         off_->lean_oit = mode == 2;
+@@ -1098,7 +1102,8 @@ struct Live {
+         const int here = in_game ? 2 : charsel ? 1 : 0;
+         if (here != menu_logged_) {
+             menu_logged_ = here;
+-            std::printf("translucency here: per triangle (%s)\n",  // CT2-nx
++            std::printf("translucency here: %s (%s)\n",  // CT2-nx, DreamBase-NX
++                        DREAM_PORT_TRANSLUCENCY_ROW && here ? "the menu's choice" : "per triangle",
+                         here == 2 ? "play" : here == 1 ? "character select" : "title and menus");
+         }
+     }
+@@ -2969,7 +2974,7 @@ int main(int argc, char** argv) {
+         // SA-nx: the port menu's options.
+ #ifdef __SWITCH__
+         if (options_file.empty())
+-            options_file = "sdmc:/switch/crazytaxi2/crazytaxi2_options.txt";
++            options_file = DREAM_PORT_SD_DIR "/" DREAM_PORT_ID "_options.txt";
+ #endif
+         live->options_path = options_file;
+         live->load_options();
+@@ -2977,7 +2982,7 @@ int main(int argc, char** argv) {
+         // SA-nx: every pipeline earlier runs needed, built now instead of mid-play.
+ #ifdef __SWITCH__
+         if (pipeline_cache_file.empty())
+-            pipeline_cache_file = "sdmc:/switch/crazytaxi2/crazytaxi2_pipelines.bin";
++            pipeline_cache_file = DREAM_PORT_SD_DIR "/" DREAM_PORT_ID "_pipelines.bin";
+ #endif
+         if (!pipeline_cache_file.empty()) {
+             const auto from = std::chrono::steady_clock::now();

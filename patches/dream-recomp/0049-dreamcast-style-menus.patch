@@ -1,0 +1,1295 @@
+diff --git a/render/CMakeLists.txt b/render/CMakeLists.txt
+index 3099558..43d8bbb 100644
+--- a/render/CMakeLists.txt
++++ b/render/CMakeLists.txt
+@@ -15,6 +15,7 @@ add_library(dream_render STATIC
+   src/input.cpp
+   src/input_menu.cpp
+   src/port_menu.cpp  # SA-nx
++  src/ui_theme.cpp  # DreamBase-NX 0049
+   src/guard_band.cpp  # CT2-nx
+ )
+ target_include_directories(dream_render PUBLIC include)
+diff --git a/render/include/dream/render/input_menu.h b/render/include/dream/render/input_menu.h
+index 2f5a767..095e2b1 100644
+--- a/render/include/dream/render/input_menu.h
++++ b/render/include/dream/render/input_menu.h
+@@ -15,6 +15,7 @@
+ #include <vector>
+ 
+ #include "dream/render/input.h"
++#include "dream/render/ui_theme.h"
+ 
+ namespace dream::render {
+ 
+@@ -57,6 +58,13 @@ public:
+     void draw(std::uint32_t* rgba, unsigned pitch, unsigned width, unsigned height,
+               const std::vector<std::string>& devices) const;
+ 
++    // DreamBase-NX 0049: the footer's button badges, browsing and while waiting for an input. The
++    // PC's keys by default; the Switch layer sets its own buttons.
++    std::vector<ui::Hint> hints = {{"ARROWS", "MOVE", ui::kButtonKey},
++                                   {"RETURN", "BIND", ui::kButtonKey},
++                                   {"ESC", "CLOSE", ui::kButtonKey}};
++    std::vector<ui::Hint> hints_waiting = {{"ESC", "CANCEL", ui::kButtonKey}};
++
+ private:
+     // Rows above the bindings, then one row per control, then the rows below.
+     enum Row : int { kDeviceRow = 0, kDeadzoneRow, kRampRow, kStickRow, kFirstBinding };
+diff --git a/render/include/dream/render/port_identity.h b/render/include/dream/render/port_identity.h
+index 58b3e5d..dec9b15 100644
+--- a/render/include/dream/render/port_identity.h
++++ b/render/include/dream/render/port_identity.h
+@@ -20,6 +20,13 @@
+ #ifndef DREAM_PORT_ID
+ #define DREAM_PORT_ID "dreambase"
+ #endif
++// The port menu's LCD: the app's name and version (DreamBase-NX 0049).
++#ifndef DREAM_PORT_APP
++#define DREAM_PORT_APP "DREAMBASE-NX"
++#endif
++#ifndef DREAM_PORT_VERSION
++#define DREAM_PORT_VERSION "0.0.0"
++#endif
+ // The port menu's header.
+ #ifndef DREAM_PORT_BANNER
+ #define DREAM_PORT_BANNER "DREAMBASE"
+diff --git a/render/include/dream/render/port_menu.h b/render/include/dream/render/port_menu.h
+index 092bdbc..1c93c7f 100644
+--- a/render/include/dream/render/port_menu.h
++++ b/render/include/dream/render/port_menu.h
+@@ -7,11 +7,14 @@
+ // damaged file must not be able to stop the game from starting.
+ #pragma once
+ 
++#include <cstddef>
+ #include <cstdint>
+ #include <string>
+ #include <string_view>
++#include <vector>
+ 
+ #include "dream/render/port_identity.h"
++#include "dream/render/ui_theme.h"
+ 
+ namespace dream::render {
+ 
+@@ -90,6 +93,11 @@ public:
+ 
+     // For the footer: what the buttons are called on this platform.
+     std::string help = "ARROWS MOVE AND CHANGE, RETURN CHOOSES, ESCAPE RESUMES";
++    // DreamBase-NX 0049: the footer's button badges. The PC's keys by default; the Switch layer
++    // sets its own buttons. `help` is kept for callers that still set it.
++    std::vector<ui::Hint> hints = {{"ARROWS", "MOVE", ui::kButtonKey},
++                                   {"RETURN", "CHOOSE", ui::kButtonKey},
++                                   {"ESC", "RESUME", ui::kButtonKey}};
+ 
+ private:
+     enum Row : int {
+@@ -108,6 +116,15 @@ private:
+         kQuit,
+         kRowCount
+     };
++    // DreamBase-NX 0049: the rows as drawn, under their section labels. Moving walks this list,
++    // not the enum: the enum's order is not the drawn one (Volume sits under SOUND, after the
++    // display rows), and walking it skipped Resolution on the way down.
++    struct Item {
++        int row;            // a Row; -1 for a section label, -2 for the gap before QUIT GAME
++        const char* label;  // the section's name
++    };
++    static const Item kLayout[];
++    static const std::size_t kLayoutCount;
+     bool visible(int row) const {
+         if (row == kSnapshot)
+             return show_snapshot;
+diff --git a/render/include/dream/render/ui_theme.h b/render/include/dream/render/ui_theme.h
+new file mode 100644
+index 0000000..43fe514
+--- /dev/null
++++ b/render/include/dream/render/ui_theme.h
+@@ -0,0 +1,131 @@
++// DreamBase-NX: the look shared by the port menu and the controls screen (patch 0049).
++//
++// The period's own system screens are the model: a deep blue field with soft rings, translucent
++// navy panels with a light blue edge, an orange cursor, a small memory-card style LCD in the
++// header, and button badges in the controller's four face colours (A red, B blue, X yellow,
++// Y green). A palette and a layout belong to nobody. The console's spiral is a registered
++// trademark, so nothing here draws it or anything shaped like it (the rings are plain circles).
++//
++// Everything is drawn on the CPU into the RGBA frame, like the rest of this layer, so it is the
++// same on the PC and the Switch and the tests can check pixels. Shapes are anti-aliased from their
++// distance to the edge; the full-frame work (the backdrop) is one blend per pixel, and the menus
++// are only drawn while the game is paused.
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace dream::render::ui {
++
++// RGBA with red in the low byte, as the framebuffer holds it.
++constexpr std::uint32_t rgb(unsigned r, unsigned g, unsigned b, unsigned a = 255) {
++    return (static_cast<std::uint32_t>(a) << 24) | (static_cast<std::uint32_t>(b) << 16) |
++           (static_cast<std::uint32_t>(g) << 8) | static_cast<std::uint32_t>(r);
++}
++
++constexpr std::uint32_t kBackTop = rgb(0x0C, 0x2E, 0x82, 0xE0);
++constexpr std::uint32_t kBackBottom = rgb(0x02, 0x0A, 0x2A, 0xF2);
++constexpr std::uint32_t kRing = rgb(0x7C, 0xC0, 0xFF, 0x1C);
++constexpr std::uint32_t kPanelTop = rgb(0x16, 0x36, 0x86, 0xEC);
++constexpr std::uint32_t kPanelBottom = rgb(0x0A, 0x1C, 0x52, 0xF4);
++constexpr std::uint32_t kPanelEdge = rgb(0x78, 0xBC, 0xFF, 0xD0);
++constexpr std::uint32_t kShadow = rgb(0x00, 0x00, 0x00, 0x70);
++constexpr std::uint32_t kOrange = rgb(0xFF, 0x9A, 0x2E);
++constexpr std::uint32_t kOrangeDeep = rgb(0xE0, 0x5C, 0x12);
++constexpr std::uint32_t kText = rgb(0xFF, 0xFF, 0xFF);
++constexpr std::uint32_t kTextDim = rgb(0xA8, 0xC6, 0xF2);
++constexpr std::uint32_t kSection = rgb(0x78, 0xBC, 0xFF);
++constexpr std::uint32_t kTrack = rgb(0x05, 0x10, 0x34, 0xD0);
++constexpr std::uint32_t kLcdBack = rgb(0xA4, 0xC2, 0x8E);
++constexpr std::uint32_t kLcdInk = rgb(0x1E, 0x30, 0x22);
++constexpr std::uint32_t kLcdGrid = rgb(0x6E, 0x8C, 0x5C, 0x40);
++// The controller's face buttons.
++constexpr std::uint32_t kButtonA = rgb(0xE8, 0x3C, 0x3C);
++constexpr std::uint32_t kButtonB = rgb(0x30, 0x70, 0xE8);
++constexpr std::uint32_t kButtonX = rgb(0xF5, 0xC5, 0x1A);
++constexpr std::uint32_t kButtonY = rgb(0x3E, 0xB8, 0x4C);
++constexpr std::uint32_t kButtonKey = rgb(0x50, 0x64, 0x90);  // a keyboard key, on the PC
++
++// ---- Shapes, clipped to the frame, `pitch` in pixels per row ----
++
++struct Frame {
++    std::uint32_t* rgba;
++    unsigned pitch, width, height;
++};
++
++// A vertical gradient from `top` to `bottom`, alpha included, blended over the frame.
++void fill_vgradient(const Frame& f, int x, int y, int w, int h, std::uint32_t top,
++                    std::uint32_t bottom);
++// A rounded rectangle (radius in pixels), anti-aliased at the corners.
++void fill_round_rect(const Frame& f, int x, int y, int w, int h, int radius, std::uint32_t colour);
++// The same with a vertical gradient.
++void fill_round_rect_v(const Frame& f, int x, int y, int w, int h, int radius, std::uint32_t top,
++                       std::uint32_t bottom);
++// The outline of a rounded rectangle, `thickness` pixels inside its edge.
++void stroke_round_rect(const Frame& f, int x, int y, int w, int h, int radius, int thickness,
++                       std::uint32_t colour);
++void fill_circle(const Frame& f, int cx, int cy, int r, std::uint32_t colour);
++// A ring: the band between radius r - thickness and r.
++void stroke_circle(const Frame& f, int cx, int cy, int r, int thickness, std::uint32_t colour);
++// A solid triangle, `size` pixels across, centred on (cx, cy): dir -1 left, 1 right, -2 up, 2 down.
++void fill_arrow(const Frame& f, int cx, int cy, int size, int dir, std::uint32_t colour);
++// Text with a soft drop shadow, so it reads on any panel.
++void text(const Frame& f, int x, int y, std::string_view s, std::uint32_t colour, unsigned scale);
++
++// ---- The screen ----
++
++// A button hint in the footer: a round badge for a one-letter button (A, B, X, Y), a key cap for
++// anything longer (RETURN, ESC), then what it does.
++struct Hint {
++    std::string key;
++    std::string text;
++    std::uint32_t colour = kButtonKey;
++};
++
++// The sizes everything else is measured in. `scale` is whole pixels per font pixel, from the
++// frame's size, so the screen looks the same at every resolution.
++struct Metrics {
++    unsigned s;     // font scale
++    int pad;        // panel padding
++    int row_h;      // one row
++    int section_h;  // one section label
++    int header_h;
++    int footer_h;
++};
++Metrics metrics(const Frame& f, bool compact);
++
++// The blue field with its rings, over the whole (paused) picture.
++void backdrop(const Frame& f);
++
++struct PanelBox {
++    int x, y, w, h;
++    int left, right;  // the content's edges
++    int top;          // where the first row goes
++};
++// The backdrop, then the panel, its shadow, its header (title, subtitle, and the LCD with two short lines) and the
++// footer with its hints. `content_h` is the height the rows need.
++PanelBox panel(const Frame& f, const Metrics& m, int width, int content_h, std::string_view title,
++               std::string_view subtitle, std::string_view lcd1, std::string_view lcd2,
++               const std::vector<Hint>& hints);
++
++// A section label with a thin rule running to the right edge.
++void section(const Frame& f, const Metrics& m, const PanelBox& p, int y, std::string_view label);
++
++// One row's cursor and name. Returns the colour the value should be drawn in.
++std::uint32_t row(const Frame& f, const Metrics& m, const PanelBox& p, int y, bool selected,
++                  std::string_view name, std::uint32_t name_colour = kText);
++
++// Values, right-aligned at p.right, vertically centred in a row starting at y.
++void value_choice(const Frame& f, const Metrics& m, const PanelBox& p, int y, bool selected,
++                  std::string_view value);
++void value_toggle(const Frame& f, const Metrics& m, const PanelBox& p, int y, bool selected,
++                  bool on);
++// `filled` of `steps` segments lit, and the number beside them.
++void value_bar(const Frame& f, const Metrics& m, const PanelBox& p, int y, bool selected,
++               int filled, int steps, std::string_view label);
++void value_text(const Frame& f, const Metrics& m, const PanelBox& p, int y, bool selected,
++                std::string_view value);
++
++}  // namespace dream::render::ui
+diff --git a/render/src/input_menu.cpp b/render/src/input_menu.cpp
+index 6a1532d..ef883b0 100644
+--- a/render/src/input_menu.cpp
++++ b/render/src/input_menu.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ 
+ #include "dream/render/overlay.h"
++#include "dream/render/ui_theme.h"
+ 
+ namespace dream::render {
+ namespace {
+@@ -115,84 +116,90 @@ void InputMenu::apply_capture(const Binding& b, bool cancelled) {
+     dirty_ = true;
+ }
+ 
++// DreamBase-NX 0049: drawn in the shared theme (ui_theme.h). Nineteen bindings and six other rows
++// do not fit a 4:3 frame at a readable size, so the list scrolls with the cursor.
+ void InputMenu::draw(u32* rgba, unsigned pitch, unsigned width, unsigned height,
+                      const std::vector<std::string>& devices) const {
+     if (!open_ || !rgba || width == 0 || height == 0)
+         return;
+-    const int w = static_cast<int>(width), h = static_cast<int>(height);
+-    // Everything is proportional to the frame, so the screen looks the same at --scale 1 and 4.
+-    const unsigned s = std::max(1u, width / 320u);
+-    const int line = static_cast<int>(text_height(s)) + static_cast<int>(s);
+-    const int pad = static_cast<int>(s) * 6;
+-
+-    fill_rect(rgba, pitch, width, height, 0, 0, w, h, kUiShade);
+-
+-    const int card_w = std::min(w - pad * 2, static_cast<int>(s) * 250);
+-    const int rows = row_count();
+-    const int card_h = std::min(h - pad * 2, line * (rows + 5) + pad * 2);
+-    const int cx = (w - card_w) / 2, cy = (h - card_h) / 2;
+-    fill_rect(rgba, pitch, width, height, cx, cy, card_w, card_h, kUiWhite);
+-
+-    // The banner. A plain white block marks it and nothing more: an orange band with white type is
+-    // a palette, which nobody owns, while the console's spiral is a registered trademark and
+-    // reproducing it in this tool's own UI would be a bad idea however it was drawn.
+-    const int banner_h = line + pad;
+-    fill_rect(rgba, pitch, width, height, cx, cy, card_w, banner_h, kUiOrange);
+-    const int mark = banner_h / 3;
+-    fill_rect(rgba, pitch, width, height, cx + pad, cy + (banner_h - mark) / 2, mark, mark,
+-              kUiWhite);
+-    TextStyle banner{kUiWhite, 0, s};
+-    draw_text(rgba, pitch, width, height, cx + pad + mark + pad, cy + pad / 2, "CONTROLLER",
+-              banner);
+-
+-    const int left = cx + pad;
+-    const int right = cx + card_w - pad;
+-    int y = cy + banner_h + pad;
+-
+-    // One row. The selected row is a full-width orange bar with white type, which is the only
+-    // strong colour on the card and so reads as the cursor at a glance.
+-    auto row = [&](int index, const std::string& name, const std::string& value) {
+-        const bool sel = index == row_;
+-        if (sel)
+-            fill_rect(rgba, pitch, width, height, left - static_cast<int>(s) * 2,
+-                      y - static_cast<int>(s), right - left + static_cast<int>(s) * 4, line,
+-                      kUiOrange);
+-        const TextStyle t{sel ? kUiWhite : kUiInk, 0, s};
+-        draw_text(rgba, pitch, width, height, left, y, name, t);
+-        if (!value.empty()) {
+-            const int vx = right - static_cast<int>(text_width(value, s));
+-            draw_text(rgba, pitch, width, height, vx, y, value, t);
+-        }
+-        y += line;
+-    };
++    const ui::Frame f{rgba, pitch, width, height};
++    const ui::Metrics m = ui::metrics(f, true);
++    const int s = static_cast<int>(m.s);
++
++    // Layout of the whole list: section label, settings, label, bindings, gap, the two actions.
++    const int bindings = static_cast<int>(kPadControlCount);
++    const int full = m.section_h * 2 + m.row_h * (4 + bindings + 2) + s * 4;
++    const int room = static_cast<int>(height) - m.pad * 4 - m.header_h - m.footer_h;
++    const int view = std::min(full, std::max(m.row_h * 3, room));
+ 
+     const std::string device_name =
+         device_ < devices.size() ? devices[device_] : std::string("KEYBOARD");
+-    row(kDeviceRow, "DEVICE", "< " + device_name + " >");
+-    row(kDeadzoneRow, "DEAD ZONE", "< " + std::to_string(bindings_.deadzone_percent) + "% >");
+-    row(kRampRow, "TRIGGER RAMP", bindings_.trigger_ramp ? "< ON >" : "< OFF >");
+-    row(kStickRow, "STICK SHAPE", bindings_.stick_square ? "< SQUARE >" : "< ROUND >");
+-
+-    y += static_cast<int>(s) * 2;
+-    fill_rect(rgba, pitch, width, height, left, y, right - left, static_cast<int>(s), kUiGrey);
+-    y += static_cast<int>(s) * 3;
+-
+-    for (unsigned i = 0; i < kPadControlCount; ++i) {
+-        const auto c = static_cast<PadControl>(i);
+-        const int index = kFirstBinding + static_cast<int>(i);
+-        const bool waiting = awaiting_ && index == row_;
+-        row(index, pad_control_label(c), waiting ? "PRESS ANY INPUT" : editing()[c].label());
++    const std::vector<ui::Hint>& h = awaiting_ ? hints_waiting : hints;
++    const ui::PanelBox p = ui::panel(f, m, s * 270, view, "CONTROLLER",
++                                     awaiting_ ? "PRESS AN INPUT TO BIND IT" : "BUTTONS AND STICKS",
++                                     "PORT A", device_ == 0 ? "KEYS" : "PAD", h);
++
++    auto row_top = [&](int r) {
++        int y = m.section_h + r * m.row_h;
++        if (r >= kFirstBinding)
++            y += m.section_h;
++        if (r >= reset_row())
++            y += s * 4;
++        return y;
++    };
++    const int scroll =
++        full <= view ? 0 : std::clamp(row_top(row_) + m.row_h / 2 - view / 2, 0, full - view);
++    const int top = p.top, bottom = p.top + view;
++    auto shown = [&](int yy, int hh) { return yy >= top && yy + hh <= bottom; };
++
++    if (shown(p.top - scroll, m.section_h))
++        ui::section(f, m, p, p.top - scroll, "DEVICE");
++    const int y2 = p.top - scroll + row_top(kFirstBinding) - m.section_h;
++    if (shown(y2, m.section_h))
++        ui::section(f, m, p, y2, "BINDINGS");
++
++    for (int r = 0; r < row_count(); ++r) {
++        const int y = p.top - scroll + row_top(r);
++        if (!shown(y, m.row_h))
++            continue;
++        const bool sel = r == row_;
++        switch (r) {
++            case kDeviceRow:
++                ui::row(f, m, p, y, sel, "DEVICE");
++                ui::value_choice(f, m, p, y, sel, device_name);
++                break;
++            case kDeadzoneRow:
++                ui::row(f, m, p, y, sel, "DEAD ZONE");
++                ui::value_bar(f, m, p, y, sel, (bindings_.deadzone_percent + 5) / 10, 10,
++                              std::to_string(bindings_.deadzone_percent) + "%");
++                break;
++            case kRampRow:
++                ui::row(f, m, p, y, sel, "TRIGGER RAMP");
++                ui::value_toggle(f, m, p, y, sel, bindings_.trigger_ramp);
++                break;
++            case kStickRow:
++                ui::row(f, m, p, y, sel, "STICK SHAPE");
++                ui::value_choice(f, m, p, y, sel, bindings_.stick_square ? "SQUARE" : "ROUND");
++                break;
++            default:
++                if (r == reset_row()) {
++                    ui::row(f, m, p, y, sel, "RESET THIS DEVICE");
++                } else if (r == close_row()) {
++                    ui::row(f, m, p, y, sel, "CLOSE");
++                } else {
++                    const auto c = static_cast<PadControl>(r - kFirstBinding);
++                    const bool waiting = awaiting_ && sel;
++                    ui::row(f, m, p, y, sel, pad_control_label(c));
++                    ui::value_text(f, m, p, y, sel,
++                                   waiting ? "PRESS ANY INPUT" : editing()[c].label());
++                }
++                break;
++        }
+     }
+-
+-    y += static_cast<int>(s) * 2;
+-    row(reset_row(), "RESET THIS DEVICE", "");
+-    row(close_row(), "CLOSE", "");
+-
+-    // The footer says how to work the screen, because the screen is the only place that says it.
+-    const TextStyle hint{kUiGrey, 0, s};
+-    const char* help = awaiting_ ? "PRESS AN INPUT TO BIND IT, OR ESCAPE TO CANCEL"
+-                                 : "ARROWS MOVE, RETURN BINDS, ESCAPE CLOSES";
+-    draw_text(rgba, pitch, width, height, left, cy + card_h - line, help, hint);
++    if (scroll > 0)
++        ui::fill_arrow(f, p.right, top - s * 3, s * 5, -2, ui::kSection);
++    if (scroll + view < full)
++        ui::fill_arrow(f, p.right, bottom + s * 2, s * 5, 2, ui::kSection);
+ }
+ 
+ }  // namespace dream::render
+diff --git a/render/src/port_menu.cpp b/render/src/port_menu.cpp
+index 3ea3599..0ca3b74 100644
+--- a/render/src/port_menu.cpp
++++ b/render/src/port_menu.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "dream/render/input_menu.h"
+ #include "dream/render/overlay.h"
++#include "dream/render/ui_theme.h"
+ 
+ namespace dream::render {
+ 
+@@ -113,11 +114,31 @@ void PortMenu::open(const PortOptions& o, bool can_set_clock) {
+     row_ = kResume;
+ }
+ 
++const PortMenu::Item PortMenu::kLayout[] = {
++    {-1, "GAME"},      {kResume, nullptr},       {kControls, nullptr}, {-1, "DISPLAY"},
++    {kFps, nullptr},   {kScreen, nullptr},       {kScale, nullptr},    {kTranslucency, nullptr},
++    {kPacing, nullptr}, {-1, "SOUND"},           {kVolume, nullptr},   {-1, "SYSTEM"},
++    {kCpu, nullptr},   {kGpu, nullptr},          {kMem, nullptr},      {kSnapshot, nullptr},
++    {-2, nullptr},     {kQuit, nullptr},
++};
++const std::size_t PortMenu::kLayoutCount = std::size(PortMenu::kLayout);
++
+ void PortMenu::move(int delta) {
+-    for (int tries = 0; tries < kRowCount; ++tries) {
+-        row_ = (row_ + delta + kRowCount) % kRowCount;
+-        if (visible(row_))
++    int order[kRowCount];
++    int n = 0, at = 0;
++    for (std::size_t i = 0; i < kLayoutCount; ++i)
++        if (kLayout[i].row >= 0 && n < kRowCount)
++            order[n++] = kLayout[i].row;
++    for (int i = 0; i < n; ++i)
++        if (order[i] == row_)
++            at = i;
++    const int step = delta < 0 ? n - 1 : 1;
++    for (int tries = 0; tries < n; ++tries) {
++        at = (at + step) % n;
++        if (visible(order[at])) {
++            row_ = order[at];
+             return;
++        }
+     }
+ }
+ 
+@@ -203,70 +224,158 @@ PortMenu::Action PortMenu::back() {
+     return Action::Close;
+ }
+ 
++// DreamBase-NX 0049: drawn in the shared theme (ui_theme.h). The rows are grouped under section
++// labels; when the frame is too short for every row and label, the labels go first, and if it is
++// still too short the list scrolls with the cursor.
+ void PortMenu::draw(std::uint32_t* rgba, unsigned pitch, unsigned width, unsigned height) const {
+     if (!open_ || !rgba || width == 0 || height == 0)
+         return;
+-    const int w = static_cast<int>(width), h = static_cast<int>(height);
+-    const unsigned s = std::max(1u, width / 320u);
+-    const int line = static_cast<int>(text_height(s)) + static_cast<int>(s) * 2;
+-    const int pad = static_cast<int>(s) * 6;
++    const ui::Frame f{rgba, pitch, width, height};
++    const ui::Metrics m = ui::metrics(f, false);
++    const int s = static_cast<int>(m.s);
+ 
+-    fill_rect(rgba, pitch, width, height, 0, 0, w, h, kUiShade);
+-    int rows = 0;
+-    for (int r = 0; r < kRowCount; ++r)
+-        rows += visible(r) ? 1 : 0;
+-    const int card_w = std::min(w - pad * 2, static_cast<int>(s) * 230);
+-    const int card_h = std::min(h - pad * 2, line * (rows + 4) + pad * 3);
+-    const int cx = (w - card_w) / 2, cy = (h - card_h) / 2;
+-    fill_rect(rgba, pitch, width, height, cx, cy, card_w, card_h, kUiWhite);
++    const Item* const kItems = kLayout;
++    // A label is shown only when a row under it is.
++    auto section_used = [&](std::size_t i) {
++        for (std::size_t j = i + 1; j < kLayoutCount && kItems[j].row >= 0; ++j)
++            if (visible(kItems[j].row))
++                return true;
++        return false;
++    };
++    const int gap_h = s * 4;  // before QUIT GAME
++    auto content_height = [&](bool labels) {
++        int total = 0;
++        for (std::size_t i = 0; i < kLayoutCount; ++i) {
++            const Item& it = kItems[i];
++            if (it.row >= 0)
++                total += visible(it.row) ? m.row_h : 0;
++            else if (it.row == -2)
++                total += gap_h;
++            else if (labels && section_used(i))
++                total += m.section_h;
++        }
++        return total;
++    };
++    const int room = static_cast<int>(height) - m.pad * 4 - m.header_h - m.footer_h;
++    const bool labels = content_height(true) <= room;
++    const int full = content_height(labels);
++    const int view = std::min(full, std::max(m.row_h, room));
+ 
+-    const int banner_h = line + pad;
+-    fill_rect(rgba, pitch, width, height, cx, cy, card_w, banner_h, kUiOrange);
+-    const TextStyle banner{kUiWhite, 0, s};
+-    draw_text(rgba, pitch, width, height, cx + pad, cy + pad / 2 + static_cast<int>(s),
+-              DREAM_PORT_BANNER, banner);
++    // A caller that sets only `help` gets it as one line of text.
++    const std::vector<ui::Hint> help_line{{"", help, 0}};
++    const ui::PanelBox p = ui::panel(f, m, s * 260, view, DREAM_PORT_BANNER, "PORT MENU",
++                                     DREAM_PORT_APP, DREAM_PORT_VERSION,
++                                     hints.empty() ? help_line : hints);
+ 
+-    const int left = cx + pad, right = cx + card_w - pad;
+-    int y = cy + banner_h + pad;
+-    auto row = [&](int index, const std::string& name, const std::string& value) {
+-        if (!visible(index))
+-            return;
+-        const bool sel = index == row_;
+-        if (sel)
+-            fill_rect(rgba, pitch, width, height, left - static_cast<int>(s) * 2,
+-                      y - static_cast<int>(s), right - left + static_cast<int>(s) * 4, line,
+-                      kUiOrange);
+-        const TextStyle t{sel ? kUiWhite : kUiInk, 0, s};
+-        draw_text(rgba, pitch, width, height, left, y, name, t);
+-        if (!value.empty())
+-            draw_text(rgba, pitch, width, height,
+-                      right - static_cast<int>(text_width(value, s)), y, value, t);
+-        y += line;
+-    };
+-    row(kResume, "RESUME", "");
+-    row(kControls, "CONTROLS", "");
+-    row(kFps, "SHOW FPS", options_.show_fps ? "< ON >" : "< OFF >");
+-    row(kScreen, "SCREEN", options_.screen == 1 ? "< STRETCH >" : "< 4:3 >");
+-    row(kVolume, "VOLUME", "< " + std::to_string(options_.volume) + "% >");
+-    row(kTranslucency, "TRANSLUCENCY",
+-        options_.translucency == 1   ? "< STRIP >"
+-        : options_.translucency == 3 ? "< TRIANGLE >"
+-                                     : "< ACCURATE >");
+-    row(kScale, "RESOLUTION IN GAME",
+-        options_.scale == 200 ? "< 2X >" : options_.scale == 150 ? "< 1.5X >" : "< 1X >");
+-    row(kPacing, "FRAME PACING", options_.pacing == 1 ? "< LOW LATENCY >" : "< SMOOTH >");
+-    row(kCpu, "CPU CLOCK",
+-        options_.cpu_mhz == 0 ? "< STOCK >" : "< " + std::to_string(options_.cpu_mhz) + " MHZ >");
+-    row(kGpu, "GPU CLOCK",
+-        options_.gpu_mhz == 0 ? "< STOCK >" : "< " + std::to_string(options_.gpu_mhz) + " MHZ >");
+-    row(kMem, "MEMORY CLOCK",
+-        options_.mem_mhz == 0 ? "< STOCK >" : "< " + std::to_string(options_.mem_mhz) + " MHZ >");
+-    row(kSnapshot, "SAVE RAM SNAPSHOT", snapshots ? std::to_string(snapshots) + " SAVED" : "");
+-    y += static_cast<int>(s) * 2;
+-    row(kQuit, "QUIT GAME", "");
++    // Where the cursor's row sits in the whole list, to scroll it into view.
++    int sel_top = 0;
++    {
++        int y = 0;
++        for (std::size_t i = 0; i < kLayoutCount; ++i) {
++            const Item& it = kItems[i];
++            if (it.row == row_)
++                sel_top = y;
++            y += it.row >= 0 ? (visible(it.row) ? m.row_h : 0)
++                 : it.row == -2 ? gap_h
++                 : (labels && section_used(i) ? m.section_h : 0);
++        }
++    }
++    const int scroll = full <= view ? 0
++                                     : std::clamp(sel_top + m.row_h / 2 - view / 2, 0, full - view);
++    const int top = p.top, bottom = p.top + view;
++    int y = p.top - scroll;
+ 
+-    const TextStyle hint{kUiGrey, 0, s};
+-    draw_text(rgba, pitch, width, height, left, cy + card_h - line, help, hint);
++    auto shown = [&](int yy, int hh) { return yy >= top && yy + hh <= bottom; };
++    for (std::size_t i = 0; i < kLayoutCount; ++i) {
++        const Item& it = kItems[i];
++        if (it.row == -2) {
++            y += gap_h;
++            continue;
++        }
++        if (it.row < 0) {
++            if (labels && section_used(i)) {
++                if (shown(y, m.section_h))
++                    ui::section(f, m, p, y, it.label);
++                y += m.section_h;
++            }
++            continue;
++        }
++        if (!visible(it.row))
++            continue;
++        const int r = it.row;
++        const bool sel = r == row_;
++        if (shown(y, m.row_h)) {
++            switch (r) {
++                case kResume:
++                    ui::row(f, m, p, y, sel, "RESUME");
++                    break;
++                case kControls:
++                    ui::row(f, m, p, y, sel, "CONTROLS");
++                    ui::value_text(f, m, p, y, sel, "...");
++                    break;
++                case kFps:
++                    ui::row(f, m, p, y, sel, "SHOW FPS");
++                    ui::value_toggle(f, m, p, y, sel, options_.show_fps);
++                    break;
++                case kScreen:
++                    ui::row(f, m, p, y, sel, "SCREEN");
++                    ui::value_choice(f, m, p, y, sel, options_.screen == 1 ? "STRETCH" : "4:3");
++                    break;
++                case kScale:
++                    ui::row(f, m, p, y, sel, "RESOLUTION IN GAME");
++                    ui::value_choice(f, m, p, y, sel,
++                                     options_.scale == 200   ? "2X"
++                                     : options_.scale == 150 ? "1.5X"
++                                                             : "1X");
++                    break;
++                case kTranslucency:
++                    ui::row(f, m, p, y, sel, "TRANSLUCENCY");
++                    ui::value_choice(f, m, p, y, sel,
++                                     options_.translucency == 1   ? "STRIP"
++                                     : options_.translucency == 3 ? "TRIANGLE"
++                                                                  : "ACCURATE");
++                    break;
++                case kPacing:
++                    ui::row(f, m, p, y, sel, "FRAME PACING");
++                    ui::value_choice(f, m, p, y, sel,
++                                     options_.pacing == 1 ? "LOW LATENCY" : "SMOOTH");
++                    break;
++                case kVolume:
++                    ui::row(f, m, p, y, sel, "VOLUME");
++                    ui::value_bar(f, m, p, y, sel, options_.volume / 10, 10,
++                                  std::to_string(options_.volume) + "%");
++                    break;
++                case kCpu:
++                case kGpu:
++                case kMem: {
++                    const int mhz = r == kCpu ? options_.cpu_mhz
++                                    : r == kGpu ? options_.gpu_mhz
++                                                : options_.mem_mhz;
++                    ui::row(f, m, p, y, sel,
++                            r == kCpu ? "CPU CLOCK" : r == kGpu ? "GPU CLOCK" : "MEMORY CLOCK");
++                    ui::value_choice(f, m, p, y, sel,
++                                     mhz == 0 ? "STOCK" : std::to_string(mhz) + " MHZ");
++                    break;
++                }
++                case kSnapshot:
++                    ui::row(f, m, p, y, sel, "SAVE RAM SNAPSHOT");
++                    if (snapshots)
++                        ui::value_text(f, m, p, y, sel, std::to_string(snapshots) + " SAVED");
++                    break;
++                case kQuit:
++                    ui::row(f, m, p, y, sel, "QUIT GAME", ui::rgb(0xFF, 0x8C, 0x8C));
++                    break;
++                default:
++                    break;
++            }
++        }
++        y += m.row_h;
++    }
++    // More above or below: small arrows on the panel's right edge.
++    if (scroll > 0)
++        ui::fill_arrow(f, p.right, top - s * 3, s * 5, -2, ui::kSection);
++    if (scroll + view < full)
++        ui::fill_arrow(f, p.right, bottom + s * 2, s * 5, 2, ui::kSection);
+ }
+ 
+ }  // namespace dream::render
+diff --git a/render/src/ui_theme.cpp b/render/src/ui_theme.cpp
+new file mode 100644
+index 0000000..bc4cd60
+--- /dev/null
++++ b/render/src/ui_theme.cpp
+@@ -0,0 +1,437 @@
++// DreamBase-NX: the shared look of the port menu and the controls screen (patch 0049). See
++// ui_theme.h for what it is modelled on and what it deliberately leaves out.
++#include "dream/render/ui_theme.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include "dream/render/overlay.h"
++
++namespace dream::render::ui {
++namespace {
++
++using u32 = std::uint32_t;
++
++// Source over destination with the source's alpha scaled by `cover` (0 to 1).
++inline void blend(u32& d, u32 c, float cover) {
++    const float a = static_cast<float>((c >> 24) & 0xFFu) * cover;
++    if (a <= 0.5f)
++        return;
++    const u32 ai = a >= 254.5f ? 255u : static_cast<u32>(a + 0.5f);
++    if (ai == 255u) {
++        d = c | 0xFF000000u;
++        return;
++    }
++    const u32 inv = 255u - ai;
++    u32 out = 0xFF000000u;
++    for (unsigned i = 0; i < 3; ++i) {
++        const u32 t = ((c >> (8 * i)) & 0xFFu) * ai + ((d >> (8 * i)) & 0xFFu) * inv + 127u;
++        out |= ((t + 1u + (t >> 8)) >> 8) << (8 * i);
++    }
++    d = out;
++}
++
++inline u32 lerp(u32 a, u32 b, float t) {
++    u32 out = 0;
++    for (unsigned i = 0; i < 4; ++i) {
++        const float x = static_cast<float>((a >> (8 * i)) & 0xFFu);
++        const float y = static_cast<float>((b >> (8 * i)) & 0xFFu);
++        out |= static_cast<u32>(x + (y - x) * t + 0.5f) << (8 * i);
++    }
++    return out;
++}
++
++inline float fl(int v) { return static_cast<float>(v); }
++
++inline float clamp01(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
++
++// Signed distance from a pixel centre to a rounded rectangle's edge (negative inside).
++inline float round_rect_distance(float px, float py, float cx, float cy, float hw, float hh,
++                                 float r) {
++    const float qx = std::fabs(px - cx) - (hw - r);
++    const float qy = std::fabs(py - cy) - (hh - r);
++    const float ox = std::max(qx, 0.f), oy = std::max(qy, 0.f);
++    return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.f) - r;
++}
++
++struct Clip {
++    int x0, y0, x1, y1;
++};
++inline Clip clip(const Frame& f, int x, int y, int w, int h) {
++    return {std::max(x, 0), std::max(y, 0), std::min(x + w, static_cast<int>(f.width)),
++            std::min(y + h, static_cast<int>(f.height))};
++}
++
++template <typename Colour>
++void round_rect(const Frame& f, int x, int y, int w, int h, int radius, Colour colour_at) {
++    if (!f.rgba || w <= 0 || h <= 0)
++        return;
++    const float r = static_cast<float>(std::clamp(radius, 0, std::min(w, h) / 2));
++    const float cx = fl(x) + fl(w) * 0.5f, cy = fl(y) + fl(h) * 0.5f;
++    const float hw = fl(w) * 0.5f, hh = fl(h) * 0.5f;
++    const Clip c = clip(f, x, y, w, h);
++    const int ri = static_cast<int>(r) + 1;
++    for (int py = c.y0; py < c.y1; ++py) {
++        u32* line = f.rgba + static_cast<std::size_t>(py) * f.pitch;
++        const u32 col = colour_at(py - y, h);
++        const bool corner_row = py < y + ri || py >= y + h - ri;
++        for (int px = c.x0; px < c.x1; ++px) {
++            float cover = 1.f;
++            if (corner_row || px < x + 1 || px >= x + w - 1)
++                cover = clamp01(0.5f - round_rect_distance(fl(px) + 0.5f, fl(py) + 0.5f, cx, cy, hw, hh, r));
++            if (cover > 0.f)
++                blend(line[px], col, cover);
++        }
++    }
++}
++
++// Calls fn(px, distance from the centre) for every pixel of row py within `outer` of the centre
++// and not deeper than `inner` inside it.
++template <typename Fn>
++void ring_spans(const Frame& f, float cx, float cy, float outer, float inner, Fn fn) {
++    const int y0 = std::max(0, static_cast<int>(std::floor(cy - outer - 1)));
++    const int y1 = std::min(static_cast<int>(f.height), static_cast<int>(std::ceil(cy + outer + 1)));
++    for (int py = y0; py < y1; ++py) {
++        const float dy = fl(py) + 0.5f - cy;
++        const float o2 = (outer + 1) * (outer + 1) - dy * dy;
++        if (o2 <= 0)
++            continue;
++        const float dxo = std::sqrt(o2);
++        float dxi = -1.f;
++        if (inner > 1.f && std::fabs(dy) < inner - 1.f)
++            dxi = std::sqrt((inner - 1.f) * (inner - 1.f) - dy * dy);
++        const int xa = std::max(0, static_cast<int>(std::floor(cx - dxo)));
++        const int xb = std::min(static_cast<int>(f.width), static_cast<int>(std::ceil(cx + dxo)));
++        u32* line = f.rgba + static_cast<std::size_t>(py) * f.pitch;
++        for (int px = xa; px < xb; ++px) {
++            const float dx = fl(px) + 0.5f - cx;
++            if (dxi > 0.f && std::fabs(dx) < dxi) {
++                // Skip the hollow middle. Always forward: the jump must never land on or before
++                // this pixel, or the loop never ends.
++                const int skip_to = static_cast<int>(std::floor(cx + dxi));
++                if (skip_to > px + 1) {
++                    px = skip_to - 1;
++                    continue;
++                }
++            }
++            fn(line[px], std::sqrt(dx * dx + dy * dy));
++        }
++    }
++}
++
++}  // namespace
++
++void fill_vgradient(const Frame& f, int x, int y, int w, int h, u32 top, u32 bottom) {
++    if (!f.rgba || w <= 0 || h <= 0)
++        return;
++    const Clip c = clip(f, x, y, w, h);
++    for (int py = c.y0; py < c.y1; ++py) {
++        const u32 col = lerp(top, bottom, h > 1 ? fl(py - y) / fl(h - 1) : 0.f);
++        u32* line = f.rgba + static_cast<std::size_t>(py) * f.pitch;
++        for (int px = c.x0; px < c.x1; ++px)
++            blend(line[px], col, 1.f);
++    }
++}
++
++void fill_round_rect(const Frame& f, int x, int y, int w, int h, int radius, u32 colour) {
++    round_rect(f, x, y, w, h, radius, [colour](int, int) { return colour; });
++}
++
++void fill_round_rect_v(const Frame& f, int x, int y, int w, int h, int radius, u32 top,
++                       u32 bottom) {
++    round_rect(f, x, y, w, h, radius, [top, bottom](int row, int rows) {
++        return lerp(top, bottom, rows > 1 ? fl(row) / fl(rows - 1) : 0.f);
++    });
++}
++
++void stroke_round_rect(const Frame& f, int x, int y, int w, int h, int radius, int thickness,
++                       u32 colour) {
++    if (!f.rgba || w <= 0 || h <= 0 || thickness <= 0)
++        return;
++    const float r = static_cast<float>(std::clamp(radius, 0, std::min(w, h) / 2));
++    const float t = static_cast<float>(thickness);
++    const float cx = fl(x) + fl(w) * 0.5f, cy = fl(y) + fl(h) * 0.5f;
++    const float hw = fl(w) * 0.5f, hh = fl(h) * 0.5f;
++    const Clip c = clip(f, x, y, w, h);
++    const int band = static_cast<int>(std::max(r, t)) + 2;
++    for (int py = c.y0; py < c.y1; ++py) {
++        u32* line = f.rgba + static_cast<std::size_t>(py) * f.pitch;
++        const bool edge_row = py < y + band || py >= y + h - band;
++        for (int px = c.x0; px < c.x1; ++px) {
++            if (!edge_row && px >= x + band && px < x + w - band - 1) {
++                px = x + w - band - 1;  // the inside of a long side: nothing to draw
++                continue;
++            }
++            const float d = round_rect_distance(fl(px) + 0.5f, fl(py) + 0.5f, cx, cy, hw, hh, r);
++            const float cover = clamp01(0.5f - d) - clamp01(0.5f - (d + t));
++            if (cover > 0.f)
++                blend(line[px], colour, cover);
++        }
++    }
++}
++
++void fill_circle(const Frame& f, int cx, int cy, int r, u32 colour) {
++    if (!f.rgba || r <= 0)
++        return;
++    const float fr = static_cast<float>(r);
++    ring_spans(f, fl(cx), fl(cy), fr, 0.f, [&](u32& px, float dist) {
++        const float cover = clamp01(0.5f - (dist - fr));
++        if (cover > 0.f)
++            blend(px, colour, cover);
++    });
++}
++
++void stroke_circle(const Frame& f, int cx, int cy, int r, int thickness, u32 colour) {
++    if (!f.rgba || r <= 0 || thickness <= 0)
++        return;
++    const float fr = static_cast<float>(r), fi = static_cast<float>(r - thickness);
++    ring_spans(f, fl(cx), fl(cy), fr, fi, [&](u32& px, float dist) {
++        const float cover = clamp01(0.5f - (dist - fr)) - clamp01(0.5f - (dist - fi));
++        if (cover > 0.f)
++            blend(px, colour, cover);
++    });
++}
++
++void fill_arrow(const Frame& f, int cx, int cy, int size, int dir, u32 colour) {
++    if (!f.rgba || size <= 0)
++        return;
++    // A triangle with its tip `depth` from the centre along its axis and its back edge `depth`
++    // the other way, from its edge distances (negative inside). dir -1 and 1 point left and
++    // right, -2 and 2 up and down.
++    const bool vertical = dir == 2 || dir == -2;
++    const float sx = dir < 0 ? -1.f : 1.f;
++    const float half = fl(size) * 0.5f, depth = fl(size) * 0.45f;
++    const float ex = 2.f * depth, ey = half;
++    const float len = std::sqrt(ex * ex + ey * ey);
++    const Clip c = clip(f, static_cast<int>(fl(cx) - half) - 1, static_cast<int>(fl(cy) - half) - 1,
++                        size + 3, size + 3);
++    for (int py = c.y0; py < c.y1; ++py) {
++        u32* line = f.rgba + static_cast<std::size_t>(py) * f.pitch;
++        for (int px = c.x0; px < c.x1; ++px) {
++            const float dx = fl(px) + 0.5f - fl(cx), dy = fl(py) + 0.5f - fl(cy);
++            const float a = vertical ? dy : dx;  // along the axis
++            const float b = vertical ? dx : dy;  // across it
++            const float d_back = -depth - sx * a;
++            const float d_slant = (sx * (a - sx * depth) * ey + std::fabs(b) * ex) / len;
++            const float cover = clamp01(0.5f - std::max(d_back, d_slant));
++            if (cover > 0.f)
++                blend(line[px], colour, cover);
++        }
++    }
++}
++
++void text(const Frame& f, int x, int y, std::string_view s, u32 colour, unsigned scale) {
++    if (!f.rgba || scale == 0)
++        return;
++    const int sh = std::max(1, static_cast<int>(scale) / 2);
++    draw_text(f.rgba, f.pitch, f.width, f.height, x + sh, y + sh, s,
++              TextStyle{rgb(0, 0, 0x10, 0x90), 0, scale});
++    draw_text(f.rgba, f.pitch, f.width, f.height, x, y, s, TextStyle{colour, 0, scale});
++}
++
++Metrics metrics(const Frame& f, bool compact) {
++    Metrics m{};
++    m.s = std::max(1u, std::min(f.width / 320u, f.height / 240u));
++    const int s = static_cast<int>(m.s);
++    m.pad = s * 6;
++    m.row_h = compact ? s * 10 : s * 12;
++    m.section_h = s * 10;
++    m.header_h = s * (compact ? 26 : 32);
++    m.footer_h = s * 14;
++    return m;
++}
++
++void backdrop(const Frame& f) {
++    if (!f.rgba)
++        return;
++    const int w = static_cast<int>(f.width), h = static_cast<int>(f.height);
++    fill_vgradient(f, 0, 0, w, h, kBackTop, kBackBottom);
++    // Soft concentric rings, low on the right and high on the left: plain circles, nothing more.
++    const int unit = std::max(1, std::min(w, h) / 240);
++    for (int i = 0; i < 4; ++i) {
++        stroke_circle(f, w - w / 8, h + h / 10, h / 2 + i * h / 7, unit * (3 - i % 2), kRing);
++    }
++    for (int i = 0; i < 2; ++i)
++        stroke_circle(f, w / 10, -h / 8, h / 3 + i * h / 6, unit * 2, kRing);
++}
++
++PanelBox panel(const Frame& f, const Metrics& m, int width, int content_h, std::string_view title,
++               std::string_view subtitle, std::string_view lcd1, std::string_view lcd2,
++               const std::vector<Hint>& hints) {
++    const int s = static_cast<int>(m.s);
++    const int fw = static_cast<int>(f.width), fh = static_cast<int>(f.height);
++    PanelBox p{};
++    p.w = std::min(fw - m.pad * 2, width);
++    p.h = std::min(fh - m.pad * 2, m.header_h + content_h + m.footer_h + m.pad * 2);
++    p.x = (fw - p.w) / 2;
++    p.y = (fh - p.h) / 2;
++    p.left = p.x + m.pad + s * 2;
++    p.right = p.x + p.w - m.pad - s * 2;
++    p.top = p.y + m.header_h + m.pad;
++    const int radius = s * 7;
++
++    backdrop(f);
++    // Shadow, body, edge.
++    fill_round_rect(f, p.x + s * 3, p.y + s * 4, p.w, p.h, radius, kShadow);
++    fill_round_rect_v(f, p.x, p.y, p.w, p.h, radius, kPanelTop, kPanelBottom);
++    stroke_round_rect(f, p.x, p.y, p.w, p.h, radius, std::max(1, s / 2 + 1), kPanelEdge);
++
++    // Header: an orange bar, the title large, the subtitle under it, the LCD on the right, and a
++    // rule under the lot.
++    const unsigned title_scale = m.header_h >= s * 32 ? m.s * 2 : m.s + (m.s + 1) / 2;
++    const int title_h = static_cast<int>(kGlyphHeight * title_scale);
++    const int sub_h = static_cast<int>(kGlyphHeight) * s;
++    const int block = title_h + s * 3 + sub_h;
++    const int hy = p.y + (m.header_h - block) / 2 + s;
++    fill_round_rect_v(f, p.x + m.pad, hy, s * 3, block, s, kOrange, kOrangeDeep);
++    const int tx = p.x + m.pad + s * 7;
++    text(f, tx, hy, title, kText, title_scale);
++    text(f, tx, hy + title_h + s * 3, subtitle, kOrange, m.s);
++
++    if (!lcd1.empty() || !lcd2.empty()) {
++        const int lw = static_cast<int>(std::max(text_width(lcd1, m.s), text_width(lcd2, m.s))) +
++                       s * 6;
++        const int lh = static_cast<int>(kCellHeight) * s * 2 + s * 5;
++        const int lx = p.x + p.w - m.pad - lw, ly = p.y + (m.header_h - lh) / 2 + s;
++        if (lx > tx + static_cast<int>(text_width(title, title_scale))) {
++            fill_round_rect(f, lx - s, ly - s, lw + s * 2, lh + s * 2, s * 3, rgb(0x04, 0x0C, 0x24));
++            fill_round_rect(f, lx, ly, lw, lh, s * 2, kLcdBack);
++            // The LCD's dot grid: a faint line every other font pixel.
++            for (int gy = ly + s; gy < ly + lh - s; gy += s * 2)
++                fill_rect(f.rgba, f.pitch, f.width, f.height, lx + s, gy, lw - s * 2,
++                          std::max(1, s / 2), kLcdGrid);
++            const TextStyle ink{kLcdInk, 0, m.s};
++            draw_text(f.rgba, f.pitch, f.width, f.height, lx + s * 3, ly + s * 3, lcd1, ink);
++            draw_text(f.rgba, f.pitch, f.width, f.height, lx + s * 3,
++                      ly + s * 3 + static_cast<int>(kCellHeight) * s, lcd2, ink);
++        }
++    }
++    fill_rect(f.rgba, f.pitch, f.width, f.height, p.x + m.pad, p.y + m.header_h,
++              p.w - m.pad * 2, std::max(1, s / 2), kPanelEdge & 0x80FFFFFFu);
++
++    // Footer: a darker strip with the hints.
++    const int fy = p.y + p.h - m.footer_h - s * 2;
++    fill_rect(f.rgba, f.pitch, f.width, f.height, p.x + m.pad, fy, p.w - m.pad * 2,
++              std::max(1, s / 2), kPanelEdge & 0x80FFFFFFu);
++    int hx = p.x + m.pad + s * 2;
++    const int cy = fy + (m.footer_h + s * 2) / 2;
++    const int th = static_cast<int>(kGlyphHeight) * s;
++    for (const Hint& hint : hints) {
++        const int kw = static_cast<int>(text_width(hint.key, m.s)) - s;
++        int bw;
++        if (hint.key.empty()) {
++            bw = -s * 3;  // a plain line of help text, from a caller that sets only `help`
++        } else if (hint.key.size() == 1) {
++            const int r = s * 6;
++            fill_circle(f, hx + r, cy + s / 2, r, rgb(0, 0, 0, 0x60));
++            fill_circle(f, hx + r, cy, r, hint.colour);
++            draw_text(f.rgba, f.pitch, f.width, f.height, hx + r - kw / 2, cy - th / 2,
++                      hint.key, TextStyle{kText, 0, m.s});
++            bw = r * 2;
++        } else {
++            bw = kw + s * 6;
++            fill_round_rect(f, hx, cy - s * 6, bw, s * 12, s * 3, hint.colour);
++            stroke_round_rect(f, hx, cy - s * 6, bw, s * 12, s * 3, 1, rgb(0xFF, 0xFF, 0xFF, 0x50));
++            draw_text(f.rgba, f.pitch, f.width, f.height, hx + s * 3, cy - th / 2, hint.key,
++                      TextStyle{kText, 0, m.s});
++        }
++        hx += bw + s * 3;
++        text(f, hx, cy - th / 2, hint.text, kTextDim, m.s);
++        hx += static_cast<int>(text_width(hint.text, m.s)) + s * 6;
++    }
++    return p;
++}
++
++void section(const Frame& f, const Metrics& m, const PanelBox& p, int y, std::string_view label) {
++    const int s = static_cast<int>(m.s);
++    const int ty = y + (m.section_h - static_cast<int>(kGlyphHeight) * s) / 2;
++    draw_text(f.rgba, f.pitch, f.width, f.height, p.left, ty, label, TextStyle{kSection, 0, m.s});
++    const int rx = p.left + static_cast<int>(text_width(label, m.s)) + s * 2;
++    fill_rect(f.rgba, f.pitch, f.width, f.height, rx, ty + static_cast<int>(kGlyphHeight) * s / 2,
++              p.right - rx, std::max(1, s / 2), kSection & 0x60FFFFFFu);
++}
++
++u32 row(const Frame& f, const Metrics& m, const PanelBox& p, int y, bool selected,
++        std::string_view name, u32 name_colour) {
++    const int s = static_cast<int>(m.s);
++    const int th = static_cast<int>(kGlyphHeight) * s;
++    const int ty = y + (m.row_h - th) / 2;
++    if (selected) {
++        fill_round_rect(f, p.left - s * 3 + s / 2, y + s, p.right - p.left + s * 6, m.row_h,
++                        m.row_h / 2, rgb(0, 0, 0, 0x60));
++        fill_round_rect_v(f, p.left - s * 3, y, p.right - p.left + s * 6, m.row_h, m.row_h / 2,
++                          kOrange, kOrangeDeep);
++        // A glint along the top of the cursor.
++        fill_round_rect(f, p.left, y + s, p.right - p.left, std::max(1, s / 2) + 1, s,
++                        rgb(0xFF, 0xFF, 0xFF, 0x50));
++        fill_arrow(f, p.left + s * 3, ty + th / 2, s * 5, 1, kText);
++        text(f, p.left + s * 9, ty, name, kText, m.s);
++        return kText;
++    }
++    text(f, p.left + s * 9, ty, name, name_colour, m.s);
++    return kTextDim;
++}
++
++void value_text(const Frame& f, const Metrics& m, const PanelBox& p, int y, bool selected,
++                std::string_view value) {
++    const int s = static_cast<int>(m.s);
++    const int ty = y + (m.row_h - static_cast<int>(kGlyphHeight) * s) / 2;
++    text(f, p.right - static_cast<int>(text_width(value, m.s)) + s, ty, value,
++         selected ? kText : kTextDim, m.s);
++}
++
++void value_choice(const Frame& f, const Metrics& m, const PanelBox& p, int y, bool selected,
++                  std::string_view value) {
++    const int s = static_cast<int>(m.s);
++    const int th = static_cast<int>(kGlyphHeight) * s;
++    const int ty = y + (m.row_h - th) / 2;
++    const int vw = static_cast<int>(text_width(value, m.s)) - s;
++    const int arrow = s * 5;
++    const int right_arrow_x = p.right - arrow / 2;
++    const int vx = right_arrow_x - arrow / 2 - s * 3 - vw;
++    const int left_arrow_x = vx - s * 3 - arrow / 2;
++    const u32 ac = selected ? kText : (kSection & 0xB0FFFFFFu);
++    fill_arrow(f, left_arrow_x, ty + th / 2, arrow, -1, ac);
++    fill_arrow(f, right_arrow_x, ty + th / 2, arrow, 1, ac);
++    text(f, vx, ty, value, selected ? kText : kTextDim, m.s);
++}
++
++void value_toggle(const Frame& f, const Metrics& m, const PanelBox& p, int y, bool selected,
++                  bool on) {
++    const int s = static_cast<int>(m.s);
++    const int tw = s * 20, thh = s * 8;
++    const int tx = p.right - tw, ty = y + (m.row_h - thh) / 2;
++    const u32 track = on ? (selected ? rgb(0xFF, 0xD0, 0x90) : kOrange) : kTrack;
++    fill_round_rect(f, tx, ty, tw, thh, thh / 2, track);
++    stroke_round_rect(f, tx, ty, tw, thh, thh / 2, 1,
++                      selected ? rgb(0xFF, 0xFF, 0xFF, 0xA0) : (kSection & 0x80FFFFFFu));
++    const int r = thh / 2 - s;
++    const int kx = on ? tx + tw - thh / 2 : tx + thh / 2;
++    fill_circle(f, kx, ty + thh / 2 + s / 2, r, rgb(0, 0, 0, 0x50));
++    fill_circle(f, kx, ty + thh / 2, r, on ? kText : rgb(0x9C, 0xB2, 0xD8));
++    const std::string_view word = on ? "ON" : "OFF";
++    const int ww = static_cast<int>(text_width(word, m.s));
++    text(f, tx - ww - s * 2, y + (m.row_h - static_cast<int>(kGlyphHeight) * s) / 2, word,
++         selected ? kText : kTextDim, m.s);
++}
++
++void value_bar(const Frame& f, const Metrics& m, const PanelBox& p, int y, bool selected,
++               int filled, int steps, std::string_view label) {
++    const int s = static_cast<int>(m.s);
++    const int seg_w = s * 3, gap = s, seg_h = s * 7;
++    const int bw = steps * seg_w + (steps - 1) * gap;
++    const int bx = p.right - bw, by = y + (m.row_h - seg_h) / 2;
++    for (int i = 0; i < steps; ++i) {
++        const int x = bx + i * (seg_w + gap);
++        // Taller towards the loud end, like a level meter.
++        const int hgt = seg_h * (4 + i) / (3 + steps);
++        const u32 lit = selected ? kText : kOrange;
++        fill_round_rect(f, x, by + seg_h - hgt, seg_w, hgt, std::max(1, s / 2),
++                        i < filled ? lit : kTrack);
++    }
++    const int lw = static_cast<int>(text_width(label, m.s));
++    text(f, bx - lw - s * 2, y + (m.row_h - static_cast<int>(kGlyphHeight) * s) / 2, label,
++         selected ? kText : kTextDim, m.s);
++}
++
++}  // namespace dream::render::ui
+diff --git a/render/tests/test_input_menu.cpp b/render/tests/test_input_menu.cpp
+index 5f3b6de..e24bc7e 100644
+--- a/render/tests/test_input_menu.cpp
++++ b/render/tests/test_input_menu.cpp
+@@ -159,3 +159,26 @@ TEST_CASE("the stick shape row toggles round and square") {
+     CHECK(m.activate() == InputMenu::Action::Save);
+     CHECK(m.bindings().stick_square == start);
+ }
++
++// DreamBase-NX 0049: the themed controls screen draws only inside its frame, scrolled anywhere.
++TEST_CASE("input menu: the themed screen stays inside frames of every size") {
++    constexpr unsigned kSizes[][2] = {{1, 1}, {9, 7}, {320, 240}, {640, 480}, {1280, 720}, {1920, 1080}};
++    constexpr std::uint32_t kGuard = 0xA5A5A5A5u;
++    for (const auto& size : kSizes) {
++        for (int cursor = 0; cursor < 22; cursor += 3) {
++            dream::render::InputMenu m;
++            m.open(dream::render::Bindings{});
++            for (int i = 0; i < cursor; ++i)
++                m.move(1);
++            const unsigned w = size[0], h = size[1], pitch = w + 24;
++            std::vector<std::uint32_t> px(static_cast<std::size_t>(pitch) * (h + 24), kGuard);
++            m.draw(px.data(), pitch, w, h, {"KEYBOARD", "GAMEPAD"});
++            bool intact = true;
++            for (unsigned y = 0; y < h + 24; ++y)
++                for (unsigned x = 0; x < pitch; ++x)
++                    if ((x >= w || y >= h) && px[static_cast<std::size_t>(y) * pitch + x] != kGuard)
++                        intact = false;
++            CHECK(intact);
++        }
++    }
++}
+diff --git a/render/tests/test_port_menu.cpp b/render/tests/test_port_menu.cpp
+index 9f48ead..5e15dd7 100644
+--- a/render/tests/test_port_menu.cpp
++++ b/render/tests/test_port_menu.cpp
+@@ -39,23 +39,22 @@ TEST_CASE("port menu: moving, changing and closing") {
+     PortOptions o;
+     m.open(o, /*can_set_clock=*/false);
+     CHECK(m.is_open());
+-    // Resume, Controls, FPS, Screen, Volume, Resolution, (translucency, CPU and GPU hidden), Quit.
++    // In the drawn order: Resume, Controls, FPS, Screen, Resolution, (translucency and pacing
++    // hidden), Volume, (clocks hidden), Quit. DreamBase-NX 0049 first walked the enum instead,
++    // which went Screen, Volume, Resolution (the owner, 2026-12-20).
+     m.move(1);
+     m.move(1);  // SHOW FPS
+     CHECK(m.activate() == PortMenu::Action::None);
+     CHECK(m.options().show_fps);
+     CHECK(m.dirty());
+-    m.move(1);
+-    m.move(1);  // VOLUME
+-    m.adjust(-1);
+-    CHECK(m.options().volume == 90);
++    m.move(1);  // SCREEN
+     // CT2-nx: TRANSLUCENCY is hidden (always per triangle); the options file still parses it.
+     CHECK(m.options().translucency == 3);
+     CHECK(PortOptions::from_text("TRANSLUCENCY=lean\n").translucency == 0);  // no longer offered
+     CHECK(PortOptions::from_text("TRANSLUCENCY=triangle\n").translucency == 3);
+     CHECK(PortOptions::from_text("TRANSLUCENCY=fast\n").translucency == 1);
+     CHECK(PortOptions::from_text(o.to_text()).translucency == o.translucency);
+-    m.move(1);  // RESOLUTION IN GAME: 1x, 1.5x, 2x, then round again
++    m.move(1);  // RESOLUTION IN GAME, right under SCREEN: 1x, 1.5x, 2x, then round again
+     CHECK(m.options().scale == 100);
+     CHECK(m.activate() == PortMenu::Action::None);  // A steps it, as on the other value rows
+     CHECK(m.options().scale == 150);
+@@ -73,7 +72,11 @@ TEST_CASE("port menu: moving, changing and closing") {
+     CHECK(m.options().pacing == 1);
+     CHECK(PortOptions::from_text("PACING=smooth\n").pacing == 1);
+     CHECK(PortOptions::from_text(m.options().to_text()).pacing == 1);
+-    m.move(1);  // the pacing and clock rows are hidden, so this is QUIT
++    m.move(1);  // VOLUME, under SOUND
++    m.adjust(-1);
++    CHECK(m.options().volume == 90);
++    CHECK(m.options().scale == 200);  // left alone
++    m.move(1);  // the clock rows are hidden, so this is QUIT
+     CHECK(m.activate() == PortMenu::Action::Quit);
+     CHECK_FALSE(m.is_open());
+ 
+@@ -88,6 +91,12 @@ TEST_CASE("port menu: moving, changing and closing") {
+     m.move(-1);  // CPU CLOCK
+     m.adjust(1);
+     CHECK(m.options().cpu_mhz == kCpuSteps[1]);
++    m.move(-1);  // VOLUME, then RESOLUTION on the way up
++    m.adjust(-1);
++    CHECK(m.options().volume == 90);
++    m.move(-1);
++    m.adjust(1);
++    CHECK(m.options().scale == 150);
+     CHECK(m.back() == PortMenu::Action::Close);
+     CHECK_FALSE(m.is_open());
+ }
+@@ -101,3 +110,56 @@ TEST_CASE("port menu: draws inside the frame") {
+     CHECK(px[0] != 0x12345678u);
+     CHECK(px[240 * 640 + 320] != 0x12345678u);
+ }
++
++// DreamBase-NX 0049: the themed menus draw only inside the frame they are given, at any size,
++// with every row shown (so the list has to scroll on a short frame) and with the cursor anywhere.
++namespace {
++constexpr std::uint32_t kGuard = 0xA5A5A5A5u;
++constexpr unsigned kMargin = 24;  // guard pixels right of and below the frame
++
++struct GuardedFrame {
++    unsigned w, h, pitch;
++    std::vector<std::uint32_t> px;
++    GuardedFrame(unsigned w_, unsigned h_)
++        : w(w_), h(h_), pitch(w_ + kMargin), px(static_cast<std::size_t>(w_ + kMargin) * (h_ + kMargin), kGuard) {
++        for (unsigned y = 0; y < h; ++y)
++            for (unsigned x = 0; x < w; ++x)
++                px[static_cast<std::size_t>(y) * pitch + x] = 0xFF204060u;
++    }
++    bool guard_intact() const {
++        for (unsigned y = 0; y < h + kMargin; ++y)
++            for (unsigned x = 0; x < pitch; ++x)
++                if ((x >= w || y >= h) && px[static_cast<std::size_t>(y) * pitch + x] != kGuard)
++                    return false;
++        return true;
++    }
++};
++constexpr unsigned kSizes[][2] = {{1, 1},     {7, 5},     {320, 240},  {640, 480},
++                                  {641, 479}, {1280, 720}, {1280, 960}, {1920, 1080}};
++}  // namespace
++
++TEST_CASE("port menu: the themed menu stays inside frames of every size") {
++    for (const auto& size : kSizes) {
++        for (int cursor = 0; cursor < 16; cursor += 5) {
++            PortMenu m;
++            m.show_snapshot = true;
++            m.snapshots = 3;
++            m.open(PortOptions{}, true);
++            for (int i = 0; i < cursor; ++i)
++                m.move(1);
++            GuardedFrame f(size[0], size[1]);
++            m.draw(f.px.data(), f.pitch, f.w, f.h);
++            CHECK(f.guard_intact());
++        }
++    }
++}
++
++TEST_CASE("port menu: the themed menu covers the frame") {
++    PortMenu m;
++    m.open(PortOptions{}, false);
++    GuardedFrame f(640, 480);
++    m.draw(f.px.data(), f.pitch, f.w, f.h);
++    // The backdrop tints every pixel, corners included.
++    CHECK(f.px[0] != 0xFF204060u);
++    CHECK(f.px[479 * f.pitch + 639] != 0xFF204060u);
++}
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 1ebbeb0..070ee9d 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -1387,6 +1387,10 @@ struct Live {
+         port.show_snapshot = false;  // switch-test26's RAM snapshots (save_ram_snapshot): done
+ #ifdef __SWITCH__
+         port.help = "A CHOOSES, LEFT RIGHT CHANGES, B RESUMES";
++        // DreamBase-NX 0049: badges in the controller's face colours.
++        port.hints = {{"+", "MOVE", dream::render::ui::kButtonKey},
++                      {"A", "CHOOSE", dream::render::ui::kButtonA},
++                      {"B", "RESUME", dream::render::ui::kButtonB}};
+ #endif
+         window.set_escape_quits(false);
+         rearm_escape = false;
+@@ -1531,6 +1535,13 @@ struct Live {
+ 
+     void open_menu() {
+         menu.open(window.bindings());
++#ifdef __SWITCH__
++        // DreamBase-NX 0049: the Switch's buttons in the footer, not the PC's keys.
++        menu.hints = {{"+", "MOVE", dream::render::ui::kButtonKey},
++                      {"A", "BIND", dream::render::ui::kButtonA},
++                      {"B", "CLOSE", dream::render::ui::kButtonB}};
++        menu.hints_waiting = {{"", "PRESS A BUTTON OR MOVE A STICK", 0}};
++#endif
+         bindings_dirty = false;
+         rearm_escape = false;
+         // While the screen is up, escape backs out of it rather than ending the run.
