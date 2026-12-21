@@ -163,3 +163,10 @@ A port still on 51a148c compares against the base's commit before b50786c.
   and rebuilt all 56 game units).
 - A port's own patches go after the base's, numbered from 0100, so syncing with the base never
   renumbers them.
+
+## Stable split (0051, SpidermanDC-nx, 2026-12-21)
+
+| Patch | What | Evidence | Default |
+|---|---|---|---|
+| 0051 | `--stable-parts` (`EmitOptions::stable_parts`) and `--part-bytes N`: the game unit's bodies split by content-defined cuts in address order (a part ends after a body once it holds half the target and the body's entry hashes to a cut, one in 64, or at one and a half times the target), each part declaring only the functions its bodies name, part 0 only declarations and the table; parts past the last cut are empty. Same body text as the balanced split. Ports set it with `PORT_TRANSLATE_FLAGS` in port.cmake | Spider-Man: without the flag the new translator reproduced the old one's 44 units and headers byte for byte; with it at 1 MB, 122 parts of 0.3 to 2.3 MB (median 1.3), 149 MB of C++ instead of 189 MB; dropping one seed (0x0C090900) rewrote 40 of 44 balanced units against 2 of 196 stable ones. `translator/tests/test_parts.cpp`: same bodies and table both ways, changed parts one run from the edit, the balanced split rewrites every part | off unless given |
+

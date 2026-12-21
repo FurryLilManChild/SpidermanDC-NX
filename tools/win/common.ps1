@@ -30,6 +30,7 @@ $SdFolder = (Get-PortValue 'PORT_SD_FOLDER') | Select-Object -First 1
 if (-not $SdFolder) { $SdFolder = $GameId }
 $PortPartsPc = (Get-PortValue 'PORT_PARTS_PC') | Select-Object -First 1
 if (-not $PortPartsPc) { $PortPartsPc = 16 }
+$PortTranslateFlags = (Get-PortValue 'PORT_TRANSLATE_FLAGS') -join ' '
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 # The game's memory card (VMU) lives here between runs (out\ is never committed).
 $SaveDir = Join-Path $Root 'out\saves'

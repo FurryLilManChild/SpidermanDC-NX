@@ -32,6 +32,8 @@ GAME="${GAME:-spiderman}"
 [ -f "$REPO/games/$GAME/port.cmake" ] || { echo "error: games/$GAME/port.cmake not found" >&2; exit 1; }
 port_parts=$(sed -n 's/^set(PORT_PARTS_SWITCH \([0-9]*\)).*/\1/p' "$REPO/games/$GAME/port.cmake")
 PARTS="${PARTS:-${port_parts:-32}}"
+# Extra translator flags from port.cmake (PORT_TRANSLATE_FLAGS, SpidermanDC-nx: the stable split).
+translate_flags=$(sed -n 's/^set(PORT_TRANSLATE_FLAGS \(.*\))[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$REPO/games/$GAME/port.cmake" | tr -d '"')
 if [ "${RELEASE:-0}" = 1 ]; then RELEASE_FLAG=ON; else RELEASE_FLAG=OFF; fi
 if [ "${PROBE:-0}" = 1 ]; then PROBE_FLAG=ON; else PROBE_FLAG=OFF; fi
 HOST="$REPO/out/build-host"
@@ -107,7 +109,8 @@ cmake -S "$REPO" -B "$BUILD" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
     -DCMAKE_BUILD_TYPE=Release \
     -DDREAM_DEV_INTERPRETER=ON -DDREAM_BUILD_TESTS=OFF -DDREAM_WERROR=OFF \
-    -DDREAM_TRANSLATE_PARTS="$PARTS" -DDREAMBASE_RELEASE="$RELEASE_FLAG" \
+    -DDREAM_TRANSLATE_PARTS="$PARTS" -DDREAM_TRANSLATE_EXTRA_FLAGS="$translate_flags" \
+    -DDREAMBASE_RELEASE="$RELEASE_FLAG" \
     -DDREAMBASE_GAME="$GAME" -DDREAMBASE_FRAMEPROBE="$PROBE_FLAG" \
     -DDREAM_HOST_TRANSLATE="$HOST/translator/dream-translate" \
     -DCMAKE_CXX_LINKER_LAUNCHER="$REPO/switch/link_rsp.sh" \

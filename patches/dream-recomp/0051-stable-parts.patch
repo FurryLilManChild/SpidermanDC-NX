@@ -1,0 +1,359 @@
+diff --git a/translator/include/dream/translator/emit.h b/translator/include/dream/translator/emit.h
+index 384f66a..e97ace9 100644
+--- a/translator/include/dream/translator/emit.h
++++ b/translator/include/dream/translator/emit.h
+@@ -1,6 +1,7 @@
+ // SH-4 to C++ emitter (WP1.2). See docs/emitter-design.md for the contract with the runtime.
+ #pragma once
+ 
++#include <cstddef>
+ #include <cstdint>
+ #include <string>
+ #include <utility>
+@@ -77,6 +78,13 @@ struct EmitOptions {
+     // emits about 160 MB of C++, which no compiler handles well as one file. Part 0 also holds the
+     // registration table; the other parts land in EmitResult::extra_sources.
+     unsigned parts = 1;
++    // DreamBase-NX (SpidermanDC-nx): split by fixed address slices instead of balanced shares,
++    // each part declaring only what its bodies name, and part 0 holding only declarations and the
++    // table. A new seed then rewrites (and recompiles) only the parts it touches. Same bodies.
++    bool stable_parts = false;
++    // The stable split's target part size in bytes of C++ (parts land between half and one and
++    // a half times this). --part-bytes.
++    std::size_t part_bytes = 2u << 20;
+ };
+ 
+ // A run of bytes inside a function that discovery never decoded. Often a literal pool, sometimes
+diff --git a/translator/src/emit/emit.cpp b/translator/src/emit/emit.cpp
+index 37315d3..4202106 100644
+--- a/translator/src/emit/emit.cpp
++++ b/translator/src/emit/emit.cpp
+@@ -9,6 +9,8 @@
+ #include <optional>
+ #include <set>
+ #include <sstream>
++#include <string_view>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include "dream/translator/analysis/constprop.h"
+@@ -1995,11 +1997,22 @@ EmitResult emit_unit(const Image& image, const std::vector<FunctionSpec>& functi
+            "\"dream/runtime/sh4/abi.h\"\n"
+         << "#include \"dream/runtime/sh4/ctx.h\"\n#include \"dream/runtime/sh4/ops.h\"\n\n"
+         << "namespace dream::gen {\nusing namespace dream::sh4;\nusing dream::Memory;\n\n";
++    // DreamBase-NX: each declaration kept apart as well, so a stable split (options.stable_parts)
++    // can give every part only the ones its bodies name.
++    const std::string includes = src.str();
++    std::vector<std::string> decl_names, decl_lines;
++    auto add_decl = [&](const std::string& name, const std::string& line) {
++        decl_names.push_back(name);
++        decl_lines.push_back(line);
++    };
+     for (const auto& f : specs) {
+         hdr << "void " << f.name << "(dream::sh4::Ctx& c, dream::Memory& m);\n";
+-        src << "void " << f.name << "(Ctx& c, Memory& m);\n";
+-        src << (options.parts > 1 ? "void " : "static void ") << f.name
+-            << "__resume(Ctx& c, Memory& m, std::uint32_t resume_pc);\n";
++        const std::string d1 = "void " + f.name + "(Ctx& c, Memory& m);\n";
++        const std::string d2 = (options.parts > 1 ? "void " : "static void ") + f.name +
++                               "__resume(Ctx& c, Memory& m, std::uint32_t resume_pc);\n";
++        src << d1 << d2;
++        add_decl(f.name, d1);
++        add_decl(f.name + "__resume", d2);
+     }
+     src << "\n";
+     // Pass 0: pool words the unit itself writes (run-time patched literals) are never folded.
+@@ -2172,9 +2185,12 @@ EmitResult emit_unit(const Image& image, const std::vector<FunctionSpec>& functi
+                     FunctionEmitter ge(image, g, options, known, summaries, scratch);
+                     ge.set_written(&written);
+                     copies += ge.run() + "\n";
+-                    clone_decls += (options.parts > 1 ? "void " : "static void ") + g.name +
+-                                   "__resume(Ctx& c, Memory& m, std::uint32_t resume_pc);\n";
+-                    clone_decls += "void " + g.name + "(Ctx& c, Memory& m);\n";
++                    const std::string c1 = (options.parts > 1 ? "void " : "static void ") + g.name +
++                                           "__resume(Ctx& c, Memory& m, std::uint32_t resume_pc);\n";
++                    const std::string c2 = "void " + g.name + "(Ctx& c, Memory& m);\n";
++                    clone_decls += c1 + c2;
++                    add_decl(g.name + "__resume", c1);
++                    add_decl(g.name, c2);
+                 }
+             }
+             auto pick = [&](unsigned pr) {
+@@ -2201,6 +2217,82 @@ EmitResult emit_unit(const Image& image, const std::vector<FunctionSpec>& functi
+     src << clone_decls << "\n";
+     if (options.parts <= 1) {
+         for (const auto& b : bodies) src << b << "\n";
++    } else if (options.stable_parts) {
++        // DreamBase-NX (SpidermanDC-nx): a split that stays put when the function list changes.
++        // Bodies go in address order and a part ends after a body when the part holds at least
++        // half the target size and that body's entry hashes to a cut (one in 64), or when it
++        // reaches one and a half times the target. Each cut depends only on the bodies since the
++        // previous one, so a new seed changes its own part (and at most the next few, until the
++        // next hash cut) instead of moving every boundary: content-defined chunking. Each part
++        // declares only the functions its bodies name; part 0 keeps every declaration and the
++        // table and no bodies. Parts beyond the last cut stay empty (the build's unit list is
++        // fixed); if the cuts outrun the parts, the last part takes the rest. The bodies are the
++        // same text as with the balanced split; only where they go differs.
++        std::unordered_map<std::string_view, std::size_t> decl_index;
++        for (std::size_t i = 0; i < decl_names.size(); ++i)
++            decl_index.emplace(decl_names[i], i);
++        const unsigned nb = options.parts - 1;
++        const std::size_t target = std::max<std::size_t>(4096, options.part_bytes);
++        std::vector<std::size_t> order(bodies.size());
++        for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
++        std::stable_sort(order.begin(), order.end(),
++                         [&](std::size_t x, std::size_t y) { return specs[x].entry < specs[y].entry; });
++        auto cut_hash = [](std::uint32_t e) {
++            std::uint64_t z = e + 0x9E3779B97F4A7C15ull;
++            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
++            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
++            return (z ^ (z >> 31)) % 64 == 0;
++        };
++        std::vector<std::vector<std::size_t>> owned(nb);
++        unsigned k = 0;
++        std::size_t used = 0;
++        for (std::size_t i : order) {
++            owned[k].push_back(i);
++            used += bodies[i].size() + 1;
++            const bool cut = (used >= target / 2 && cut_hash(specs[i].entry)) || used >= target + target / 2;
++            if (cut && k + 1 < nb) {
++                ++k;
++                used = 0;
++            }
++        }
++        if (k + 1 == nb && used >= target + target / 2)
++            result.warnings.push_back("stable parts: the last part holds " + std::to_string(used) +
++                                      " bytes; raise --parts");
++        auto is_ident = [](char ch, bool first) {
++            return ch == '_' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
++                   (!first && ch >= '0' && ch <= '9');
++        };
++        for (unsigned k = 0; k < nb; ++k) {
++            if (owned[k].empty()) {
++                result.extra_sources.push_back("// Generated by dream-translate: an empty stable part.\n");
++                continue;
++            }
++            std::vector<bool> need(decl_names.size(), false);
++            for (std::size_t i : owned[k]) {
++                const std::string& b = bodies[i];
++                for (std::size_t p = 0; p < b.size();) {
++                    if (!is_ident(b[p], true)) {
++                        ++p;
++                        continue;
++                    }
++                    std::size_t q = p + 1;
++                    while (q < b.size() && is_ident(b[q], false)) ++q;
++                    auto it = decl_index.find(std::string_view(b).substr(p, q - p));
++                    if (it != decl_index.end())
++                        need[it->second] = true;
++                    p = q;
++                }
++            }
++            std::ostringstream part;
++            part << includes;
++            for (std::size_t d = 0; d < decl_names.size(); ++d)
++                if (need[d])
++                    part << decl_lines[d];
++            part << "\n";
++            for (std::size_t i : owned[k]) part << bodies[i] << "\n";
++            part << "}  // namespace dream::gen\n";
++            result.extra_sources.push_back(part.str());
++        }
+     } else {
+         // Every part starts with the same prelude (includes and every declaration), then takes a
+         // contiguous share of the bodies, balanced by emitted size.
+diff --git a/translator/src/main.cpp b/translator/src/main.cpp
+index dfbb49d..e36c674 100644
+--- a/translator/src/main.cpp
++++ b/translator/src/main.cpp
+@@ -501,6 +501,10 @@ int cmd_game(int argc, char** argv) {
+             opt.local_regs = false;
+         else if (!std::strcmp(argv[i], "--parts") && i + 1 < argc)
+             opt.parts = static_cast<unsigned>(std::max(1, std::atoi(argv[++i])));
++        else if (!std::strcmp(argv[i], "--stable-parts"))
++            opt.stable_parts = true;
++        else if (!std::strcmp(argv[i], "--part-bytes") && i + 1 < argc)
++            opt.part_bytes = static_cast<std::size_t>(std::max(4096.0, std::atof(argv[++i])));
+         else
+             return usage(2);
+     }
+diff --git a/translator/tests/CMakeLists.txt b/translator/tests/CMakeLists.txt
+index 50dad1b..9a9f89f 100644
+--- a/translator/tests/CMakeLists.txt
++++ b/translator/tests/CMakeLists.txt
+@@ -4,10 +4,12 @@ add_executable(dream_translator_tests
+   test_config.cpp
+   test_symbols.cpp
+   test_switch.cpp
++  test_parts.cpp
+ )
+ target_include_directories(dream_translator_tests SYSTEM PRIVATE ${DREAM_ROOT}/third_party/doctest)
+ target_link_libraries(dream_translator_tests PRIVATE dream::translator)
+ target_compile_definitions(dream_translator_tests PRIVATE
+-  DREAM_SH4_ORACLE="${DREAM_ROOT}/tests/sh4/oracle/sh4_objdump.txt")
++  DREAM_SH4_ORACLE="${DREAM_ROOT}/tests/sh4/oracle/sh4_objdump.txt"
++  DREAM_C1_IDIOMS="${DREAM_ROOT}/tests/sh4/cprogs/c1_idioms.bin")
+ dream_target_defaults(dream_translator_tests)
+ add_test(NAME translator.unit COMMAND dream_translator_tests)
+diff --git a/translator/tests/test_parts.cpp b/translator/tests/test_parts.cpp
+new file mode 100644
+index 0000000..a715e63
+--- /dev/null
++++ b/translator/tests/test_parts.cpp
+@@ -0,0 +1,156 @@
++// DreamBase-NX (SpidermanDC-nx): the stable split (EmitOptions::stable_parts) against the
++// balanced one, on tests/sh4/cprogs/c1_idioms.bin (21 functions, compiled C), with a small
++// target size so its bodies spread over several parts.
++#include <algorithm>
++#include <cstdint>
++#include <fstream>
++#include <iterator>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "dream/translator/emit.h"
++
++#include "doctest.h"
++
++using dream::translator::emit_unit;
++using dream::translator::EmitOptions;
++using dream::translator::FunctionSpec;
++using dream::translator::Image;
++
++namespace {
++
++Image load_c1() {
++    Image img;
++    img.base = 0x8c010000u;
++    std::ifstream f(DREAM_C1_IDIOMS, std::ios::binary);
++    img.bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
++    return img;
++}
++
++std::vector<FunctionSpec> c1_functions(const std::string& without = "") {
++    // The same specs as tests/sh4/programs/programs.cmake's c1_idioms line.
++    const char* specs[] = {
++        "0x8c010000:0x8c010024:div_mod", "0x8c010028:0x8c010072:udiv_mix",
++        "0x8c010080:0x8c0100e4:dense_switch", "0x8c0100e8:0x8c010100:mul64",
++        "0x8c010100:0x8c010132:sub64", "0x8c010134:0x8c010178:pack_bytes",
++        "0x8c010180:0x8c0101d6:vec_transform", "0x8c0101d8:0x8c010222:sort_words",
++        "0x8c010224:0x8c010246:dot3", "0x8c010248:0x8c01026a:clamp_scale",
++        "0x8c010270:0x8c01027c:float_to_fixed", "0x8c010280:0x8c010526:fib",
++        "0x8c01052c:0x8c010552:str_len", "0x8c010554:0x8c010574:mem_copy",
++        "0x8c010578:0x8c0106b8:udivsi3_i4i", "0x8c01059e:0x8c0105d4:udivsi3_i4i_059e",
++        "0x8c0105cc:0x8c0105d4:udivsi3_i4i_05cc", "0x8c0105d4:0x8c010648:udivsi3_i4i_05d4",
++        "0x8c010648:0x8c010796:sdivsi3_i4i", "0x8c010674:0x8c0106b8:sdivsi3_i4i_0674",
++        "0x8c01069a:0x8c0106b8:sdivsi3_i4i_069a"};
++    std::vector<FunctionSpec> out;
++    for (const char* s : specs) {
++        const std::string t(s);
++        const auto c1 = t.find(':'), c2 = t.find(':', c1 + 1);
++        FunctionSpec f;
++        f.entry = static_cast<std::uint32_t>(std::stoul(t.substr(0, c1), nullptr, 16));
++        f.end = static_cast<std::uint32_t>(std::stoul(t.substr(c1 + 1, c2 - c1 - 1), nullptr, 16));
++        f.name = t.substr(c2 + 1);
++        if (f.name != without)
++            out.push_back(f);
++    }
++    return out;
++}
++
++std::vector<std::string> all_units(const dream::translator::EmitResult& r) {
++    std::vector<std::string> u{r.source};
++    u.insert(u.end(), r.extra_sources.begin(), r.extra_sources.end());
++    return u;
++}
++
++// Every emitted body in a unit set, sorted. A body starts at its "// name: guest 0x..." comment
++// and runs to the next one, the table or the namespace end; trailing blank lines are dropped (the
++// separator after the last body of a part is the split's, not the body's).
++std::vector<std::string> definitions(const std::vector<std::string>& units) {
++    std::vector<std::string> defs;
++    for (const auto& u : units) {
++        std::istringstream in(u);
++        std::string line, cur;
++        bool open = false;
++        auto flush = [&] {
++            if (open) {
++                while (!cur.empty() && cur.back() == '\n') cur.pop_back();
++                defs.push_back(cur);
++            }
++            cur.clear();
++            open = false;
++        };
++        while (std::getline(in, line)) {
++            const auto colon = line.find(": guest 0x");
++            const bool starts = line.rfind("// ", 0) == 0 && colon != std::string::npos &&
++                                line.find(' ', 3) == colon + 1;
++            if (starts || line == "namespace {" || line == "}  // namespace dream::gen") flush();
++            if (starts) open = true;
++            if (open) cur += line + "\n";
++        }
++        flush();
++    }
++    std::sort(defs.begin(), defs.end());
++    return defs;
++}
++
++std::string table_of(const std::string& unit0) {
++    const auto at = unit0.find("\nnamespace {\n");
++    return at == std::string::npos ? std::string() : unit0.substr(at);
++}
++
++dream::translator::EmitResult emit(const std::vector<FunctionSpec>& fns, unsigned parts, bool stable) {
++    EmitOptions o;
++    o.parts = parts;
++    o.stable_parts = stable;
++    o.part_bytes = 40000;  // c1's bodies are about 200 KB: several parts
++    return emit_unit(load_c1(), fns, o);
++}
++
++}  // namespace
++
++TEST_CASE("stable parts: the same definitions and table as the balanced split") {
++    REQUIRE(!load_c1().bytes.empty());
++    const auto fns = c1_functions();
++    const auto bal = emit(fns, 5, false);
++    const auto sta = emit(fns, 5, true);
++    REQUIRE(sta.extra_sources.size() == 4);
++    const auto db = definitions(all_units(bal)), ds = definitions(all_units(sta));
++    CHECK(db.size() >= fns.size());  // one per function, plus its FP-mode copies
++    CHECK(db == ds);
++    CHECK(!table_of(bal.source).empty());
++    CHECK(table_of(bal.source) == table_of(sta.source));
++    // Part 0 holds no bodies in the stable split; more than one part holds some.
++    CHECK(definitions({sta.source}).empty());
++    int used = 0;
++    for (const auto& p : sta.extra_sources) used += definitions({p}).empty() ? 0 : 1;
++    CHECK(used >= 2);
++}
++
++TEST_CASE("stable parts: dropping one function changes one run of parts, from its own") {
++    const auto full = c1_functions(), less = c1_functions("str_len");
++    REQUIRE(less.size() + 1 == full.size());
++    for (bool stable : {true, false}) {
++        const auto a = emit(full, 5, stable), b = emit(less, 5, stable);
++        REQUIRE(a.extra_sources.size() == b.extra_sources.size());
++        std::vector<bool> changed, names;
++        for (std::size_t k = 0; k < a.extra_sources.size(); ++k) {
++            changed.push_back(a.extra_sources[k] != b.extra_sources[k]);
++            names.push_back(a.extra_sources[k].find("str_len") != std::string::npos);
++        }
++        const auto same = std::count(changed.begin(), changed.end(), false);
++        if (!stable) {
++            CHECK(same == 0);  // the balanced split rewrites every part: what this patch fixes
++            continue;
++        }
++        CHECK(same >= 1);
++        // Content-defined cuts: the parts before the one that held str_len are untouched, and
++        // the changed parts form one run from it (the cuts fall back in step after the run).
++        std::size_t first = 0;
++        while (first < names.size() && !names[first]) ++first;
++        REQUIRE(first < names.size());
++        for (std::size_t k = 0; k < first; ++k) CHECK_MESSAGE(!changed[k], "part " << k + 1);
++        std::size_t k = first;
++        while (k < changed.size() && changed[k]) ++k;
++        for (; k < changed.size(); ++k) CHECK_MESSAGE(!changed[k], "part " << k + 1 << " after the run");
++    }
++}

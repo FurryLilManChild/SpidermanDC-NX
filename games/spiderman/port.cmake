@@ -54,9 +54,11 @@ set(PORT_LAUNCH_ARGS --whole-game)
 # SA-nx nothing.
 set(PORT_O2_UNITS ON)
 
-# How many parts the generated C++ is split into. Aim for about 5 MB of C++ per part on the
-# Switch build (the cloud's 7 GB ran out at 16 MB a part); the PC can take bigger ones.
-# Spider-Man's code is about 2.6 times Crazy Taxi 2's (176 MB of C++ in 32 parts): more parts
-# keep each near the 5 MB the Switch build wants (a first guess; the first translation tells).
-set(PORT_PARTS_SWITCH 80)
-set(PORT_PARTS_PC 40)
+# How the generated C++ is split. SpidermanDC-nx, 2026-12-21: the stable split (patch 0051), parts
+# of about 1 MB (0.3 to 2.3 MB, median 1.3; 122 used of 191) as in the owner's Xbox 360 ports
+# (TFU-nx: 227 units of about 1 MB). The old 40 balanced parts of 4.8 MB needed up to 4.3 GB each
+# under MSVC and stopped a build; dropping one seed rewrote 40 of 44 units, now 2 of 196. Parts
+# past the last cut stay empty, so the count leaves room for seeds. Same on both builds.
+set(PORT_TRANSLATE_FLAGS --stable-parts --part-bytes 1048576)
+set(PORT_PARTS_SWITCH 192)
+set(PORT_PARTS_PC 192)

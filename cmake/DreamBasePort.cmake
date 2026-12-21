@@ -34,6 +34,8 @@ function(dreambase_read_port id)
   set(PORT_O2_UNITS ON)
   set(PORT_PARTS_SWITCH 32)
   set(PORT_PARTS_PC 16)
+  # Extra dream-translate flags for the game unit (SpidermanDC-nx: "--stable-parts --part-bytes N").
+  set(PORT_TRANSLATE_FLAGS "")
   include(${_dir}/port.cmake)
   if(NOT PORT_BANNER)
     string(TOUPPER "${PORT_TITLE}" PORT_BANNER)
@@ -97,7 +99,7 @@ function(dreambase_read_port id)
 
   foreach(_v PORT_APP PORT_SD_FOLDER PORT_TITLE PORT_BANNER PORT_VERSION PORT_AUTHOR PORT_FIRST_RUN_CPU_MHZ
           PORT_PACING_CHOICE PORT_TRANSLUCENCY_ROW PORT_STICK_DEADZONE PORT_STICK_SQUARE PORT_LAUNCH_ARGS PORT_O2_UNITS PORT_PARTS_SWITCH
-          PORT_PARTS_PC)
+          PORT_PARTS_PC PORT_TRANSLATE_FLAGS)
     set(${_v} "${${_v}}" PARENT_SCOPE)
   endforeach()
   message(STATUS "DreamBase-NX: ${PORT_TITLE} (${id}), ${PORT_APP} ${PORT_VERSION}, sdmc:/switch/${PORT_SD_FOLDER}")
@@ -119,7 +121,7 @@ function(dreambase_add_port id)
   # code reads guest memory through casts. Not MSVC: PC builds stay as they were.
   if(PORT_O2_UNITS AND NOT MSVC)
     set(_units ${CMAKE_CURRENT_BINARY_DIR}/gen/${id}.cpp)
-    foreach(_k RANGE 1 128)
+    foreach(_k RANGE 1 256)
       list(APPEND _units ${CMAKE_CURRENT_BINARY_DIR}/gen/${id}_part${_k}.cpp)
     endforeach()
     set_source_files_properties(${_units} PROPERTIES COMPILE_OPTIONS "-O2;-fno-strict-aliasing")
