@@ -61,7 +61,7 @@ numbers, marked as such.
 | Memory | Main RAM as one host block, fast path inline; hardware ranges through handlers | native for RAM, emulated for registers (as it must be) | CTDC-nx: memory access 70% of the hot loop (cache misses, not machinery) | memory predictor (prefetch) in step 5 |
 | GPU front end | The game writes the TA through store queues; the display list is moved to the render thread and decoded there | emulated (the PVR's TA must be: the game builds its lists for it) | CT2-nx: TA and store-queue path 13% of the game thread | the TA path as a step 5 codegen target |
 | Switch renderer | dream-recomp's Vulkan renderer on NVK, render thread on core 0, no-wait present, accurate per-pixel translucency by default (menu row; owner 2026-12-20), multi-pass TA lists (patch 0052) | native API | CT2-nx: render thread 45 to 60% at 1x, GPU 1.2 to 2.8 ms a render | Vulkan for the first builds; deko3d measured with the frame probe in step 6 |
-| Movies | The game's own Sofdec decoder (translated), pictures through the YUV converter into video memory | native code, emulated converter | SA-nx: movies about 0.85x at release | measure in step 7, then decide (hardware decoder or a native for the hot IDCT) |
+| Movies | A native player (patch 0054, `--sofdec-vtable`): the game's calls into Sofdec's player go to our own MPEG-1 and ADX decoders on a worker thread; the picture goes over the frame at present, the sound into the AICA output | **native** (was: the game's own translated Sofdec, 0.28 to 0.32x at stock in switch-test2, its server in 64% or more of movie samples) | PC: 0.5 to 1.5 ms a picture on the worker, the game thread 15% busy in movies against 20% with Sofdec (movie2, movie0) | measure on the Switch (switch-test3) |
 | Audio | AICA: the disc's ARM7 driver in an interpreter on its own thread (core 2), mixer, WSOLA stretch in the sink; ADX streams decoded by the game's own code | **emulated** (ARM7 interpreter) | SA-nx: off the game thread since the atomic interrupt line (lock 18.8% to 0.4%) | four-core mode: the sound thread to core 3 (step 5.5) |
 | Input | Maple controller and VMU emulated at the bus level | emulated device, cheap | negligible in every port | keep; radial dead zone, digital triggers |
 | Saves | VMU image file (`--vmu`), saved when quiet (patch 0031) | emulated device | ZombieRev-nx's per-block writes were 52% of slow samples before 0031 | keep |
@@ -77,7 +77,7 @@ numbers, marked as such.
 | Interrupts and timing | Base; find the Katana-style wait loop (an empty function called through a pointer until a counter moves) in the first Switch profile and add `--idle-skip` | CT, CT2, ZR, SA1 idle skips |
 | GPU front end | Base | SA-nx, CT2-nx |
 | Switch renderer | Base Vulkan; per-triangle translucency to start; a capture of gameplay for the frame probe | base, SA-nx |
-| Movies | Measure first; then the cheapest path that holds 1.00x (below) | base; Chansey's SFD design (ideas only) |
+| Movies | Native player (patch 0054): our own MPEG-1 decoder from the standard, ADX, demuxer; hooked at Sofdec's player table | the standard; Chansey's SFD design (ideas only, nothing copied) |
 | Audio | Base AICA; check the disc's driver keys voices through the path patch 0019 covers | SA-nx |
 | Input | Base; triggers digital; check whether the game uses the analog triggers for anything that needs a ramp | CTDC-nx 0024, SA-nx 0045 |
 | Saves | Base `--vmu` | ZR 0031 |

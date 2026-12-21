@@ -1,0 +1,2057 @@
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index 5980e74..cf8b31a 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -16,6 +16,8 @@ add_library(dream_runtime STATIC
+   src/pvr/spg.cpp
+   src/pvr/core.cpp
+   src/system.cpp
++  src/movie/mpeg1.cpp
++  src/movie/player.cpp
+   src/gdrom/disc.cpp
+   src/hle/flash.cpp
+   src/hle/bios.cpp
+@@ -40,4 +42,8 @@ endif()
+ 
+ if(DREAM_BUILD_TESTS)
+   add_subdirectory(tests)
++  # SpidermanDC-nx: decodes a Sofdec movie with the native player's decoders, to pictures and a WAV.
++  add_executable(dream_sfd_dump tools/sfd_dump.cpp)
++  target_link_libraries(dream_sfd_dump PRIVATE dream::runtime)
++  dream_target_defaults(dream_sfd_dump)
+ endif()
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 524ee84..5dc6257 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -66,9 +66,20 @@ void (*dream_port_on_thread)(const char* name) = nullptr;
+ #include "dream/runtime/pvr/core.h"
+ #include "dream/runtime/sh4/abi.h"
+ #include "dream/runtime/sh4/idle_skip.h"
++#include "dream/runtime/sh4/native_override.h"
++#include "dream/runtime/movie/movie.h"
+ #include "dream/runtime/sh4/dmac.h"
+ #include "dream/runtime/sh4/ops.h"
+ #include "dream/runtime/system.h"
++
++// SpidermanDC-nx: the native Sofdec movie player (--sofdec-vtable, movie.h). The game's calls into
++// Sofdec's player table are answered here; the picture goes over the frame at present time and the
++// sound into the sound processor's output, on its own 44.1 kHz clock.
++namespace {
++dream::movie::Player g_movie;
++bool g_movie_hooked = false;
++std::vector<std::uint32_t> g_movie_rgba;
++}  // namespace
+ #ifdef DREAM_DEV_INTERPRETER
+ #include "dream/runtime/devinterp/interpreter.h"
+ #include "dream/runtime/devinterp/replay.h"
+@@ -990,7 +1001,7 @@ struct Live {
+                    s >= 0.5) {
+             dream_port_slow =
+                 static_cast<double>(guest_cycles - slow_cycles) / 200e6 / s < 0.95 ? 1 : 0;
+-            dream_port_movie = pvr_.yuv_words != slow_yuv ? 1 : 0;
++            dream_port_movie = (pvr_.yuv_words != slow_yuv || g_movie.active()) ? 1 : 0;
+             slow_from = present_from;
+             slow_cycles = guest_cycles;
+             slow_yuv = pvr_.yuv_words;
+@@ -1046,6 +1057,8 @@ struct Live {
+         // takes the held copy through the CPU path; the colour image has the texture in it.
+         if (from_renderer && gpu_present && !holding_frame && !menu.is_open() && !port.is_open()) {
+             presenter.copy_from(cmd, off_->colour_image(), shown.width, shown.height);
++            if (g_movie_hooked && g_movie.picture(g_movie_rgba, shown.width, shown.height))
++                presenter.overlay(cmd, g_movie_rgba.data(), 0, 0, shown.width, shown.height);
+             if (show_fps || g_tags)
+                 draw_counter_tile(shown.width);
+             if ((show_fps || g_tags) && !counter_tile.empty())
+@@ -1055,6 +1068,8 @@ struct Live {
+             return true;
+         }
+         const std::uint32_t* source = from_renderer ? frame_pixels() : pixels.data();
++        if (g_movie_hooked && g_movie.picture(g_movie_rgba, shown.width, shown.height))
++            source = g_movie_rgba.data();
+         // Composited into the frame as it is handed to the GPU, so it costs no extra copy of the
+         // picture. Deliberately not into the buffers screenshot() and capture() read: F12 and F11
+         // are meant to produce the game's own pixels, which is what makes one comparable with
+@@ -1685,6 +1700,8 @@ struct Live {
+             return;
+         std::fprintf(f, "P6\n%u %u\n255\n", shown.width, shown.height);
+         const std::uint32_t* src = from_renderer ? frame_pixels() : pixels.data();
++        if (g_movie_hooked && g_movie.picture(g_movie_rgba, shown.width, shown.height))
++            src = g_movie_rgba.data();  // the movie is what is on the screen
+         const std::size_t n = static_cast<std::size_t>(shown.width) * shown.height;
+         for (std::size_t i = 0; i < n; ++i) {
+             const std::uint32_t p = src[i];
+@@ -2394,6 +2411,9 @@ void usage(const char* argv0, std::FILE* out) {
+         "  --idle-skip F:C[,C..]  F is an empty guest function a wait loop calls; called from\n"
+         "                         return address C, jump the clock to the next event. C may be\n"
+         "                         PR@OFF=S: also the word at R15+OFF must be S (through a dispatcher)\n"
++        "  --sofdec-vtable ADDR   play Sofdec movies natively: ADDR is the guest's mwPly function\n"
++        "                         table (slots 5 to 8, 10, 11: destroy, start, stop, status,\n"
++        "                         pause, volume)\n"
+         "  --aica-thread          run the sound processor on its own thread (default on the Switch;\n"
+         "                         --no-aica-thread keeps it on the game thread)\n"
+         "  --present-mode M       vsync (default), mailbox or immediate. The default paces the\n"
+@@ -2562,6 +2582,179 @@ static bool extract_boot_file(dream::gdrom::Disc& disc, const std::string& name,
+     return false;
+ }
+ 
++// SpidermanDC-nx: a file's place in the game area's ISO 9660 root directory.
++static bool find_iso_file(dream::gdrom::Disc& disc, const std::string& name, std::uint32_t& lba,
++                          std::uint32_t& size) {
++    const dream::gdrom::Track* t = disc.hd_track();
++    if (!t)
++        return false;
++    std::vector<std::uint8_t> sector(2048);
++    if (!disc.read_user(t->lba + 16, sector.data()) || std::memcmp(sector.data() + 1, "CD001", 5))
++        return false;
++    const auto le32 = [](const std::uint8_t* p) {
++        return std::uint32_t(p[0]) | std::uint32_t(p[1]) << 8 | std::uint32_t(p[2]) << 16 |
++               std::uint32_t(p[3]) << 24;
++    };
++    const std::uint32_t root_lba = le32(sector.data() + 156 + 2),
++                        root_len = le32(sector.data() + 156 + 10);
++    const std::uint32_t base = root_lba >= t->lba ? 0 : t->lba;
++    std::string want = name;
++    for (auto& ch : want)
++        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
++    for (std::uint32_t s = 0; s < (root_len + 2047) / 2048; ++s) {
++        if (!disc.read_user(root_lba + base + s, sector.data()))
++            return false;
++        for (std::size_t at = 0; at < 2048;) {
++            const std::uint8_t len = sector[at];
++            if (len == 0 || at + len > 2048)
++                break;
++            const std::uint8_t nlen = sector[at + 32];
++            if (33u + nlen <= len) {
++                std::string n(reinterpret_cast<const char*>(sector.data() + at + 33), nlen);
++                if (const auto semi = n.find(';'); semi != std::string::npos)
++                    n.resize(semi);
++                if (n == want) {
++                    lba = le32(sector.data() + at + 2) + base;
++                    size = le32(sector.data() + at + 10);
++                    return true;
++                }
++            }
++            at += len;
++        }
++    }
++    return false;
++}
++
++namespace {
++// SpidermanDC-nx: a file on the disc, read in order, for the movie player's thread. Disc reads
++// are thread-safe (the block cache holds its own lock).
++class DiscFileSource final : public dream::movie::Source {
++public:
++    DiscFileSource(dream::gdrom::Disc& disc, std::uint32_t lba, std::uint32_t size)
++        : disc_(disc), lba_(lba), size_(size) {}
++    std::size_t read(std::uint8_t* out, std::size_t want) override {
++        std::size_t done = 0;
++        while (done < want && at_ < size_) {
++            const std::uint32_t sector = at_ / 2048, offset = at_ % 2048;
++            if (sector != cached_) {
++                if (!disc_.read_user(lba_ + sector, buf_))
++                    return done;
++                cached_ = sector;
++            }
++            const std::size_t n = std::min<std::size_t>({want - done, std::size_t(2048 - offset),
++                                                         std::size_t(size_ - at_)});
++            std::memcpy(out + done, buf_ + offset, n);
++            done += n;
++            at_ += static_cast<std::uint32_t>(n);
++        }
++        return done;
++    }
++
++private:
++    dream::gdrom::Disc& disc_;
++    std::uint32_t lba_, size_, at_ = 0, cached_ = ~0u;
++    std::uint8_t buf_[2048];
++};
++
++dream::gdrom::Disc* g_movie_disc = nullptr;
++dream::sh4::GuestFn g_sofdec_orig[12] = {};
++bool g_movie_native = false;  // the handle's current movie is the native player's
++
++std::string guest_string(dream::Memory& m, std::uint32_t a) {
++    std::string s;
++    for (int i = 0; i < 128; ++i) {
++        const char ch = static_cast<char>(m.read8(a + static_cast<std::uint32_t>(i)));
++        if (!ch)
++            break;
++        s += ch;
++    }
++    return s;
++}
++
++void sofdec_destroy(dream::sh4::Ctx& c, dream::Memory& m) {
++    if (g_movie_native) {
++        g_movie.stop();
++        g_movie_native = false;
++    }
++    g_sofdec_orig[5](c, m);
++}
++void sofdec_start_fname(dream::sh4::Ctx& c, dream::Memory& m) {
++    std::string name = guest_string(m, c.r[5]);
++    std::string file = name;
++    if (const auto slash = file.find_last_of("/\\"); slash != std::string::npos)
++        file = file.substr(slash + 1);
++    std::uint32_t lba = 0, size = 0;
++    if (g_movie_disc && !file.empty() && find_iso_file(*g_movie_disc, file, lba, size)) {
++        g_movie.start(std::make_unique<DiscFileSource>(*g_movie_disc, lba, size), file);
++        g_movie_native = true;
++        std::printf("movie: %s, played natively\n", file.c_str());
++        return;
++    }
++    std::printf("movie: %s is not in the disc's root directory; Sofdec plays it\n", name.c_str());
++    g_movie_native = false;
++    g_sofdec_orig[6](c, m);
++}
++void sofdec_stop(dream::sh4::Ctx& c, dream::Memory& m) {
++    if (g_movie_native) {
++        g_movie.stop();
++        return;
++    }
++    g_sofdec_orig[7](c, m);
++}
++void sofdec_stat(dream::sh4::Ctx& c, dream::Memory& m) {
++    if (g_movie_native) {
++        c.r[0] = static_cast<std::uint32_t>(g_movie.stat());
++        return;
++    }
++    g_sofdec_orig[8](c, m);
++}
++void sofdec_pause(dream::sh4::Ctx& c, dream::Memory& m) {
++    if (g_movie_native) {
++        g_movie.pause(c.r[5] != 0);
++        return;
++    }
++    g_sofdec_orig[10](c, m);
++}
++void sofdec_volume(dream::sh4::Ctx& c, dream::Memory& m) {
++    g_movie.set_volume(static_cast<std::int32_t>(c.r[5]));
++    g_sofdec_orig[11](c, m);
++}
++
++// Points the six slots of the guest's mwPly table at the functions above, keeping the originals
++// for what the native player does not take over (and for Destroy, which frees Sofdec's handle).
++void install_native_sofdec(dream::Memory& m, std::uint32_t table, dream::gdrom::Disc* disc) {
++    if (!disc) {
++        std::printf("movies: no disc image, Sofdec plays them\n");
++        return;
++    }
++    const struct {
++        unsigned slot;
++        dream::sh4::GuestFn fn;
++    } slots[] = {{5, sofdec_destroy}, {6, sofdec_start_fname}, {7, sofdec_stop},
++                 {8, sofdec_stat},    {10, sofdec_pause},      {11, sofdec_volume}};
++    for (const auto& s : slots) {
++        const std::uint32_t at = m.read32(table + s.slot * 4);
++        g_sofdec_orig[s.slot] = dream::sh4::find_function(at, &m);
++        if (!g_sofdec_orig[s.slot]) {
++            std::printf("movies: slot %u of the table at 0x%08X (0x%08X) has no translation; Sofdec "
++                        "plays them\n",
++                        s.slot, table, at);
++            return;
++        }
++    }
++    for (const auto& s : slots)
++        dream::sh4::override_function(m.read32(table + s.slot * 4), s.fn);
++    g_movie_disc = disc;
++    g_movie.on_log = [](const std::string& line) {
++        std::printf("%s (%s)\n", line.c_str(), g_movie.describe().c_str());
++        std::fflush(stdout);
++    };
++    g_movie_hooked = true;
++    std::printf("movies: native player, Sofdec's table at 0x%08X (start 0x%08X)\n", table,
++                m.read32(table + 24));
++}
++}  // namespace
++
+ int main(int argc, char** argv) {
+     // SA-nx: trace runs write hundreds of thousands of lines to stderr, which is unbuffered and very
+     // slow line by line on Windows. Buffer it; the stdio buffers are flushed when main returns.
+@@ -2639,6 +2832,7 @@ int main(int argc, char** argv) {
+     bool perf_log_flag = false;  // SA-nx: --perf-log, the five-second timing line
+     std::string pipeline_cache_file;  // SA-nx: --pipeline-cache FILE (default on the Switch)
+     std::string idle_skip;            // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...]
++    std::uint32_t sofdec_vtable = 0;  // SpidermanDC-nx: --sofdec-vtable ADDR (native movies)
+     bool quick_exit = false;          // SA-nx: --quick-exit, no end-of-run report
+     bool ta_tags = false;             // SA-nx Test 2.3: --ta-tags (TaTagDiag)
+     bool render_thread = true;        // SA-nx: --no-render-thread
+@@ -2788,6 +2982,8 @@ int main(int argc, char** argv) {
+             pipeline_cache_file = argv[++i];
+         else if (!std::strcmp(argv[i], "--idle-skip") && i + 1 < argc)
+             idle_skip = argv[++i];
++        else if (!std::strcmp(argv[i], "--sofdec-vtable") && i + 1 < argc)
++            sofdec_vtable = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+         else if (!std::strcmp(argv[i], "--alt-config") && i + 1 < argc)
+             alt_configs.push_back(argv[++i]);
+         else if (!std::strcmp(argv[i], "--charsel-words") && i + 1 < argc)
+@@ -3524,6 +3720,8 @@ int main(int argc, char** argv) {
+     (void)no_audio;
+ #endif
+     aica.on_sample = [&](std::int16_t l, std::int16_t r) {
++        if (g_movie_hooked)
++            g_movie.mix(l, r);  // SpidermanDC-nx: the native movie's sound
+         // SA-nx: one tick in sixteen. A hash-map update on every one of 44,100 ticks a second is
+         // real time on the Switch, and the shape of the histogram is all anyone reads from it.
+         if ((aica.samples & 15u) == 0)
+@@ -3800,6 +3998,8 @@ int main(int argc, char** argv) {
+         {
+             (void)interpret_all;
+             (void)entry;
++            if (sofdec_vtable)
++                install_native_sofdec(sys.memory, sofdec_vtable, disc.get());
+             // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...] (idle_skip.h).
+             if (!idle_skip.empty()) {
+                 std::vector<dream::sh4::IdleCaller> callers;
+diff --git a/runtime/include/dream/runtime/movie/movie.h b/runtime/include/dream/runtime/movie/movie.h
+new file mode 100644
+index 0000000..c14e534
+--- /dev/null
++++ b/runtime/include/dream/runtime/movie/movie.h
+@@ -0,0 +1,217 @@
++// SpidermanDC-nx: native playback of CRI Sofdec movies (.SFD).
++//
++// Sofdec ran on the SH-4 as many small functions behind tables of pointers. Translated, that shape
++// costs about three times as much per guest cycle as a game's own code, and the Switch played the
++// Spider-Man movies at 0.28x with the game thread 99% busy (switch-test2). The pieces here do the
++// same work natively: an MPEG-1 system stream (2 KB packs) is split into its video (0xE0) and ADX
++// audio (0xC0) streams, the video is decoded by Mpeg1Decoder and the sound by AdxDecoder, and
++// Player keeps the two in step on the guest's own sound clock.
++//
++// Nothing here knows a game. The launcher decides which guest calls lead here (--sofdec-vtable).
++#pragma once
++
++#include <atomic>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace dream::movie {
++
++// One decoded picture, planar 4:2:0. Chroma planes are half size each way.
++struct Picture {
++    unsigned width = 0, height = 0;  // in pixels, rounded up to whole macroblocks inside
++    unsigned stride = 0, cstride = 0;
++    std::vector<std::uint8_t> y, cb, cr;
++    void allocate(unsigned w, unsigned h);
++};
++
++// MPEG-1 video (ISO/IEC 11172-2), the subset Sofdec uses: I, P and B pictures, half-pel motion,
++// custom quantiser matrices. Feed it the elementary stream; it hands back pictures in display order.
++class Mpeg1Decoder {
++public:
++    Mpeg1Decoder();
++    // Appends elementary-stream bytes.
++    void feed(const std::uint8_t* data, std::size_t size);
++    // Call once no more data will come: the last reference picture is then released.
++    void finish() { finished_ = true; }
++    // Decodes until one picture is ready for display; false when it needs more data (or, after
++    // finish(), when nothing is left).
++    bool next(Picture& out);
++    bool have_sequence() const { return width_ != 0; }
++    unsigned width() const { return width_; }
++    unsigned height() const { return height_; }
++    double frame_rate() const { return rate_; }
++    std::uint64_t pictures_decoded = 0, errors = 0;
++
++private:
++    // Bit reader over buf_[pos_..end_).
++    std::uint32_t peek(unsigned n);
++    std::uint32_t get(unsigned n);
++    void skip(unsigned n) { bit_ += n; }
++    bool next_start_code_after(std::size_t from, std::size_t& at) const;
++    void parse_sequence(std::size_t at);
++    void decode_picture(std::size_t at, std::size_t end);
++    void decode_slice(unsigned row);
++    void decode_macroblock(unsigned address, unsigned type);
++    void decode_block(unsigned index, bool intra, short* coef);
++    int decode_motion(int& pred, unsigned r_size, bool full_pel);
++    void predict(const Picture& ref, int mvx, int mvy, unsigned mbx, unsigned mby, bool add);
++    void put_block(const short* coef, unsigned index, unsigned mbx, unsigned mby, bool add);
++    void copy_macroblock(const Picture& ref, unsigned mbx, unsigned mby);
++    void release(Picture& out);
++
++    std::vector<std::uint8_t> buf_;
++    std::size_t pos_ = 0;    // first byte not yet consumed
++    std::uint64_t bit_ = 0;  // read position in bits, from the start of buf_
++    std::size_t limit_ = 0;  // bytes the current unit may read (padding beyond is zero)
++    bool finished_ = false;
++
++    unsigned width_ = 0, height_ = 0, mb_w_ = 0, mb_h_ = 0;
++    double rate_ = 29.97;
++    std::uint8_t intra_q_[64], nonintra_q_[64];
++
++    // Picture state.
++    unsigned type_ = 0;  // 1 I, 2 P, 3 B
++    unsigned fwd_r_ = 0, bwd_r_ = 0;
++    bool fwd_full_ = false, bwd_full_ = false;
++    unsigned qscale_ = 1;
++    int dc_pred_[3] = {1024, 1024, 1024};
++    int mv_fwd_[2] = {0, 0}, mv_bwd_[2] = {0, 0};  // predictors (full or half pel as coded)
++    int cur_fwd_[2] = {0, 0}, cur_bwd_[2] = {0, 0};  // the last macroblock's vectors, half pel
++    unsigned last_type_ = 0;                          // the last macroblock's type flags
++
++    Picture* cur_ = nullptr;
++    Picture refs_[2], bpic_;  // refs_[fwd_idx_] older, refs_[1 - fwd_idx_] newer
++    int fwd_idx_ = 0;
++    int have_refs_ = 0;
++    bool pending_ref_ = false;  // the newer reference has not been shown yet
++    std::deque<Picture> ready_;
++};
++
++// ADX ADPCM (CRI), 4-bit, as Sofdec streams it: a header, then 18-byte frames, channels
++// interleaved frame by frame.
++// True when every code table of the MPEG-1 decoder is prefix-free; otherwise `why` names the
++// first clash (for the tests and sfd_dump: a mistyped code shows up here, not as a bad picture).
++bool mpeg1_tables_prefix_free(std::string& why);
++
++class AdxDecoder {
++public:
++    void feed(const std::uint8_t* data, std::size_t size);
++    // Decodes every whole frame group available into interleaved samples appended to `out`.
++    void decode(std::vector<std::int16_t>& out);
++    bool ready() const { return header_done_; }
++    unsigned channels() const { return channels_; }
++    unsigned rate() const { return rate_; }
++    bool ended() const { return ended_; }
++
++private:
++    std::vector<std::uint8_t> buf_;
++    std::size_t pos_ = 0;
++    bool header_done_ = false, ended_ = false;
++    unsigned channels_ = 0, rate_ = 0, block_ = 18;
++    std::uint32_t total_ = 0, done_ = 0;
++    int coef1_ = 0, coef2_ = 0;
++    int hist_[8][2] = {};
++};
++
++// A byte source for the system stream: the disc in the launcher, a file in tests.
++class Source {
++public:
++    virtual ~Source() = default;
++    // Reads up to `size` bytes; returns how many (0 at the end).
++    virtual std::size_t read(std::uint8_t* out, std::size_t size) = 0;
++};
++
++// Splits an MPEG-1 system stream into the video and ADX audio decoders.
++class Demuxer {
++public:
++    explicit Demuxer(std::unique_ptr<Source> src) : src_(std::move(src)) {}
++    // Reads and dispatches one more chunk of the stream; false at its end.
++    bool pump(Mpeg1Decoder& video, AdxDecoder& audio);
++    std::uint64_t bytes = 0, video_bytes = 0, audio_bytes = 0;
++
++private:
++    bool fill(std::size_t need);
++    std::unique_ptr<Source> src_;
++    std::vector<std::uint8_t> buf_;
++    std::size_t pos_ = 0;
++    bool eof_ = false;
++};
++
++// Sofdec's player states (mwPlyGetStat).
++enum Stat : int { kStop = 0, kPrep = 1, kPlaying = 2, kPlayEnd = 3, kError = 4 };
++
++// One movie at a time, decoded on a thread of its own and shown in step with the sound.
++class Player {
++public:
++    ~Player() { stop(); }
++    // Starts `name` from `src`. Returns at once; stat() says kPrep until the first picture.
++    void start(std::unique_ptr<Source> src, const std::string& name);
++    void stop();
++    int stat() const;
++    void pause(bool on) { paused_ = on; }
++    // Sofdec's output volume, in tenths of a decibel (0 loudest, -960 silent).
++    void set_volume(int tenths_db);
++    bool active() const { return active_.load(); }
++
++    // One tick of the 44.1 kHz sound clock, from the sound processor's mixer: adds the movie's
++    // sound to (l, r) and moves the movie's clock on.
++    void mix(std::int16_t& l, std::int16_t& r);
++
++    // The picture to show now, converted to RGBA (red in the low byte) at width x height with the
++    // movie fitted inside and black around it. False when no picture is due yet.
++    bool picture(std::vector<std::uint32_t>& rgba, unsigned width, unsigned height);
++
++    // For the log.
++    std::string name() const;
++    std::string describe() const;
++    // Called once when a movie ends or is stopped, with a summary line.
++    std::function<void(const std::string&)> on_log;
++
++private:
++    void worker(std::unique_ptr<Source> src);
++    void convert(const Picture& p, std::vector<std::uint32_t>& rgba, unsigned w, unsigned h);
++    void log_end(const char* how);
++
++    mutable std::mutex mu_;
++    std::condition_variable cv_;
++    std::thread thread_;
++    std::atomic<bool> active_{false}, quit_{false}, paused_{false};
++    std::atomic<int> stat_{kStop};
++    std::string name_;
++
++    // Decoded, waiting to be shown (display order), with their display index.
++    std::deque<std::pair<std::uint64_t, Picture>> pictures_;
++    std::uint64_t next_index_ = 0;  // index of the next picture the worker will queue
++    bool worker_done_ = false, have_audio_ = false;
++    unsigned audio_rate_ = 0, audio_channels_ = 0;
++    double fps_ = 29.97;
++    unsigned width_ = 0, height_ = 0;
++
++    // Sound: interleaved stereo at the movie's rate.
++    std::deque<std::int16_t> pcm_;
++    double audio_pos_ = 0.0;      // fractional read position for resampling to 44.1 kHz
++    std::int16_t last_[2] = {0, 0};
++    std::uint64_t ticks_ = 0;     // 44.1 kHz ticks played (the movie's clock)
++    int gain_q12_ = 4096;
++
++    // Shown picture cache.
++    std::uint64_t shown_index_ = ~0ull;
++    unsigned shown_w_ = 0, shown_h_ = 0;
++    Picture shown_;
++    bool have_shown_ = false;
++
++    // Statistics.
++    std::uint64_t decoded_ = 0, shown_count_ = 0, late_ = 0;
++    double decode_ms_ = 0.0;
++    bool logged_ = false;
++};
++
++}  // namespace dream::movie
+diff --git a/runtime/include/dream/runtime/sh4/native_override.h b/runtime/include/dream/runtime/sh4/native_override.h
+index 6bfbd18..f3d5cdd 100644
+--- a/runtime/include/dream/runtime/sh4/native_override.h
++++ b/runtime/include/dream/runtime/sh4/native_override.h
+@@ -14,6 +14,9 @@ namespace dream::sh4 {
+ // resume function, so an overlay still runs it only while its own bytes are in RAM and an
+ // interrupted call still resumes in the translation.
+ void register_native_override(std::uint32_t address, GuestFn fn) noexcept;
++// SpidermanDC-nx: the same, after the tables are registered (from the launcher, for an address
++// read from guest memory). Returns the replaced function, or null when nothing is at `address`.
++GuestFn override_function(std::uint32_t address, GuestFn fn) noexcept;
+ // How many table entries the overrides replaced (for the log).
+ std::size_t native_overrides_applied() noexcept;
+ 
+diff --git a/runtime/src/movie/mpeg1.cpp b/runtime/src/movie/mpeg1.cpp
+new file mode 100644
+index 0000000..3b2e815
+--- /dev/null
++++ b/runtime/src/movie/mpeg1.cpp
+@@ -0,0 +1,754 @@
++// SpidermanDC-nx: MPEG-1 video decoder (ISO/IEC 11172-2) for native Sofdec playback (movie.h).
++//
++// Written from the standard's syntax and its Annex B code tables. The tables are given below as
++// the standard prints them (bit strings), and turned into lookup tables once at start; a test
++// (test_movie.cpp) checks every table is prefix-free, so a mistyped code shows up as a failure
++// rather than as a smeared picture.
++#include "dream/runtime/movie/movie.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++namespace dream::movie {
++
++void Picture::allocate(unsigned w, unsigned h) {
++    const unsigned mw = (w + 15) & ~15u, mh = (h + 15) & ~15u;
++    width = w;
++    height = h;
++    stride = mw;
++    cstride = mw / 2;
++    y.assign(static_cast<std::size_t>(mw) * mh, 16);
++    cb.assign(static_cast<std::size_t>(mw / 2) * (mh / 2), 128);
++    cr.assign(static_cast<std::size_t>(mw / 2) * (mh / 2), 128);
++}
++
++namespace {
++
++struct Code {
++    const char* bits;
++    int value;
++};
++
++// B.1 macroblock_address_increment. 34 is macroblock stuffing, 35 the escape (+33).
++const Code kMbai[] = {
++    {"1", 1},           {"011", 2},         {"010", 3},         {"0011", 4},
++    {"0010", 5},        {"00011", 6},       {"00010", 7},       {"0000111", 8},
++    {"0000110", 9},     {"00001011", 10},   {"00001010", 11},   {"00001001", 12},
++    {"00001000", 13},   {"00000111", 14},   {"00000110", 15},   {"0000010111", 16},
++    {"0000010110", 17}, {"0000010101", 18}, {"0000010100", 19}, {"0000010011", 20},
++    {"0000010010", 21}, {"00000100011", 22}, {"00000100010", 23}, {"00000100001", 24},
++    {"00000100000", 25}, {"00000011111", 26}, {"00000011110", 27}, {"00000011101", 28},
++    {"00000011100", 29}, {"00000011011", 30}, {"00000011010", 31}, {"00000011001", 32},
++    {"00000011000", 33}, {"00000001111", 34}, {"00000001000", 35},
++};
++
++// B.2 macroblock_type: flags quant 1, forward 2, backward 4, pattern 8, intra 16.
++enum : int { kQ = 1, kF = 2, kB = 4, kP = 8, kI = 16 };
++const Code kTypeI[] = {{"1", kI}, {"01", kI | kQ}};
++const Code kTypeP[] = {
++    {"1", kF | kP},       {"01", kP},      {"001", kF},           {"00011", kI},
++    {"00010", kF | kP | kQ}, {"00001", kP | kQ}, {"000001", kI | kQ},
++};
++const Code kTypeB[] = {
++    {"10", kF | kB},          {"11", kF | kB | kP}, {"010", kB},        {"011", kB | kP},
++    {"0010", kF},             {"0011", kF | kP},    {"00011", kI},      {"00010", kF | kB | kP | kQ},
++    {"000011", kF | kP | kQ}, {"000010", kB | kP | kQ}, {"000001", kI | kQ},
++};
++
++// B.3 coded_block_pattern.
++const Code kCbp[] = {
++    {"111", 60},       {"1101", 4},       {"1100", 8},       {"1011", 16},      {"1010", 32},
++    {"10011", 12},     {"10010", 48},     {"10001", 20},     {"10000", 40},     {"01111", 28},
++    {"01110", 44},     {"01101", 52},     {"01100", 56},     {"01011", 1},      {"01010", 61},
++    {"01001", 2},      {"01000", 62},     {"001111", 24},    {"001110", 36},    {"001101", 3},
++    {"001100", 63},    {"0010111", 5},    {"0010110", 9},    {"0010101", 17},   {"0010100", 33},
++    {"0010011", 6},    {"0010010", 10},   {"0010001", 18},   {"0010000", 34},   {"00011111", 7},
++    {"00011110", 11},  {"00011101", 19},  {"00011100", 35},  {"00011011", 13},  {"00011010", 49},
++    {"00011001", 21},  {"00011000", 41},  {"00010111", 14},  {"00010110", 50},  {"00010101", 22},
++    {"00010100", 42},  {"00010011", 15},  {"00010010", 51},  {"00010001", 23},  {"00010000", 43},
++    {"00001111", 25},  {"00001110", 37},  {"00001101", 26},  {"00001100", 38},  {"00001011", 29},
++    {"00001010", 45},  {"00001001", 53},  {"00001000", 57},  {"00000111", 30},  {"00000110", 46},
++    {"00000101", 54},  {"00000100", 58},  {"000000111", 31}, {"000000110", 47}, {"000000101", 55},
++    {"000000100", 59}, {"000000011", 27}, {"000000010", 39},
++};
++
++// B.4 motion_code, magnitudes; the bit after each code is the sign (0 positive) except for 0.
++const Code kMotion[] = {
++    {"1", 0},           {"01", 1},          {"001", 2},         {"0001", 3},
++    {"000011", 4},      {"0000101", 5},     {"0000100", 6},     {"0000011", 7},
++    {"000001011", 8},   {"000001010", 9},   {"000001001", 10},  {"0000010001", 11},
++    {"0000010000", 12}, {"0000001111", 13}, {"0000001110", 14}, {"0000001101", 15},
++    {"0000001100", 16},
++};
++
++// B.5a/b dct_dc_size.
++const Code kDcLuma[] = {{"100", 0},  {"00", 1},    {"01", 2},     {"101", 3},     {"110", 4},
++                        {"1110", 5}, {"11110", 6}, {"111110", 7}, {"1111110", 8}};
++const Code kDcChroma[] = {{"00", 0},    {"01", 1},     {"10", 2},      {"110", 3},       {"1110", 4},
++                          {"11110", 5}, {"111110", 6}, {"1111110", 7}, {"11111110", 8}};
++
++// B.5c dct_coeff_next (run << 8 | level), without the sign bit. EOB and escape are special.
++constexpr int kEob = -1, kEsc = -2;
++#define RL(r, l) ((r) << 8 | (l))
++const Code kDct[] = {
++    {"10", kEob}, {"000001", kEsc},
++    {"11", RL(0, 1)}, {"011", RL(1, 1)}, {"0100", RL(0, 2)}, {"0101", RL(2, 1)},
++    {"00101", RL(0, 3)}, {"00111", RL(3, 1)}, {"00110", RL(4, 1)},
++    {"000110", RL(1, 2)}, {"000111", RL(5, 1)}, {"000101", RL(6, 1)}, {"000100", RL(7, 1)},
++    {"0000110", RL(0, 4)}, {"0000100", RL(2, 2)}, {"0000111", RL(8, 1)}, {"0000101", RL(9, 1)},
++    {"00100110", RL(0, 5)}, {"00100001", RL(0, 6)}, {"00100101", RL(1, 3)}, {"00100100", RL(3, 2)},
++    {"00100111", RL(10, 1)}, {"00100011", RL(11, 1)}, {"00100010", RL(12, 1)}, {"00100000", RL(13, 1)},
++    {"0000001010", RL(0, 7)}, {"0000001100", RL(1, 4)}, {"0000001011", RL(2, 3)},
++    {"0000001111", RL(4, 2)}, {"0000001001", RL(5, 2)}, {"0000001110", RL(14, 1)},
++    {"0000001101", RL(15, 1)}, {"0000001000", RL(16, 1)},
++    {"000000011101", RL(0, 8)}, {"000000011000", RL(0, 9)}, {"000000010011", RL(0, 10)},
++    {"000000010000", RL(0, 11)}, {"000000011011", RL(1, 5)}, {"000000010100", RL(2, 4)},
++    {"000000011100", RL(3, 3)}, {"000000010010", RL(4, 3)}, {"000000011110", RL(6, 2)},
++    {"000000010101", RL(7, 2)}, {"000000010001", RL(8, 2)}, {"000000011111", RL(17, 1)},
++    {"000000011010", RL(18, 1)}, {"000000011001", RL(19, 1)}, {"000000010111", RL(20, 1)},
++    {"000000010110", RL(21, 1)},
++    {"0000000011010", RL(0, 12)}, {"0000000011001", RL(0, 13)}, {"0000000011000", RL(0, 14)},
++    {"0000000010111", RL(0, 15)}, {"0000000010110", RL(1, 6)}, {"0000000010101", RL(1, 7)},
++    {"0000000010100", RL(2, 5)}, {"0000000010011", RL(3, 4)}, {"0000000010010", RL(5, 3)},
++    {"0000000010001", RL(9, 2)}, {"0000000010000", RL(10, 2)}, {"0000000011111", RL(22, 1)},
++    {"0000000011110", RL(23, 1)}, {"0000000011101", RL(24, 1)}, {"0000000011100", RL(25, 1)},
++    {"0000000011011", RL(26, 1)},
++    {"00000000011111", RL(0, 16)}, {"00000000011110", RL(0, 17)}, {"00000000011101", RL(0, 18)},
++    {"00000000011100", RL(0, 19)}, {"00000000011011", RL(0, 20)}, {"00000000011010", RL(0, 21)},
++    {"00000000011001", RL(0, 22)}, {"00000000011000", RL(0, 23)}, {"00000000010111", RL(0, 24)},
++    {"00000000010110", RL(0, 25)}, {"00000000010101", RL(0, 26)}, {"00000000010100", RL(0, 27)},
++    {"00000000010011", RL(0, 28)}, {"00000000010010", RL(0, 29)}, {"00000000010001", RL(0, 30)},
++    {"00000000010000", RL(0, 31)},
++    {"000000000011000", RL(0, 32)}, {"000000000010111", RL(0, 33)}, {"000000000010110", RL(0, 34)},
++    {"000000000010101", RL(0, 35)}, {"000000000010100", RL(0, 36)}, {"000000000010011", RL(0, 37)},
++    {"000000000010010", RL(0, 38)}, {"000000000010001", RL(0, 39)}, {"000000000010000", RL(0, 40)},
++    {"000000000011111", RL(1, 8)}, {"000000000011110", RL(1, 9)}, {"000000000011101", RL(1, 10)},
++    {"000000000011100", RL(1, 11)}, {"000000000011011", RL(1, 12)}, {"000000000011010", RL(1, 13)},
++    {"000000000011001", RL(1, 14)},
++    {"0000000000010011", RL(1, 15)}, {"0000000000010010", RL(1, 16)}, {"0000000000010001", RL(1, 17)},
++    {"0000000000010000", RL(1, 18)}, {"0000000000010100", RL(6, 3)}, {"0000000000011010", RL(11, 2)},
++    {"0000000000011001", RL(12, 2)}, {"0000000000011000", RL(13, 2)}, {"0000000000010111", RL(14, 2)},
++    {"0000000000010110", RL(15, 2)}, {"0000000000010101", RL(16, 2)}, {"0000000000011111", RL(27, 1)},
++    {"0000000000011110", RL(28, 1)}, {"0000000000011101", RL(29, 1)}, {"0000000000011100", RL(30, 1)},
++    {"0000000000011011", RL(31, 1)},
++};
++#undef RL
++
++const std::uint8_t kZigzag[64] = {
++    0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,  12, 19, 26, 33, 40, 48,
++    41, 34, 27, 20, 13, 6,  7,  14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23,
++    30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
++
++const std::uint8_t kDefaultIntra[64] = {
++    8,  16, 19, 22, 26, 27, 29, 34, 16, 16, 22, 24, 27, 29, 34, 37, 19, 22, 26, 27, 29, 34,
++    34, 38, 22, 22, 26, 27, 29, 34, 37, 40, 22, 26, 27, 29, 32, 35, 40, 48, 26, 27, 29, 32,
++    35, 40, 48, 58, 26, 27, 29, 34, 38, 46, 56, 69, 27, 29, 35, 38, 46, 56, 69, 83};
++
++// A lookup indexed by the next `bits` bits: the value and the code's length (0: no code).
++struct Lut {
++    unsigned bits = 0;
++    std::vector<int> value;
++    std::vector<std::uint8_t> length;
++    template <std::size_t N>
++    explicit Lut(const Code (&codes)[N]) {
++        for (const Code& c : codes)
++            bits = std::max<unsigned>(bits, static_cast<unsigned>(std::strlen(c.bits)));
++        value.assign(std::size_t(1) << bits, 0);
++        length.assign(std::size_t(1) << bits, 0);
++        for (const Code& c : codes) {
++            const unsigned n = static_cast<unsigned>(std::strlen(c.bits));
++            std::uint32_t v = 0;
++            for (unsigned i = 0; i < n; ++i)
++                v = v << 1 | (c.bits[i] == '1');
++            const std::uint32_t first = v << (bits - n), count = 1u << (bits - n);
++            for (std::uint32_t k = 0; k < count; ++k) {
++                value[first + k] = c.value;
++                length[first + k] = static_cast<std::uint8_t>(n);
++            }
++        }
++    }
++};
++
++const Lut& lut_mbai() { static const Lut l(kMbai); return l; }
++const Lut& lut_type(unsigned t) {
++    static const Lut i(kTypeI), p(kTypeP), b(kTypeB);
++    return t == 1 ? i : t == 2 ? p : b;
++}
++const Lut& lut_cbp() { static const Lut l(kCbp); return l; }
++const Lut& lut_motion() { static const Lut l(kMotion); return l; }
++const Lut& lut_dc(bool luma) {
++    static const Lut y(kDcLuma), c(kDcChroma);
++    return luma ? y : c;
++}
++const Lut& lut_dct() { static const Lut l(kDct); return l; }
++
++// Separable inverse DCT in floating point: well inside the standard's accuracy test.
++struct IdctTable {
++    float c[8][8];
++    IdctTable() {
++        for (int x = 0; x < 8; ++x)
++            for (int u = 0; u < 8; ++u)
++                c[x][u] = static_cast<float>((u == 0 ? std::sqrt(0.125) : 0.5) *
++                                             std::cos((2 * x + 1) * u * 3.14159265358979323846 / 16.0));
++    }
++};
++const IdctTable& idct_table() { static const IdctTable t; return t; }
++
++void idct(const short* in, int* out) {
++    const auto& t = idct_table().c;
++    float tmp[64];
++    for (int v = 0; v < 8; ++v)  // rows: for each row of coefficients, along x
++        for (int x = 0; x < 8; ++x) {
++            float s = 0;
++            for (int u = 0; u < 8; ++u)
++                s += t[x][u] * in[v * 8 + u];
++            tmp[v * 8 + x] = s;
++        }
++    for (int x = 0; x < 8; ++x)
++        for (int y = 0; y < 8; ++y) {
++            float s = 0;
++            for (int v = 0; v < 8; ++v)
++                s += t[y][v] * tmp[v * 8 + x];
++            out[y * 8 + x] = static_cast<int>(std::lround(s));
++        }
++}
++
++inline std::uint8_t clamp255(int v) { return static_cast<std::uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v); }
++
++}  // namespace
++
++// Prefix check for the tables, for the test: every table's codes are prefix-free.
++bool mpeg1_tables_prefix_free(std::string& why) {
++    const auto check = [&](const Code* codes, std::size_t n, const char* name) {
++        for (std::size_t i = 0; i < n; ++i)
++            for (std::size_t j = 0; j < n; ++j) {
++                if (i == j)
++                    continue;
++                const std::size_t a = std::strlen(codes[i].bits), b = std::strlen(codes[j].bits);
++                if (a <= b && std::strncmp(codes[i].bits, codes[j].bits, a) == 0) {
++                    why = std::string(name) + ": " + codes[i].bits + " is a prefix of " + codes[j].bits;
++                    return false;
++                }
++            }
++        return true;
++    };
++#define CHECK(t) check(t, sizeof t / sizeof t[0], #t)
++    return CHECK(kMbai) && CHECK(kTypeI) && CHECK(kTypeP) && CHECK(kTypeB) && CHECK(kCbp) &&
++           CHECK(kMotion) && CHECK(kDcLuma) && CHECK(kDcChroma) && CHECK(kDct);
++#undef CHECK
++}
++
++Mpeg1Decoder::Mpeg1Decoder() {
++    std::memcpy(intra_q_, kDefaultIntra, 64);
++    std::memset(nonintra_q_, 16, 64);
++}
++
++void Mpeg1Decoder::feed(const std::uint8_t* data, std::size_t size) {
++    // Drop what has been consumed once it is most of the buffer.
++    if (pos_ > (1u << 20) && pos_ > buf_.size() / 2) {
++        buf_.erase(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(pos_));
++        pos_ = 0;
++    }
++    buf_.insert(buf_.end(), data, data + size);
++}
++
++std::uint32_t Mpeg1Decoder::peek(unsigned n) {
++    const std::size_t byte = static_cast<std::size_t>(bit_ >> 3);
++    std::uint64_t v = 0;
++    for (std::size_t i = 0; i < 8; ++i)
++        v = v << 8 | (byte + i < limit_ ? buf_[byte + i] : 0);
++    v <<= (bit_ & 7);
++    return static_cast<std::uint32_t>(v >> (64 - n));
++}
++
++std::uint32_t Mpeg1Decoder::get(unsigned n) {
++    const std::uint32_t v = n ? peek(n) : 0;
++    bit_ += n;
++    return v;
++}
++
++bool Mpeg1Decoder::next_start_code_after(std::size_t from, std::size_t& at) const {
++    for (std::size_t i = from; i + 3 < buf_.size(); ++i)
++        if (buf_[i] == 0 && buf_[i + 1] == 0 && buf_[i + 2] == 1) {
++            at = i;
++            return true;
++        }
++    return false;
++}
++
++void Mpeg1Decoder::parse_sequence(std::size_t at) {
++    limit_ = buf_.size();
++    bit_ = static_cast<std::uint64_t>(at + 4) * 8;
++    const unsigned w = get(12), h = get(12);
++    get(4);  // aspect
++    static const double kRates[16] = {0, 23.976, 24, 25, 29.97, 30, 50, 59.94, 60};
++    const unsigned rate = get(4);
++    get(18);  // bit rate
++    get(1);   // marker
++    get(10);  // vbv buffer size
++    get(1);   // constrained parameters
++    if (get(1))
++        for (int i = 0; i < 64; ++i)
++            intra_q_[kZigzag[i]] = static_cast<std::uint8_t>(get(8));
++    else
++        std::memcpy(intra_q_, kDefaultIntra, 64);
++    if (get(1))
++        for (int i = 0; i < 64; ++i)
++            nonintra_q_[kZigzag[i]] = static_cast<std::uint8_t>(get(8));
++    else
++        std::memset(nonintra_q_, 16, 64);
++    if (rate < 9 && kRates[rate] > 0)
++        rate_ = kRates[rate];
++    if (w != width_ || h != height_) {
++        width_ = w;
++        height_ = h;
++        mb_w_ = (w + 15) / 16;
++        mb_h_ = (h + 15) / 16;
++        refs_[0].allocate(w, h);
++        refs_[1].allocate(w, h);
++        bpic_.allocate(w, h);
++        have_refs_ = 0;
++        pending_ref_ = false;
++    }
++}
++
++bool Mpeg1Decoder::next(Picture& out) {
++    for (;;) {
++        if (!ready_.empty()) {
++            out = std::move(ready_.front());
++            ready_.pop_front();
++            return true;
++        }
++        std::size_t at = 0;
++        if (!next_start_code_after(pos_, at)) {
++            if (finished_ && pending_ref_) {
++                ready_.push_back(refs_[1 - fwd_idx_]);
++                pending_ref_ = false;
++                continue;
++            }
++            return false;
++        }
++        const std::uint8_t code = buf_[at + 3];
++        // Every unit needs the next start code after it, so it is known to be whole.
++        std::size_t end = 0;
++        std::size_t search = at + 4;
++        bool found = false;
++        while (next_start_code_after(search, end)) {
++            const std::uint8_t c = buf_[end + 3];
++            // A picture runs through its slices (0x01..0xAF) to the next picture, GOP or sequence.
++            if (code == 0x00 && ((c >= 0x01 && c <= 0xAF) || c == 0xB2 || c == 0xB5)) {
++                search = end + 4;
++                continue;
++            }
++            found = true;
++            break;
++        }
++        if (!found) {
++            if (!finished_)
++                return false;
++            end = buf_.size();
++        }
++        if (code == 0xB3)
++            parse_sequence(at);
++        else if (code == 0x00 && width_)
++            decode_picture(at, end);
++        pos_ = end;
++        if (!found && finished_ && pending_ref_) {
++            ready_.push_back(refs_[1 - fwd_idx_]);
++            pending_ref_ = false;
++        }
++        if (!found && ready_.empty())
++            return false;
++    }
++}
++
++void Mpeg1Decoder::decode_picture(std::size_t at, std::size_t end) {
++    limit_ = end;
++    bit_ = static_cast<std::uint64_t>(at + 4) * 8;
++    get(10);  // temporal reference
++    type_ = get(3);
++    get(16);  // vbv delay
++    if (type_ == 2 || type_ == 3) {
++        fwd_full_ = get(1) != 0;
++        fwd_r_ = get(3) - 1;
++    }
++    if (type_ == 3) {
++        bwd_full_ = get(1) != 0;
++        bwd_r_ = get(3) - 1;
++    }
++    if (type_ < 1 || type_ > 3) {  // D pictures and reserved types are not used by Sofdec
++        ++errors;
++        return;
++    }
++    if (type_ == 3 && have_refs_ < 2)
++        return;  // B pictures before two references (an open GOP's start) cannot be shown
++    if (type_ == 2 && have_refs_ < 1)
++        return;
++
++    if (type_ == 3)
++        cur_ = &bpic_;
++    else
++        cur_ = &refs_[fwd_idx_];  // the older reference is no longer needed after this picture
++
++    // Slices.
++    std::size_t s = at + 4;
++    std::size_t sc = 0;
++    while (s < end && next_start_code_after(s, sc) && sc < end) {
++        const std::uint8_t c = buf_[sc + 3];
++        if (c >= 0x01 && c <= 0xAF) {
++            bit_ = static_cast<std::uint64_t>(sc + 4) * 8;
++            decode_slice(c);
++        }
++        s = sc + 4;
++    }
++    ++pictures_decoded;
++
++    if (type_ == 3) {
++        ready_.push_back(bpic_);
++    } else {
++        if (pending_ref_)
++            ready_.push_back(refs_[1 - fwd_idx_]);
++        fwd_idx_ = 1 - fwd_idx_;
++        pending_ref_ = true;
++        if (have_refs_ < 2)
++            ++have_refs_;
++    }
++}
++
++void Mpeg1Decoder::decode_slice(unsigned row) {
++    if (row > mb_h_)
++        return;
++    qscale_ = get(5);
++    while (get(1))
++        get(8);
++    dc_pred_[0] = dc_pred_[1] = dc_pred_[2] = 1024;
++    mv_fwd_[0] = mv_fwd_[1] = mv_bwd_[0] = mv_bwd_[1] = 0;
++    cur_fwd_[0] = cur_fwd_[1] = cur_bwd_[0] = cur_bwd_[1] = 0;
++    last_type_ = 0;
++    int address = static_cast<int>((row - 1) * mb_w_) - 1;
++    bool first = true;
++    const Lut& mbai = lut_mbai();
++    const unsigned total = mb_w_ * mb_h_;
++    for (;;) {
++        if (bit_ + 24 > static_cast<std::uint64_t>(limit_) * 8 || peek(23) == 0)
++            return;  // the next start code (or the end of the data)
++        int inc = 0;
++        for (;;) {
++            const std::uint32_t code = peek(mbai.bits);
++            const unsigned len = mbai.length[code];
++            if (!len) {
++                ++errors;
++                return;
++            }
++            skip(len);
++            const int v = mbai.value[code];
++            if (v == 34)
++                continue;  // stuffing
++            if (v == 35) {
++                inc += 33;
++                continue;
++            }
++            inc += v;
++            break;
++        }
++        if (first) {
++            address += inc;
++            first = false;
++        } else {
++            // Skipped macroblocks between the last one and this one.
++            for (int k = 1; k < inc; ++k) {
++                const unsigned a = static_cast<unsigned>(address + k);
++                if (a >= total)
++                    break;
++                const unsigned mbx = a % mb_w_, mby = a / mb_w_;
++                dc_pred_[0] = dc_pred_[1] = dc_pred_[2] = 1024;
++                if (type_ == 2) {
++                    mv_fwd_[0] = mv_fwd_[1] = 0;
++                    copy_macroblock(refs_[1 - fwd_idx_], mbx, mby);
++                } else {
++                    // B: the previous macroblock's prediction, with no residual.
++                    const bool f = last_type_ & kF, b = last_type_ & kB;
++                    if (f)
++                        predict(refs_[fwd_idx_], cur_fwd_[0], cur_fwd_[1], mbx, mby, false);
++                    if (b)
++                        predict(refs_[1 - fwd_idx_], cur_bwd_[0], cur_bwd_[1], mbx, mby, f);
++                }
++            }
++            address += inc;
++        }
++        if (address < 0 || static_cast<unsigned>(address) >= total) {
++            ++errors;
++            return;
++        }
++        const Lut& tl = lut_type(type_);
++        const std::uint32_t tc = peek(tl.bits);
++        if (!tl.length[tc]) {
++            ++errors;
++            return;
++        }
++        skip(tl.length[tc]);
++        decode_macroblock(static_cast<unsigned>(address), static_cast<unsigned>(tl.value[tc]));
++    }
++}
++
++int Mpeg1Decoder::decode_motion(int& pred, unsigned r_size, bool full_pel) {
++    const Lut& l = lut_motion();
++    const std::uint32_t c = peek(l.bits);
++    if (!l.length[c]) {
++        ++errors;
++        return full_pel ? pred * 2 : pred;
++    }
++    skip(l.length[c]);
++    int code = l.value[c];
++    if (code != 0 && get(1))
++        code = -code;
++    const int f = 1 << r_size;
++    int d;
++    if (f != 1 && code != 0) {
++        const int r = static_cast<int>(get(r_size));
++        d = ((std::abs(code) - 1) << r_size) + r + 1;
++        if (code < 0)
++            d = -d;
++    } else {
++        d = code;
++    }
++    pred += d;
++    if (pred > (f << 4) - 1)
++        pred -= f << 5;
++    else if (pred < -(f << 4))
++        pred += f << 5;
++    return full_pel ? pred * 2 : pred;
++}
++
++void Mpeg1Decoder::decode_macroblock(unsigned address, unsigned flags) {
++    const unsigned mbx = address % mb_w_, mby = address / mb_w_;
++    if (flags & kQ)
++        qscale_ = get(5);
++    alignas(16) short coef[64];
++    if (flags & kI) {
++        mv_fwd_[0] = mv_fwd_[1] = mv_bwd_[0] = mv_bwd_[1] = 0;
++        for (unsigned b = 0; b < 6; ++b) {
++            std::memset(coef, 0, sizeof coef);
++            decode_block(b, true, coef);
++            put_block(coef, b, mbx, mby, false);
++        }
++        last_type_ = flags;
++        return;
++    }
++    dc_pred_[0] = dc_pred_[1] = dc_pred_[2] = 1024;
++    if (type_ == 2) {
++        if (flags & kF) {
++            cur_fwd_[0] = decode_motion(mv_fwd_[0], fwd_r_, fwd_full_);
++            cur_fwd_[1] = decode_motion(mv_fwd_[1], fwd_r_, fwd_full_);
++        } else {
++            mv_fwd_[0] = mv_fwd_[1] = 0;
++            cur_fwd_[0] = cur_fwd_[1] = 0;
++        }
++        predict(refs_[1 - fwd_idx_], cur_fwd_[0], cur_fwd_[1], mbx, mby, false);
++    } else {
++        if (flags & kF) {
++            cur_fwd_[0] = decode_motion(mv_fwd_[0], fwd_r_, fwd_full_);
++            cur_fwd_[1] = decode_motion(mv_fwd_[1], fwd_r_, fwd_full_);
++        }
++        if (flags & kB) {
++            cur_bwd_[0] = decode_motion(mv_bwd_[0], bwd_r_, bwd_full_);
++            cur_bwd_[1] = decode_motion(mv_bwd_[1], bwd_r_, bwd_full_);
++        }
++        if (flags & kF)
++            predict(refs_[fwd_idx_], cur_fwd_[0], cur_fwd_[1], mbx, mby, false);
++        if (flags & kB)
++            predict(refs_[1 - fwd_idx_], cur_bwd_[0], cur_bwd_[1], mbx, mby, (flags & kF) != 0);
++    }
++    unsigned cbp = 0;
++    if (flags & kP) {
++        const Lut& l = lut_cbp();
++        const std::uint32_t c = peek(l.bits);
++        if (!l.length[c]) {
++            ++errors;
++            return;
++        }
++        skip(l.length[c]);
++        cbp = static_cast<unsigned>(l.value[c]);
++    }
++    for (unsigned b = 0; b < 6; ++b)
++        if (cbp & (32u >> b)) {
++            std::memset(coef, 0, sizeof coef);
++            decode_block(b, false, coef);
++            put_block(coef, b, mbx, mby, true);
++        }
++    last_type_ = flags;
++}
++
++void Mpeg1Decoder::decode_block(unsigned index, bool intra, short* coef) {
++    int i = 0;
++    const std::uint8_t* q = intra ? intra_q_ : nonintra_q_;
++    const int qs = static_cast<int>(qscale_);
++    if (intra) {
++        const Lut& l = lut_dc(index < 4);
++        const std::uint32_t c = peek(l.bits);
++        if (!l.length[c]) {
++            ++errors;
++            return;
++        }
++        skip(l.length[c]);
++        const unsigned size = static_cast<unsigned>(l.value[c]);
++        int diff = 0;
++        if (size) {
++            const int v = static_cast<int>(get(size));
++            diff = v < (1 << (size - 1)) ? v - (1 << size) + 1 : v;
++        }
++        const unsigned comp = index < 4 ? 0 : index - 3;
++        dc_pred_[comp] += diff * 8;
++        coef[0] = static_cast<short>(dc_pred_[comp]);
++    } else {
++        i = -1;
++        // The first coefficient of a non-intra block: "1s" is run 0, level 1.
++        if (peek(1)) {
++            skip(1);
++            const bool neg = get(1) != 0;
++            i = 0;
++            const int z = kZigzag[0];
++            int m = ((2 * 1 + 1) * qs * q[z]) >> 4;
++            if (m && !(m & 1))
++                m -= 1;
++            coef[z] = static_cast<short>(neg ? -m : m);
++        }
++    }
++    const Lut& l = lut_dct();
++    for (;;) {
++        const std::uint32_t c = peek(l.bits);
++        const unsigned len = l.length[c];
++        if (!len) {
++            ++errors;
++            return;
++        }
++        skip(len);
++        const int v = l.value[c];
++        if (v == kEob)
++            break;
++        int run, level;
++        if (v == kEsc) {
++            run = static_cast<int>(get(6));
++            level = static_cast<int>(get(8));
++            if (level == 0)
++                level = static_cast<int>(get(8));
++            else if (level == 128)
++                level = static_cast<int>(get(8)) - 256;
++            else if (level > 128)
++                level -= 256;
++        } else {
++            run = v >> 8;
++            level = v & 0xFF;
++            if (get(1))
++                level = -level;
++        }
++        i += run + 1;
++        if (i > 63) {
++            ++errors;
++            return;
++        }
++        const int z = kZigzag[i];
++        const int a = level < 0 ? -level : level;
++        int m = intra ? (a * qs * q[z]) >> 3 : ((2 * a + 1) * qs * q[z]) >> 4;
++        if (m && !(m & 1))
++            m -= 1;
++        if (m > 2047)
++            m = 2047;
++        coef[z] = static_cast<short>(level < 0 ? (m > 2047 ? -2048 : -m) : m);
++    }
++}
++
++void Mpeg1Decoder::put_block(const short* coef, unsigned index, unsigned mbx, unsigned mby, bool add) {
++    int px[64];
++    // A block with only a DC coefficient (common) is flat.
++    bool dc_only = true;
++    for (int k = 1; k < 64; ++k)
++        if (coef[k]) {
++            dc_only = false;
++            break;
++        }
++    if (dc_only) {
++        const int v = static_cast<int>(std::lround(coef[0] / 8.0));
++        for (int k = 0; k < 64; ++k)
++            px[k] = v;
++    } else {
++        idct(coef, px);
++    }
++    std::uint8_t* dst;
++    unsigned stride;
++    if (index < 4) {
++        stride = cur_->stride;
++        dst = cur_->y.data() + (mby * 16 + (index >> 1) * 8) * stride + mbx * 16 + (index & 1) * 8;
++    } else {
++        stride = cur_->cstride;
++        dst = (index == 4 ? cur_->cb.data() : cur_->cr.data()) + (mby * 8) * stride + mbx * 8;
++    }
++    for (int y = 0; y < 8; ++y)
++        for (int x = 0; x < 8; ++x) {
++            const int v = px[y * 8 + x];
++            dst[y * stride + x] = clamp255(add ? dst[y * stride + x] + v : v);
++        }
++}
++
++namespace {
++// One block of prediction: `size` square from `src` (pitch `pitch`, plane w x h) at (x, y) in
++// half pels, written to (or averaged into) `dst`.
++void predict_plane(const std::uint8_t* src, unsigned pitch, unsigned w, unsigned h, int hx, int hy,
++                   std::uint8_t* dst, unsigned dpitch, unsigned size, bool avg) {
++    const int x0 = hx >> 1, y0 = hy >> 1;
++    const bool fx = hx & 1, fy = hy & 1;
++    const auto at = [&](int x, int y) -> int {
++        x = x < 0 ? 0 : x >= static_cast<int>(w) ? static_cast<int>(w) - 1 : x;
++        y = y < 0 ? 0 : y >= static_cast<int>(h) ? static_cast<int>(h) - 1 : y;
++        return src[static_cast<unsigned>(y) * pitch + static_cast<unsigned>(x)];
++    };
++    for (unsigned y = 0; y < size; ++y)
++        for (unsigned x = 0; x < size; ++x) {
++            const int sx = x0 + static_cast<int>(x), sy = y0 + static_cast<int>(y);
++            int v;
++            if (!fx && !fy)
++                v = at(sx, sy);
++            else if (fx && !fy)
++                v = (at(sx, sy) + at(sx + 1, sy) + 1) >> 1;
++            else if (!fx && fy)
++                v = (at(sx, sy) + at(sx, sy + 1) + 1) >> 1;
++            else
++                v = (at(sx, sy) + at(sx + 1, sy) + at(sx, sy + 1) + at(sx + 1, sy + 1) + 2) >> 2;
++            std::uint8_t& d = dst[y * dpitch + x];
++            d = static_cast<std::uint8_t>(avg ? (d + v + 1) >> 1 : v);
++        }
++}
++}  // namespace
++
++void Mpeg1Decoder::predict(const Picture& ref, int mvx, int mvy, unsigned mbx, unsigned mby, bool avg) {
++    const unsigned pw = ref.stride, ph = static_cast<unsigned>(ref.y.size() / ref.stride);
++    predict_plane(ref.y.data(), ref.stride, pw, ph, static_cast<int>(mbx * 32) + mvx,
++                  static_cast<int>(mby * 32) + mvy,
++                  cur_->y.data() + mby * 16 * cur_->stride + mbx * 16, cur_->stride, 16, avg);
++    // Chroma vectors are half the luma ones, rounded toward zero.
++    const int cx = mvx / 2, cy = mvy / 2;
++    const unsigned cw = ref.cstride, ch = ph / 2;
++    predict_plane(ref.cb.data(), ref.cstride, cw, ch, static_cast<int>(mbx * 16) + cx,
++                  static_cast<int>(mby * 16) + cy,
++                  cur_->cb.data() + mby * 8 * cur_->cstride + mbx * 8, cur_->cstride, 8, avg);
++    predict_plane(ref.cr.data(), ref.cstride, cw, ch, static_cast<int>(mbx * 16) + cx,
++                  static_cast<int>(mby * 16) + cy,
++                  cur_->cr.data() + mby * 8 * cur_->cstride + mbx * 8, cur_->cstride, 8, avg);
++}
++
++void Mpeg1Decoder::copy_macroblock(const Picture& ref, unsigned mbx, unsigned mby) {
++    for (unsigned y = 0; y < 16; ++y)
++        std::memcpy(cur_->y.data() + (mby * 16 + y) * cur_->stride + mbx * 16,
++                    ref.y.data() + (mby * 16 + y) * ref.stride + mbx * 16, 16);
++    for (unsigned y = 0; y < 8; ++y) {
++        std::memcpy(cur_->cb.data() + (mby * 8 + y) * cur_->cstride + mbx * 8,
++                    ref.cb.data() + (mby * 8 + y) * ref.cstride + mbx * 8, 8);
++        std::memcpy(cur_->cr.data() + (mby * 8 + y) * cur_->cstride + mbx * 8,
++                    ref.cr.data() + (mby * 8 + y) * ref.cstride + mbx * 8, 8);
++    }
++}
++
++void Mpeg1Decoder::release(Picture&) {}
++
++}  // namespace dream::movie
+diff --git a/runtime/src/movie/player.cpp b/runtime/src/movie/player.cpp
+new file mode 100644
+index 0000000..3bfeffd
+--- /dev/null
++++ b/runtime/src/movie/player.cpp
+@@ -0,0 +1,479 @@
++// SpidermanDC-nx: ADX decoding, the SFD system-stream demuxer and the movie player (movie.h).
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++
++#include "dream/runtime/movie/movie.h"
++
++namespace dream::movie {
++
++// ---------------------------------------------------------------------------------------------
++// ADX
++
++void AdxDecoder::feed(const std::uint8_t* data, std::size_t size) {
++    if (pos_ > 65536 && pos_ > buf_.size() / 2) {
++        buf_.erase(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(pos_));
++        pos_ = 0;
++    }
++    buf_.insert(buf_.end(), data, data + size);
++}
++
++void AdxDecoder::decode(std::vector<std::int16_t>& out) {
++    const auto be16 = [&](std::size_t at) { return unsigned(buf_[at]) << 8 | buf_[at + 1]; };
++    const auto be32 = [&](std::size_t at) { return std::uint32_t(be16(at)) << 16 | be16(at + 2); };
++    if (!header_done_) {
++        if (buf_.size() - pos_ < 20)
++            return;
++        if (buf_[pos_] != 0x80 || buf_[pos_ + 1] != 0x00) {
++            ended_ = true;  // not ADX: play the movie silent
++            header_done_ = true;
++            return;
++        }
++        const unsigned data_at = be16(pos_ + 2) + 4;
++        if (buf_.size() - pos_ < data_at)
++            return;
++        block_ = buf_[pos_ + 5];
++        channels_ = buf_[pos_ + 7];
++        rate_ = be32(pos_ + 8);
++        total_ = be32(pos_ + 12);
++        const unsigned cutoff = be16(pos_ + 16);
++        if (channels_ == 0 || channels_ > 8 || block_ < 3 || rate_ == 0) {
++            ended_ = true;
++            header_done_ = true;
++            return;
++        }
++        // The prediction filter's coefficients come from the high-pass cutoff (CRI's ADX).
++        const double z = std::cos(2.0 * 3.14159265358979323846 * cutoff / rate_);
++        const double a = std::sqrt(2.0) - z, b = std::sqrt(2.0) - 1.0;
++        const double c = (a - std::sqrt((a + b) * (a - b))) / b;
++        coef1_ = static_cast<int>(std::floor(c * 2.0 * 4096.0));
++        coef2_ = -static_cast<int>(std::floor(c * c * 4096.0));
++        pos_ += data_at;
++        header_done_ = true;
++    }
++    if (ended_)
++        return;
++    const std::size_t group = static_cast<std::size_t>(block_) * channels_;
++    const unsigned per_frame = (block_ - 2) * 2;
++    std::int16_t tmp[8][64];
++    while (buf_.size() - pos_ >= group && done_ < total_) {
++        for (unsigned ch = 0; ch < channels_; ++ch) {
++            const std::uint8_t* f = buf_.data() + pos_ + static_cast<std::size_t>(ch) * block_;
++            const unsigned word = unsigned(f[0]) << 8 | f[1];
++            if (word & 0x8000) {  // the end marker
++                ended_ = true;
++                return;
++            }
++            const int scale = static_cast<int>(word & 0x1FFF) + 1;
++            int h1 = hist_[ch][0], h2 = hist_[ch][1];
++            for (unsigned i = 0; i < per_frame && i < 64; ++i) {
++                const std::uint8_t byte = f[2 + i / 2];
++                int n = (i & 1) ? (byte & 15) : (byte >> 4);
++                if (n & 8)
++                    n -= 16;
++                int s = n * scale + ((coef1_ * h1 + coef2_ * h2) >> 12);
++                s = s < -32768 ? -32768 : s > 32767 ? 32767 : s;
++                h2 = h1;
++                h1 = s;
++                tmp[ch][i] = static_cast<std::int16_t>(s);
++            }
++            hist_[ch][0] = h1;
++            hist_[ch][1] = h2;
++        }
++        pos_ += group;
++        const unsigned n = std::min<std::uint32_t>(per_frame, total_ - done_);
++        for (unsigned i = 0; i < n; ++i)
++            for (unsigned ch = 0; ch < channels_; ++ch)
++                out.push_back(tmp[ch][i]);
++        done_ += per_frame;
++    }
++    if (done_ >= total_)
++        ended_ = true;
++}
++
++// ---------------------------------------------------------------------------------------------
++// Demuxer
++
++bool Demuxer::fill(std::size_t need) {
++    while (buf_.size() - pos_ < need && !eof_) {
++        if (pos_ > 0) {
++            buf_.erase(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(pos_));
++            pos_ = 0;
++        }
++        const std::size_t old = buf_.size();
++        buf_.resize(old + 65536);
++        const std::size_t got = src_->read(buf_.data() + old, 65536);
++        buf_.resize(old + got);
++        bytes += got;
++        if (got == 0)
++            eof_ = true;
++    }
++    return buf_.size() - pos_ >= need;
++}
++
++bool Demuxer::pump(Mpeg1Decoder& video, AdxDecoder& audio) {
++    // One 64 KB read's worth of packets per call.
++    const std::uint64_t start = bytes;
++    while (bytes - start < 65536 || buf_.size() - pos_ >= 6) {
++        if (!fill(6))
++            return false;
++        const std::uint8_t* p = buf_.data() + pos_;
++        if (p[0] != 0 || p[1] != 0 || p[2] != 1) {
++            ++pos_;  // resynchronise
++            continue;
++        }
++        const std::uint8_t id = p[3];
++        if (id == 0xB9)
++            return false;  // end of the program stream
++        if (id == 0xBA) {
++            if (!fill(12))
++                return false;
++            p = buf_.data() + pos_;
++            if ((p[4] >> 6) == 1) {  // MPEG-2 pack header, not expected in Sofdec
++                if (!fill(14))
++                    return false;
++                pos_ += 14 + (buf_[pos_ + 13] & 7);
++            } else {
++                pos_ += 12;
++            }
++            continue;
++        }
++        if (id < 0xBB) {
++            pos_ += 4;
++            continue;
++        }
++        const std::size_t len = std::size_t(p[4]) << 8 | p[5];
++        if (!fill(6 + len))
++            return false;
++        p = buf_.data() + pos_;
++        const bool is_video = id >= 0xE0 && id <= 0xEF, is_audio = id >= 0xC0 && id <= 0xDF;
++        if (is_video || is_audio) {
++            std::size_t h = 6;
++            const std::size_t end = 6 + len;
++            while (h < end && p[h] == 0xFF)
++                ++h;
++            if (h < end && (p[h] & 0xC0) == 0x40)
++                h += 2;
++            if (h < end) {
++                if ((p[h] & 0xF0) == 0x20)
++                    h += 5;
++                else if ((p[h] & 0xF0) == 0x30)
++                    h += 10;
++                else
++                    h += 1;
++            }
++            if (h < end) {
++                if (is_video) {
++                    video.feed(p + h, end - h);
++                    video_bytes += end - h;
++                } else {
++                    audio.feed(p + h, end - h);
++                    audio_bytes += end - h;
++                }
++            }
++        }
++        pos_ += 6 + len;
++        if (bytes - start >= 65536 && buf_.size() - pos_ < 2048)
++            break;
++    }
++    return true;
++}
++
++// ---------------------------------------------------------------------------------------------
++// Player
++
++void Player::start(std::unique_ptr<Source> src, const std::string& name) {
++    stop();
++    {
++        std::lock_guard<std::mutex> lock(mu_);
++        name_ = name;
++        pictures_.clear();
++        pcm_.clear();
++        next_index_ = 0;
++        worker_done_ = false;
++        have_audio_ = false;
++        audio_rate_ = audio_channels_ = 0;
++        audio_pos_ = 0.0;
++        last_[0] = last_[1] = 0;
++        ticks_ = 0;
++        shown_index_ = ~0ull;
++        have_shown_ = false;
++        decoded_ = shown_count_ = late_ = 0;
++        decode_ms_ = 0.0;
++        logged_ = false;
++        width_ = height_ = 0;
++    }
++    quit_ = false;
++    paused_ = false;
++    stat_ = kPrep;
++    active_ = true;
++    thread_ = std::thread([this, s = std::move(src)]() mutable { worker(std::move(s)); });
++}
++
++void Player::stop() {
++    if (thread_.joinable()) {
++        quit_ = true;
++        cv_.notify_all();
++        thread_.join();
++    }
++    if (active_.load())
++        log_end("stopped");
++    active_ = false;
++    stat_ = kStop;
++}
++
++int Player::stat() const { return stat_.load(); }
++
++void Player::set_volume(int tenths_db) {
++    if (tenths_db > 0)
++        tenths_db = 0;
++    gain_q12_ = tenths_db <= -960 ? 0
++                                  : static_cast<int>(std::lround(4096.0 * std::pow(10.0, tenths_db / 200.0)));
++}
++
++std::string Player::name() const {
++    std::lock_guard<std::mutex> lock(mu_);
++    return name_;
++}
++
++std::string Player::describe() const {
++    std::lock_guard<std::mutex> lock(mu_);
++    char line[256];
++    std::snprintf(line, sizeof line, "%s, %ux%u at %.2f fps, sound %s %u Hz %u ch", name_.c_str(),
++                  width_, height_, fps_, have_audio_ ? "ADX" : "none", audio_rate_, audio_channels_);
++    return line;
++}
++
++void Player::log_end(const char* how) {
++    std::string line;
++    {
++        std::lock_guard<std::mutex> lock(mu_);
++        if (logged_)
++            return;
++        logged_ = true;
++        char buf[320];
++        std::snprintf(buf, sizeof buf,
++                      "movie: %s %s after %.1f s: %llu pictures decoded (%.2f ms each), %llu shown, "
++                      "%llu skipped late",
++                      name_.c_str(), how, ticks_ / 44100.0, static_cast<unsigned long long>(decoded_),
++                      decoded_ ? decode_ms_ / static_cast<double>(decoded_) : 0.0,
++                      static_cast<unsigned long long>(shown_count_),
++                      static_cast<unsigned long long>(late_));
++        line = buf;
++    }
++    if (on_log)
++        on_log(line);
++}
++
++void Player::worker(std::unique_ptr<Source> src) {
++    Mpeg1Decoder video;
++    AdxDecoder audio;
++    Demuxer demux(std::move(src));
++    bool eof = false, video_done = false;
++    std::vector<std::int16_t> samples;
++    while (!quit_) {
++        std::size_t queued, pcm_frames;
++        {
++            std::lock_guard<std::mutex> lock(mu_);
++            queued = pictures_.size();
++            pcm_frames = pcm_.size() / 2;
++        }
++        const unsigned rate = audio.rate() ? audio.rate() : 22050;
++        const bool need_video = !video_done && queued < 8;
++        const bool need_audio = !audio.ended() && pcm_frames < rate;
++        if (!need_video && !need_audio) {
++            if (video_done && (audio.ended() || !audio.ready()) && eof) {
++                std::lock_guard<std::mutex> lock(mu_);
++                worker_done_ = true;
++                break;
++            }
++            std::unique_lock<std::mutex> lock(mu_);
++            cv_.wait_for(lock, std::chrono::milliseconds(4));
++            continue;
++        }
++        bool progress = false;
++        if (need_video) {
++            Picture p;
++            const auto t0 = std::chrono::steady_clock::now();
++            if (video.next(p)) {
++                const double ms =
++                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++                std::lock_guard<std::mutex> lock(mu_);
++                decode_ms_ += ms;
++                ++decoded_;
++                fps_ = video.frame_rate();
++                width_ = video.width();
++                height_ = video.height();
++                pictures_.emplace_back(next_index_++, std::move(p));
++                if (stat_ == kPrep)
++                    stat_ = kPlaying;
++                progress = true;
++            } else if (eof) {
++                video_done = true;
++            }
++        }
++        samples.clear();
++        audio.decode(samples);
++        if (!samples.empty()) {
++            std::lock_guard<std::mutex> lock(mu_);
++            have_audio_ = true;
++            audio_rate_ = audio.rate();
++            audio_channels_ = audio.channels();
++            if (audio.channels() == 1) {
++                for (std::int16_t s : samples) {
++                    pcm_.push_back(s);
++                    pcm_.push_back(s);
++                }
++            } else {
++                for (std::size_t i = 0; i + audio.channels() - 1 < samples.size(); i += audio.channels()) {
++                    pcm_.push_back(samples[i]);
++                    pcm_.push_back(samples[i + 1]);
++                }
++            }
++            progress = true;
++        }
++        if (!progress && !eof) {
++            if (!demux.pump(video, audio)) {
++                eof = true;
++                video.finish();
++            }
++        } else if (!progress && eof && !need_video) {
++            // Only sound is wanted and none can come.
++            std::unique_lock<std::mutex> lock(mu_);
++            cv_.wait_for(lock, std::chrono::milliseconds(4));
++        }
++        // After the stream's end, sound that decodes to nothing more is finished too.
++        if (eof && video_done && (audio.ended() || samples.empty())) {
++            std::lock_guard<std::mutex> lock(mu_);
++            worker_done_ = true;
++            break;
++        }
++    }
++    if (video.errors) {
++        char line[160];
++        std::snprintf(line, sizeof line, "movie: %llu bitstream errors in the video",
++                      static_cast<unsigned long long>(video.errors));
++        if (on_log)
++            on_log(line);
++    }
++}
++
++void Player::mix(std::int16_t& l, std::int16_t& r) {
++    if (!active_.load(std::memory_order_relaxed) || paused_.load(std::memory_order_relaxed))
++        return;
++    const int st = stat_.load(std::memory_order_relaxed);
++    if (st != kPlaying && st != kPlayEnd)
++        return;
++    std::lock_guard<std::mutex> lock(mu_);
++    ++ticks_;
++    if (have_audio_ && audio_rate_) {
++        audio_pos_ += static_cast<double>(audio_rate_) / 44100.0;
++        while (audio_pos_ >= 1.0 && pcm_.size() >= 2) {
++            last_[0] = pcm_[0];
++            last_[1] = pcm_[1];
++            pcm_.pop_front();
++            pcm_.pop_front();
++            audio_pos_ -= 1.0;
++        }
++        if (audio_pos_ >= 1.0)
++            audio_pos_ = 1.0;  // ran dry: hold, do not run ahead
++        const int g = gain_q12_;
++        int ml = l + ((last_[0] * g) >> 12), mr = r + ((last_[1] * g) >> 12);
++        l = static_cast<std::int16_t>(ml < -32768 ? -32768 : ml > 32767 ? 32767 : ml);
++        r = static_cast<std::int16_t>(mr < -32768 ? -32768 : mr > 32767 ? 32767 : mr);
++    }
++    if (st == kPlaying && worker_done_ && pictures_.empty() && pcm_.size() < 2) {
++        stat_ = kPlayEnd;
++        last_[0] = last_[1] = 0;
++    }
++}
++
++bool Player::picture(std::vector<std::uint32_t>& rgba, unsigned width, unsigned height) {
++    if (!active_.load())
++        return false;
++    bool changed = false;
++    {
++        std::lock_guard<std::mutex> lock(mu_);
++        const std::uint64_t due = static_cast<std::uint64_t>(ticks_ / 44100.0 * fps_);
++        while (pictures_.size() >= 2 && pictures_[1].first <= due) {
++            pictures_.pop_front();
++            ++late_;
++        }
++        if (!pictures_.empty() && pictures_.front().first <= due &&
++            (!have_shown_ || pictures_.front().first != shown_index_)) {
++            shown_index_ = pictures_.front().first;
++            shown_ = std::move(pictures_.front().second);
++            pictures_.pop_front();
++            have_shown_ = true;
++            ++shown_count_;
++            changed = true;
++        }
++        // The first picture goes up as soon as it exists, before the clock starts.
++        if (!have_shown_ && !pictures_.empty() && pictures_.front().first == 0) {
++            shown_index_ = 0;
++            shown_ = std::move(pictures_.front().second);
++            pictures_.pop_front();
++            have_shown_ = true;
++            ++shown_count_;
++            changed = true;
++        }
++        if (!have_shown_)
++            return false;
++    }
++    if (changed || width != shown_w_ || height != shown_h_ || rgba.size() != std::size_t(width) * height) {
++        convert(shown_, rgba, width, height);
++        shown_w_ = width;
++        shown_h_ = height;
++    }
++    if (stat_ == kPlayEnd && !logged_)
++        log_end("ended");
++    return true;
++}
++
++void Player::convert(const Picture& p, std::vector<std::uint32_t>& rgba, unsigned w, unsigned h) {
++    rgba.assign(std::size_t(w) * h, 0xFF000000u);
++    if (!p.width || !p.height)
++        return;
++    const double s = std::min(static_cast<double>(w) / p.width, static_cast<double>(h) / p.height);
++    const unsigned dw = static_cast<unsigned>(p.width * s), dh = static_cast<unsigned>(p.height * s);
++    const unsigned ox = (w - dw) / 2, oy = (h - dh) / 2;
++    // Source position of each output pixel centre, in 1/256 pixel.
++    const int step_x = static_cast<int>(std::lround(256.0 * p.width / dw));
++    const int step_y = static_cast<int>(std::lround(256.0 * p.height / dh));
++    const auto sample = [](const std::uint8_t* plane, unsigned pitch, int pw, int ph, int fx, int fy) {
++        int x0 = fx >> 8, y0 = fy >> 8;
++        const int ax = fx & 255, ay = fy & 255;
++        const int x1 = std::min(x0 + 1, pw - 1), y1 = std::min(y0 + 1, ph - 1);
++        x0 = std::clamp(x0, 0, pw - 1);
++        y0 = std::clamp(y0, 0, ph - 1);
++        const int a = plane[y0 * pitch + x0], b = plane[y0 * pitch + x1];
++        const int c = plane[y1 * pitch + x0], d = plane[y1 * pitch + x1];
++        const int top = a * (256 - ax) + b * ax, bottom = c * (256 - ax) + d * ax;
++        return (top * (256 - ay) + bottom * ay + 32768) >> 16;
++    };
++    const int pw = static_cast<int>(p.width), ph = static_cast<int>(p.height);
++    for (unsigned y = 0; y < dh; ++y) {
++        const int fy = (static_cast<int>(y) * step_y) + step_y / 2 - 128;
++        const int cfy = fy / 2 - 64;
++        std::uint32_t* row = rgba.data() + std::size_t(oy + y) * w + ox;
++        for (unsigned x = 0; x < dw; ++x) {
++            const int fx = (static_cast<int>(x) * step_x) + step_x / 2 - 128;
++            const int cfx = fx / 2 - 64;
++            const int Y = sample(p.y.data(), p.stride, pw, ph, std::max(fx, 0), std::max(fy, 0));
++            const int U = sample(p.cb.data(), p.cstride, pw / 2, ph / 2, std::max(cfx, 0), std::max(cfy, 0)) - 128;
++            const int V = sample(p.cr.data(), p.cstride, pw / 2, ph / 2, std::max(cfx, 0), std::max(cfy, 0)) - 128;
++            // What the game shows: the PowerVR's YUV texture conversion (full range, the renderer's
++            // yuv_to_rgba), on a polygon Sofdec shades at about 235/255. Fitted against the game's
++            // own movie frames (PC runs movie0 and movie1, the legal screen): game = 0.92 x full
++            // range, where a video-range conversion came out 12 levels brighter.
++            const auto cl = [](int v) { return v < 0 ? 0 : v > 255 ? 255 : v; };
++            const int R = cl(Y + V * 11 / 8), G = cl(Y - (U * 11 + V * 22) / 32), B = cl(Y + U * 110 / 64);
++            const auto dim = [](int v) { return static_cast<std::uint32_t>((v * 235 + 127) / 255); };
++            row[x] = 0xFF000000u | dim(B) << 16 | dim(G) << 8 | dim(R);
++        }
++    }
++}
++
++}  // namespace dream::movie
+diff --git a/runtime/src/sh4/abi_bare.cpp b/runtime/src/sh4/abi_bare.cpp
+index a9c8d04..5bdefc5 100644
+--- a/runtime/src/sh4/abi_bare.cpp
++++ b/runtime/src/sh4/abi_bare.cpp
+@@ -114,6 +114,20 @@ void register_native_override(std::uint32_t address, GuestFn fn) noexcept {
+ 
+ std::size_t native_overrides_applied() noexcept { return g_overrides_applied; }
+ 
++GuestFn override_function(std::uint32_t address, GuestFn fn) noexcept {
++    address &= 0x1FFFFFFFu;
++    GuestFn old = nullptr;
++    for (auto& e : table())
++        if (e.address == address) {
++            if (!old)
++                old = e.fn;
++            e.fn = fn;
++            ++g_overrides_applied;
++        }
++    flush_fn_cache();
++    return old;
++}
++
+ void register_functions(const FunctionEntry* entries, std::size_t count) noexcept {
+     flush_fn_cache();
+     // Keyed by physical address so every RAM alias (P0/P1/P2/P3) of an entry resolves in O(log n).
+diff --git a/runtime/tests/CMakeLists.txt b/runtime/tests/CMakeLists.txt
+index 9f3d8d8..f785f25 100644
+--- a/runtime/tests/CMakeLists.txt
++++ b/runtime/tests/CMakeLists.txt
+@@ -16,6 +16,7 @@ add_executable(dream_runtime_tests
+   test_sysblock.cpp
+   test_rtc.cpp
+   test_overlay.cpp
++  test_movie.cpp
+ )
+ target_include_directories(dream_runtime_tests SYSTEM PRIVATE ${DREAM_ROOT}/third_party/doctest)
+ target_link_libraries(dream_runtime_tests PRIVATE dream::runtime)
+diff --git a/runtime/tests/test_movie.cpp b/runtime/tests/test_movie.cpp
+new file mode 100644
+index 0000000..76e9713
+--- /dev/null
++++ b/runtime/tests/test_movie.cpp
+@@ -0,0 +1,87 @@
++// SpidermanDC-nx: the native Sofdec player's decoders (movie.h).
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "dream/runtime/movie/movie.h"
++
++#include "doctest.h"
++
++using namespace dream::movie;
++
++TEST_CASE("movie: every MPEG-1 code table is prefix-free") {
++    std::string why;
++    CHECK_MESSAGE(mpeg1_tables_prefix_free(why), why);
++}
++
++namespace {
++// A mono ADX stream: header (copyright text at the given offset), then `frames` 18-byte frames.
++std::vector<std::uint8_t> adx_stream(unsigned total, const std::vector<std::vector<std::uint8_t>>& frames) {
++    std::vector<std::uint8_t> s(0x24, 0);
++    s[0] = 0x80;
++    s[3] = 0x20;  // data at 0x20 + 4
++    s[4] = 3;     // encoding
++    s[5] = 18;    // frame bytes
++    s[6] = 4;     // bits per sample
++    s[7] = 1;     // channels
++    s[8] = 0; s[9] = 0; s[10] = 0x56; s[11] = 0x22;  // 22050 Hz
++    s[12] = total >> 24; s[13] = total >> 16; s[14] = total >> 8; s[15] = total & 0xFF;
++    s[16] = 0x01; s[17] = 0xF4;  // high-pass 500 Hz
++    for (const auto& f : frames)
++        s.insert(s.end(), f.begin(), f.end());
++    return s;
++}
++}  // namespace
++
++TEST_CASE("movie: ADX decodes a frame from the scale and the nibbles, with prediction") {
++    // Scale word 0 means a scale of 1. The first nibble +1, the rest 0: the first sample is 1, and
++    // each later one is the filter's prediction from the history, which decays toward 0.
++    std::vector<std::uint8_t> frame(18, 0);
++    frame[2] = 0x10;
++    AdxDecoder d;
++    const auto s = adx_stream(32, {frame});
++    d.feed(s.data(), s.size());
++    std::vector<std::int16_t> out;
++    d.decode(out);
++    REQUIRE(out.size() == 32);
++    CHECK(d.ready());
++    CHECK(d.channels() == 1);
++    CHECK(d.rate() == 22050);
++    // With a 500 Hz high-pass at 22050 Hz the filter is 6569/4096 and -2634/4096, and the shift
++    // rounds down, so the impulse settles at -17 (computed separately, in Python, from the same
++    // formula).
++    const int expect[32] = {1,   1,   0,   -1,  -2,  -3,  -4,  -5,  -6,  -7,  -8,
++                            -9,  -10, -11, -12, -13, -14, -15, -16, -17, -17, -17,
++                            -17, -17, -17, -17, -17, -17, -17, -17, -17, -17};
++    for (std::size_t i = 0; i < out.size(); ++i)
++        CHECK(out[i] == expect[i]);
++    CHECK(d.ended());
++}
++
++TEST_CASE("movie: ADX scales negative nibbles and clamps") {
++    std::vector<std::uint8_t> frame(18, 0);
++    frame[0] = 0x1F;  // scale 0x1FFF + 1
++    frame[1] = 0xFF;
++    frame[2] = 0x87;  // -8 then +7
++    AdxDecoder d;
++    const auto s = adx_stream(2, {frame});
++    d.feed(s.data(), s.size());
++    std::vector<std::int16_t> out;
++    d.decode(out);
++    REQUIRE(out.size() == 2);
++    CHECK(out[0] == -32768);  // -8 x 8192 = -65536, clamped
++    CHECK(out[1] > 0);
++}
++
++TEST_CASE("movie: ADX stops at the end marker") {
++    std::vector<std::uint8_t> frame(18, 0), end(18, 0);
++    end[0] = 0x80;
++    end[1] = 0x01;
++    AdxDecoder d;
++    const auto s = adx_stream(1000, {frame, end, frame});
++    d.feed(s.data(), s.size());
++    std::vector<std::int16_t> out;
++    d.decode(out);
++    CHECK(out.size() == 32);
++    CHECK(d.ended());
++}
+diff --git a/runtime/tools/sfd_dump.cpp b/runtime/tools/sfd_dump.cpp
+new file mode 100644
+index 0000000..83ba155
+--- /dev/null
++++ b/runtime/tools/sfd_dump.cpp
+@@ -0,0 +1,131 @@
++// SpidermanDC-nx: decodes a Sofdec movie (.SFD) with the native player's decoders (movie.h), for
++// checking them without a game.
++//   sfd_dump FILE.SFD OUTDIR [EVERY]   writes every EVERY-th picture as OUTDIR/frame_NNNNN.ppm (RGB,
++//                                      the movie's size), the sound as OUTDIR/sound.wav, and a summary.
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <string>
++#include <vector>
++
++#include "dream/runtime/movie/movie.h"
++
++namespace {
++class FileSource final : public dream::movie::Source {
++public:
++    explicit FileSource(const char* path) : f_(std::fopen(path, "rb")) {}
++    ~FileSource() override {
++        if (f_)
++            std::fclose(f_);
++    }
++    bool ok() const { return f_ != nullptr; }
++    std::size_t read(std::uint8_t* out, std::size_t size) override {
++        return f_ ? std::fread(out, 1, size, f_) : 0;
++    }
++
++private:
++    std::FILE* f_;
++};
++
++void write_ppm(const std::string& path, const dream::movie::Picture& p) {
++    std::ofstream o(path, std::ios::binary);
++    o << "P6\n" << p.width << " " << p.height << "\n255\n";
++    std::vector<std::uint8_t> row(p.width * 3);
++    for (unsigned y = 0; y < p.height; ++y) {
++        for (unsigned x = 0; x < p.width; ++x) {
++            const int Y = p.y[y * p.stride + x];
++            const int U = p.cb[(y / 2) * p.cstride + x / 2] - 128, V = p.cr[(y / 2) * p.cstride + x / 2] - 128;
++            const int c = (Y - 16) * 298;
++            const auto cl = [](int v) { return static_cast<std::uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v); };
++            row[x * 3] = cl((c + 409 * V + 128) >> 8);
++            row[x * 3 + 1] = cl((c - 100 * U - 208 * V + 128) >> 8);
++            row[x * 3 + 2] = cl((c + 516 * U + 128) >> 8);
++        }
++        o.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size()));
++    }
++}
++
++void write_wav(const std::string& path, const std::vector<std::int16_t>& pcm, unsigned rate, unsigned ch) {
++    std::ofstream o(path, std::ios::binary);
++    const auto u32 = [&](std::uint32_t v) { o.write(reinterpret_cast<const char*>(&v), 4); };
++    const auto u16 = [&](std::uint16_t v) { o.write(reinterpret_cast<const char*>(&v), 2); };
++    const std::uint32_t bytes = static_cast<std::uint32_t>(pcm.size() * 2);
++    o.write("RIFF", 4);
++    u32(36 + bytes);
++    o.write("WAVEfmt ", 8);
++    u32(16);
++    u16(1);
++    u16(static_cast<std::uint16_t>(ch));
++    u32(rate);
++    u32(rate * ch * 2);
++    u16(static_cast<std::uint16_t>(ch * 2));
++    u16(16);
++    o.write("data", 4);
++    u32(bytes);
++    o.write(reinterpret_cast<const char*>(pcm.data()), bytes);
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++    std::string why;
++    if (!dream::movie::mpeg1_tables_prefix_free(why)) {
++        std::fprintf(stderr, "table error: %s\n", why.c_str());
++        return 3;
++    }
++    if (argc < 3) {
++        std::fprintf(stderr, "usage: sfd_dump FILE.SFD OUTDIR [EVERY]\n");
++        return 2;
++    }
++    const unsigned every = argc > 3 ? static_cast<unsigned>(std::atoi(argv[3])) : 30;
++    auto src = std::make_unique<FileSource>(argv[1]);
++    if (!src->ok()) {
++        std::fprintf(stderr, "cannot open %s\n", argv[1]);
++        return 2;
++    }
++    dream::movie::Mpeg1Decoder video;
++    dream::movie::AdxDecoder audio;
++    dream::movie::Demuxer demux(std::move(src));
++    std::vector<std::int16_t> pcm;
++    std::uint64_t pictures = 0;
++    double decode_ms = 0;
++    bool eof = false;
++    const std::string out = argv[2];
++    for (;;) {
++        dream::movie::Picture p;
++        const auto t0 = std::chrono::steady_clock::now();
++        const bool got = video.next(p);
++        decode_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        if (got) {
++            if (every && pictures % every == 0) {
++                char name[64];
++                std::snprintf(name, sizeof name, "/frame_%05llu.ppm", static_cast<unsigned long long>(pictures));
++                write_ppm(out + name, p);
++            }
++            ++pictures;
++            continue;
++        }
++        audio.decode(pcm);
++        if (eof)
++            break;
++        if (!demux.pump(video, audio)) {
++            eof = true;
++            video.finish();
++        }
++    }
++    audio.decode(pcm);
++    if (audio.ready() && audio.channels())
++        write_wav(out + "/sound.wav", pcm, audio.rate(), audio.channels());
++    std::printf("%s: %ux%u at %.3f fps, %llu pictures shown (%llu decoded, %llu errors), %.2f ms each\n",
++                argv[1], video.width(), video.height(), video.frame_rate(),
++                static_cast<unsigned long long>(pictures),
++                static_cast<unsigned long long>(video.pictures_decoded),
++                static_cast<unsigned long long>(video.errors),
++                video.pictures_decoded ? decode_ms / static_cast<double>(video.pictures_decoded) : 0.0);
++    std::printf("sound: %u Hz, %u ch, %.2f s; stream %llu bytes video, %llu bytes audio\n", audio.rate(),
++                audio.channels(),
++                audio.channels() && audio.rate() ? pcm.size() / double(audio.channels()) / audio.rate() : 0.0,
++                static_cast<unsigned long long>(demux.video_bytes),
++                static_cast<unsigned long long>(demux.audio_bytes));
++    return 0;
++}

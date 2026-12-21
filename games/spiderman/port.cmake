@@ -54,7 +54,14 @@ set(PORT_STICK_SQUARE ON)
 # (0x8C33C824 + 7 * 8, read at the end of PC run idle2) is the empty 0x8C019EE0 (rts; nop). Other
 # indices from 13 other callers reach the same empty function through the same jsr, so the skip
 # also asks for the dispatcher's saved PR (R15 + 8) to be the loop's own return, 0x0C016C9E.
-set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E)
+# Native movies (SpidermanDC-nx, 2026-12-21): the game's movie module (0x0C1926E0 setup,
+# 0x0C192F20 per frame, 0x0C192900 close) calls Sofdec's player through the function table at
+# 0x8C059338, which the create call stores at @(handle): +20 destroy 0x8C029FC6, +24 start by file
+# name 0x8C02A13C, +28 stop 0x8C02A32C, +32 status 0x8C02A36E, +40 pause 0x8C02B1EC, +44 volume
+# 0x8C02B452 (read from mov_game.txt, the disassembly from 0x0C190200). switch-test2's profile:
+# Sofdec's server was 64% or more of movie samples, movies at 0.28 to 0.32x at stock.
+set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E
+    --sofdec-vtable 0x8C059338)
 
 # Translated units at -O2 -fno-strict-aliasing (ON). Measure it: CTDC-nx gained about 15%,
 # SA-nx nothing.

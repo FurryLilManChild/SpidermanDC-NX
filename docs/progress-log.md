@@ -4,6 +4,32 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-21 (late night): native movie player (patch 0054), PC runs movie0 to movie3
+
+- The owner chose a fully native player, the port drawing the picture and mixing the sound.
+  Written from scratch (no outside decoder downloaded, nothing from Chansey's base or the FFmpeg
+  copies): `runtime/src/movie/mpeg1.cpp` (MPEG-1 video from ISO/IEC 11172-2: code tables as the
+  standard prints them, checked prefix-free at test time, float IDCT, half-pel prediction, display
+  reordering), `player.cpp` (ADX, the SFD system-stream demuxer, the player thread). Hooked with
+  `--sofdec-vtable 0x8C059338` (port.cmake, evidence there): six slots of Sofdec's player table go
+  to the native player, the rest stay Sofdec's.
+- Decoder alone (`dream_sfd_dump`, scratch build): L2M1 479 pictures, 0 errors, 1.0 ms each on the
+  PC, 16.0 s of sound for 479 / 29.97 = 16.0 s of picture; ATVILOGO 420 pictures, 0 errors.
+- movie1 (native, 60 s): "movies: native player, Sofdec's table at 0x8C059338 (start
+  0x8C02A13C)"; SOFDEC 150 pictures, ATVILOGO 420, NEVERSOFT 441, TREYARCH 173, LEGAL 151, each
+  "0 skipped late" and each equal to the file's own count (sfd_dump), so the game ended every movie
+  on our status. Speed 1.00x, game thread 18% (movie0, Sofdec: 20%).
+- Colour: movie1 against movie0 (`--sofdec-vtable 0`, the game's own decoder) on the legal screen
+  was 12 levels brighter with a video-range conversion; a fit gave game = 0.92 x full range. Now
+  the PowerVR's own YUV formula (the renderer's `yuv_to_rgba`) shaded by 235/255: movie2 against
+  movie0, mean difference 0.08 (Sofdec logo) and 0.6 (legal screen) levels, max 5 and 27.
+- Sound: movie2 against movie0, the same loudness second by second (shifted by Sofdec's later
+  start) and the same peak (11,469 against 11,448).
+- movie3 (new game, `newgame_walk.txt`, 165 s): "movie: L1M1.SFD, played natively", stopped at
+  34.0 s when the recorded input skipped it (the file is 185 s): skipping works. 403 untranslated
+  calls, as before.
+- Not checked: pause (slot 10) in a movie; the Switch (switch-test3 next).
+
 ## 2026-12-21 (night): where movie time goes (switch-test2 profile)
 
 - The movie stacks (`stacks_movie`, 10,585 samples, symbolized against switch-test2's ELF; scratch
