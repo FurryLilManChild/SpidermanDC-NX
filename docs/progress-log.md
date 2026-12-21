@@ -28,7 +28,14 @@ and the PC run names (`out\pc_runs\<name>\`). The base's own history is in Dream
 - movie3 (new game, `newgame_walk.txt`, 165 s): "movie: L1M1.SFD, played natively", stopped at
   34.0 s when the recorded input skipped it (the file is 185 s): skipping works. 403 untranslated
   calls, as before.
-- Not checked: pause (slot 10) in a movie; the Switch (switch-test3 next).
+- The decoder thread is named "movie" for the platform (`dream::movie::on_worker_thread`); the
+  Switch puts it on core 0 one priority step below the render thread (switch_main.cpp). movie4
+  (PC, 30 s) after that change: the same counts, 1.00x.
+- **switch-test3** built (`build_switch.ps1`, 7 steps, under a minute): NRO 91,902,041 bytes
+  (switch-test2 91,824,217), SHA-256 4056177b...96b6ca, `vkCreateInstance` in the ELF, no "no
+  renderer" text, version 0.1.0, `--sofdec-vtable 0x8C059338` in the built-in arguments. ELF and
+  NRO kept in `out\builds\switch-test3\`. Waiting for the owner's test.
+- Not checked: pause (slot 10) in a movie; any of it on the Switch.
 
 ## 2026-12-21 (night): where movie time goes (switch-test2 profile)
 

@@ -705,8 +705,10 @@ int main(int argc, char** argv) {
         int core = -1;
         if (!std::strcmp(name, "aica") || !std::strcmp(name, "disc"))
             core = 2;  // CTDC-nx and here: the CHD decompressor shares the sound processor's core
-        else if (!std::strcmp(name, "render"))
-            core = 0;
+        else if (!std::strcmp(name, "render") || !std::strcmp(name, "movie"))
+            core = 0;  // switch-test3: the native movie decoder beside the render thread, which
+                       // has little to draw while a movie plays (core 2 holds the sound processor
+                       // and the disc worker, which decompresses the movie's stream)
         if (core < 0)
             return;
         const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
@@ -714,6 +716,16 @@ int main(int argc, char** argv) {
         // switch-test3: the disc worker one step above the sound processor it shares core 2 with,
         // so a read the game is waiting for starts at once rather than after the sound
         // processor's time slice (the sound has its buffer to run on meanwhile).
+        // switch-test3: the movie decoder one step below the render thread, so a frame is never
+        // late for it; it has a queue of eight pictures to run on.
+        if (!std::strcmp(name, "movie")) {
+            s32 prio = 0;
+            if (R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE)) && prio < 0x3F) {
+                const Result pr = svcSetThreadPriority(CUR_THREAD_HANDLE, static_cast<u32>(prio + 1));
+                std::printf("[switch] thread movie priority %d%s\n", prio + 1,
+                            R_FAILED(pr) ? " (refused)" : "");
+            }
+        }
         if (!std::strcmp(name, "disc")) {
             s32 prio = 0;
             if (R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE)) && prio > 0) {

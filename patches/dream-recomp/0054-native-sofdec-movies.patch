@@ -21,7 +21,7 @@ index 5980e74..cf8b31a 100644
 +  dream_target_defaults(dream_sfd_dump)
  endif()
 diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
-index 524ee84..5dc6257 100644
+index 524ee84..a315f59 100644
 --- a/runtime/boot/boot_main.cpp
 +++ b/runtime/boot/boot_main.cpp
 @@ -66,9 +66,20 @@ void (*dream_port_on_thread)(const char* name) = nullptr;
@@ -288,7 +288,15 @@ index 524ee84..5dc6257 100644
          else if (!std::strcmp(argv[i], "--alt-config") && i + 1 < argc)
              alt_configs.push_back(argv[++i]);
          else if (!std::strcmp(argv[i], "--charsel-words") && i + 1 < argc)
-@@ -3524,6 +3720,8 @@ int main(int argc, char** argv) {
+@@ -2895,6 +3091,7 @@ int main(int argc, char** argv) {
+                 cfg.disc_image = found[0];
+             }
+         }
++        dream::movie::on_worker_thread = dream_port_on_thread;  // SpidermanDC-nx: the movie decoder
+         dream::gdrom::on_worker_thread = dream_port_on_thread;  // CTDC-nx: the CHD decompressor
+         disc = dream::gdrom::open_disc(*cfg.disc_image, err);
+         if (!disc) {
+@@ -3524,6 +3721,8 @@ int main(int argc, char** argv) {
      (void)no_audio;
  #endif
      aica.on_sample = [&](std::int16_t l, std::int16_t r) {
@@ -297,7 +305,7 @@ index 524ee84..5dc6257 100644
          // SA-nx: one tick in sixteen. A hash-map update on every one of 44,100 ticks a second is
          // real time on the Switch, and the shape of the histogram is all anyone reads from it.
          if ((aica.samples & 15u) == 0)
-@@ -3800,6 +3998,8 @@ int main(int argc, char** argv) {
+@@ -3800,6 +3999,8 @@ int main(int argc, char** argv) {
          {
              (void)interpret_all;
              (void)entry;
@@ -308,10 +316,10 @@ index 524ee84..5dc6257 100644
                  std::vector<dream::sh4::IdleCaller> callers;
 diff --git a/runtime/include/dream/runtime/movie/movie.h b/runtime/include/dream/runtime/movie/movie.h
 new file mode 100644
-index 0000000..c14e534
+index 0000000..7fbb222
 --- /dev/null
 +++ b/runtime/include/dream/runtime/movie/movie.h
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,221 @@
 +// SpidermanDC-nx: native playback of CRI Sofdec movies (.SFD).
 +//
 +// Sofdec ran on the SH-4 as many small functions behind tables of pointers. Translated, that shape
@@ -463,6 +471,10 @@ index 0000000..c14e534
 +enum Stat : int { kStop = 0, kPrep = 1, kPlaying = 2, kPlayEnd = 3, kError = 4 };
 +
 +// One movie at a time, decoded on a thread of its own and shown in step with the sound.
++// Called first thing on the player's decoding thread ("movie"), so a platform can place it (the
++// Switch's layer picks its core and priority). Null by default.
++extern void (*on_worker_thread)(const char* name);
++
 +class Player {
 +public:
 +    ~Player() { stop(); }
@@ -1305,10 +1317,10 @@ index 0000000..3b2e815
 +}  // namespace dream::movie
 diff --git a/runtime/src/movie/player.cpp b/runtime/src/movie/player.cpp
 new file mode 100644
-index 0000000..3bfeffd
+index 0000000..8a7fa41
 --- /dev/null
 +++ b/runtime/src/movie/player.cpp
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,483 @@
 +// SpidermanDC-nx: ADX decoding, the SFD system-stream demuxer and the movie player (movie.h).
 +#include <algorithm>
 +#include <chrono>
@@ -1578,7 +1590,11 @@ index 0000000..3bfeffd
 +        on_log(line);
 +}
 +
++void (*on_worker_thread)(const char* name) = nullptr;
++
 +void Player::worker(std::unique_ptr<Source> src) {
++    if (on_worker_thread)
++        on_worker_thread("movie");
 +    Mpeg1Decoder video;
 +    AdxDecoder audio;
 +    Demuxer demux(std::move(src));
