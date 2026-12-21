@@ -174,27 +174,25 @@ function Apply-Patches {
     [IO.File]::WriteAllText($stamp, $want)
 }
 
-# Memory the owner's PC keeps for itself while a build or run goes on (SpidermanDC-nx,
-# 2026-12-20: three compiles of 5 MB game units on a PC with 9.7 GB visible filled its memory,
-# Windows paged, and the mouse barely moved). Every number here is in MB.
-$script:ReserveMb   = 3072   # never planned for the build: Windows, the owner's apps, this shell
-$script:PerJobMb    = 3072   # one MSVC or GCC compile of a ~5 MB translated unit, at its peak
-$script:StartMinMb  = 2048   # a build or run does not start with less available than this
-$script:GuardMinMb  = 1024   # below this for 10 s, the memory guard stops our own process tree
+# Memory rules (SpidermanDC-nx, 2026-12-20). A build at 3 jobs once froze the owner's PC: about
+# 2.8 GB was free (6.4 GB of the 16 GB goes to the GPU), Windows paged and the mouse barely moved.
+# The owner's middle ground: several jobs, 1 GB available as the line, and compilers paused
+# rather than the build stopped when memory runs short. Every number here is in MB.
+$script:DefaultJobs  = 3      # the owner may pass -Jobs N for more
+$script:StartMinMb   = 1536   # a build or run does not start with less available than this
+$script:PauseBelowMb = 1024   # under this, the newest compiler is paused (one is always left running)
+$script:ResumeAboveMb = 1536  # over this, the oldest paused compiler goes on
+$script:StopBelowMb  = 512    # under this for 15 s with one compiler left: stop our own process tree
 
 function Get-AvailableMb {
-    return [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB)
+    return [int](Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).AvailableMBytes
 }
 
-# Parallel compile jobs: what the memory free right now allows once the reserve is kept, one job
-# per 3 GB, and never more than a quarter of the logical cores (the owner keeps using the PC).
-# Total RAM is not the measure: on 2026-12-20 it gave 3 jobs with 2.8 GB actually free.
+# Parallel compile jobs: 3 by default, never more than half the logical cores. Memory is handled
+# while the build runs (pausing compilers), not by a fixed count chosen up front.
 function Get-BuildJobs {
-    $cores = [Environment]::ProcessorCount
-    $avail = Get-AvailableMb
-    $byRam = [math]::Floor(($avail - $script:ReserveMb) / $script:PerJobMb)
-    $jobs = [math]::Max(1, [math]::Min([math]::Max(1, [math]::Floor($cores / 4)), $byRam))
-    Write-Host ("Memory available {0:N0} MB, reserve {1:N0} MB: {2} job(s)" -f $avail, $script:ReserveMb, $jobs)
+    $jobs = [math]::Max(1, [math]::Min($script:DefaultJobs, [math]::Floor([Environment]::ProcessorCount / 2)))
+    Write-Host ("Memory available {0:N0} MB: {1} job(s); compilers pause under {2:N0} MB" -f (Get-AvailableMb), $jobs, $script:PauseBelowMb)
     return $jobs
 }
 
@@ -228,18 +226,90 @@ function Set-Polite($Proc) {
     try { $Proc.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch {}
 }
 
-# The memory guard, called every few seconds while one of our processes runs: true once available
-# memory has stayed under the floor for two checks in a row (10 s). The caller then stops only its
-# own process tree (taskkill /T on its own process id) and says why; ninja resumes next time.
+# The memory guard, called every 5 s while one of our processes runs. It looks only at compilers
+# and linkers under our own process. Memory short: pause the newest running one (always leaving
+# one running, so the build still moves). Memory back: resume the oldest paused one. Short even with
+# one left for 15 s: say so, and the caller stops its own tree. Peak memory per compiler is logged
+# at the end, so the default job count can be set from measurements.
+if (-not ('DreamProc' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public static class DreamProc {
+    [DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr h);
+    [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr h);
+}
+"@
+}
 $script:GuardLow = 0
+$script:Paused = New-Object System.Collections.Generic.List[int]
+$script:PeakMb = @{}
+$script:WorkerNames = @('cl', 'link', 'cc1plus', 'cc1', 'as', 'ld', 'clang', 'clang++', 'clang-cl', 'lld-link', 'lld', 'dream-translate')
+function Get-OwnWorkers($Root) {
+    $all = Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate, WorkingSetSize
+    $kids = @{}
+    foreach ($q in $all) { if (-not $kids.ContainsKey([int]$q.ParentProcessId)) { $kids[[int]$q.ParentProcessId] = @() }; $kids[[int]$q.ParentProcessId] += $q }
+    $out = @(); $todo = New-Object System.Collections.Generic.Queue[int]; $todo.Enqueue($Root.Id)
+    while ($todo.Count) {
+        $id = $todo.Dequeue()
+        foreach ($q in @($kids[$id])) {
+            if (-not $q) { continue }
+            $todo.Enqueue([int]$q.ProcessId)
+            if ($script:WorkerNames -contains [IO.Path]::GetFileNameWithoutExtension($q.Name)) { $out += $q }
+        }
+    }
+    return $out
+}
+function Set-Paused([int]$Id, [bool]$Pause) {
+    try {
+        $h = (Get-Process -Id $Id -ErrorAction Stop).Handle
+        if ($Pause) { [void][DreamProc]::NtSuspendProcess($h) } else { [void][DreamProc]::NtResumeProcess($h) }
+        return $true
+    } catch { return $false }
+}
+# Returns 'ok', or 'stop' when the caller should stop its tree. $LogName gets a line per change.
+function Invoke-MemoryGuard($Proc, [string]$LogName) {
+    $avail = Get-AvailableMb
+    $w = @(Get-OwnWorkers $Proc)
+    foreach ($q in $w) {
+        $mb = [int]($q.WorkingSetSize / 1MB); $k = "$($q.Name) $($q.ProcessId)"
+        if (-not $script:PeakMb.ContainsKey($k) -or $script:PeakMb[$k] -lt $mb) { $script:PeakMb[$k] = $mb }
+    }
+    $alive = @($w | ForEach-Object { [int]$_.ProcessId })
+    foreach ($id in @($script:Paused)) { if ($alive -notcontains $id) { [void]$script:Paused.Remove($id) } }
+    $running = @($w | Where-Object { $script:Paused -notcontains [int]$_.ProcessId } | Sort-Object CreationDate)
+    $note = { param($m) Write-Host "  $m"; if ($LogName) { Write-Log "$LogName.log" "== memory guard: $m" } }
+    if ($avail -lt $script:PauseBelowMb -and $running.Count -gt 1) {
+        $q = $running[-1]
+        if (Set-Paused ([int]$q.ProcessId) $true) {
+            $script:Paused.Add([int]$q.ProcessId)
+            & $note ("{0:N0} MB available: paused {1} ({2} paused, {3} running)" -f $avail, $q.Name, $script:Paused.Count, ($running.Count - 1))
+        }
+    } elseif ($avail -gt $script:ResumeAboveMb -and $script:Paused.Count) {
+        $id = $script:Paused[0]
+        if (Set-Paused $id $false) { & $note ("{0:N0} MB available: resumed process {1}" -f $avail, $id) }
+        [void]$script:Paused.RemoveAt(0)
+    }
+    if ($avail -lt $script:StopBelowMb) { $script:GuardLow += 1 } else { $script:GuardLow = 0 }
+    if ($script:GuardLow -ge 3) { return 'stop' }
+    return 'ok'
+}
+# For a game run: no compilers to pause, only the last-resort stop.
 function Test-MemoryGuard {
-    if ((Get-AvailableMb) -lt $script:GuardMinMb) { $script:GuardLow += 1 } else { $script:GuardLow = 0 }
-    return ($script:GuardLow -ge 2)
+    if ((Get-AvailableMb) -lt $script:StopBelowMb) { $script:GuardLow += 1 } else { $script:GuardLow = 0 }
+    return ($script:GuardLow -ge 3)
+}
+function Write-PeakMemory([string]$LogName) {
+    if (-not $script:PeakMb.Count) { return }
+    $top = $script:PeakMb.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 5
+    $line = 'peak memory per compiler (MB): ' + (($top | ForEach-Object { "$($_.Key.Split(' ')[0]) $($_.Value)" }) -join ', ')
+    Write-Host "  $line"
+    if ($LogName) { Write-Log "$LogName.log" "== $line" }
 }
 function Stop-OwnTree($Proc, [string]$LogName) {
     $avail = Get-AvailableMb
+    foreach ($id in @($script:Paused)) { [void](Set-Paused $id $false) }
     & taskkill.exe /PID $Proc.Id /T /F 2>&1 | Out-Null
-    $msg = "stopped by the memory guard: {0:N0} MB available (floor {1:N0} MB)" -f $avail, $script:GuardMinMb
+    $msg = "stopped by the memory guard: {0:N0} MB available for 15 s (floor {1:N0} MB)" -f $avail, $script:StopBelowMb
     Write-Host $msg
     if ($LogName) { Write-Log "$LogName.log" "== $msg" }
 }
@@ -259,7 +329,7 @@ function Invoke-Logged([string]$Exe, [string[]]$ArgList, [string]$LogName, [stri
     $guarded = $false
     while (-not $p.HasExited) {
         Start-Sleep -Seconds 5
-        if (Test-MemoryGuard) { Stop-OwnTree $p $LogName; $guarded = $true; break }
+        if ((Invoke-MemoryGuard $p $LogName) -eq 'stop') { Stop-OwnTree $p $LogName; $guarded = $true; break }
         if (Test-Path $out) {
             # Visual Studio prints thousands of C4702 warnings for each big game unit, so look well back
             # (40 lines showed "1 of 26" for half an hour while 11 units had finished).
@@ -273,6 +343,7 @@ function Invoke-Logged([string]$Exe, [string[]]$ArgList, [string]$LogName, [stri
         }
     }
     $p.WaitForExit()
+    Write-PeakMemory $LogName
     $code = if ($guarded) { 99 } else { $p.ExitCode }
     $log = Join-Path $LogDir "$LogName.log"
     foreach ($f in @($out, $err)) {

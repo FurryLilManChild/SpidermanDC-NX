@@ -3,8 +3,9 @@
 #   powershell -ExecutionPolicy Bypass -File tools\win\build_pc.ps1 -Clean    reconfigure first
 #   powershell -ExecutionPolicy Bypass -File tools\win\build_pc.ps1 -Trace    diagnostic build in
 #       build-trace (every translated return can be logged; see trace_run.ps1); build-pc is untouched
+#   powershell -ExecutionPolicy Bypass -File tools\win\build_pc.ps1 -Jobs 4  more parallel jobs (default 3)
 # Log: out\logs\build_pc.log
-param([switch]$Clean, [switch]$Trace, [string]$Game = 'spiderman')
+param([switch]$Clean, [switch]$Trace, [string]$Game = 'spiderman', [int]$Jobs = 0)
 . "$PSScriptRoot\common.ps1"
 if ($Trace) { Use-TraceBuild }
 Start-Log 'build_pc.log' 'build_pc' | Out-Null
@@ -38,7 +39,7 @@ if (-not (Test-Path (Join-Path $BuildDir 'build.ninja'))) {
     if ($rc -ne 0) { throw "Configure failed (exit $rc). Logs are in out\logs; tell Claude." }
 }
 
-$jobs = Get-BuildJobs
+$jobs = if ($Jobs -gt 0) { $Jobs } else { Get-BuildJobs }
 Write-Host "Building with $jobs parallel jobs (the first build translates and compiles the whole game) ..."
 Write-Log 'build_pc.log' "jobs $jobs"
 $sw = [Diagnostics.Stopwatch]::StartNew()

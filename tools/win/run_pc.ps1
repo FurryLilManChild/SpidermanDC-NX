@@ -88,7 +88,7 @@ $text = "== run $Name  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  exit $code`r`n
 foreach ($f in @($out, $err)) {
     if (Test-Path $f) { $text += [IO.File]::ReadAllText($f); Remove-Item $f -Force }
 }
-if ($guarded) { $text += "`r`n== stopped by run_pc.ps1's memory guard: under $($script:GuardMinMb) MB available`r`n" }
+if ($guarded) { $text += "`r`n== stopped by run_pc.ps1's memory guard: under $($script:StopBelowMb) MB available for 15 s`r`n" }
 elseif ($killed) { $text += "`r`n== stopped by run_pc.ps1: still running $($Seconds * 3 + 120) real seconds after the start`r`n" }
 [IO.File]::WriteAllText($log, $text, (New-Object Text.UTF8Encoding $false))
 

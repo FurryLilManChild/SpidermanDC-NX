@@ -24,19 +24,20 @@ and Crazy Taxi 2 (built from `C:\DreamBase-NX`) stays the PC regression check fo
   Instructions for them are numbered steps with copy-paste commands of the form
   `powershell -ExecutionPolicy Bypass -File tools\win\<script>.ps1`.
 - **The PC stays usable while Claude works on it** (the owner, 2026-12-20, after a build at 3
-  jobs froze the mouse; this PC shows 9.7 GB of RAM). Built into `tools\win\common.ps1`, so every
-  build and run gets it:
-  - jobs from the memory **available now**, keeping 3 GB for the owner, 3 GB per job, at most a
-    quarter of the cores (1 job at 2.7 GB available);
+  jobs with 2.8 GB free froze the mouse; 6.4 GB of the 16 GB goes to the GPU, so Windows sees 9.7
+  GB). The owner's middle ground, built into `tools\win\common.ps1` for every build and run:
+  - 3 jobs by default (at most half the cores); the owner may ask for more (`-Jobs N`);
   - builds and game runs at below-normal priority (the compilers inherit it);
-  - a memory guard: under 1 GB available for 10 s, the script stops its own process tree and says
-    so (exit 99; ninja resumes next time); nothing starts with under 2 GB available;
+  - 1 GB available is the line: under it the guard pauses the newest compiler (always one left
+    running) and resumes it over 1.5 GB; only under 512 MB for 15 s with one compiler left does
+    it stop its own process tree (exit 99; ninja resumes next time); nothing starts under 1.5 GB;
+  - peak memory per compiler is logged at the end of each build, to set the default from;
   - one heavy thing at a time (`out\heavy.lock`); `tools\win\stop_pc_work.ps1` stops it, for
     the owner any time the PC feels slow.
   Claude's own habits: never run a second heavy command beside a build or run; during a build,
-  check progress only through the build's log files (no `find`, `du` or `tasklist` over build
-  trees); say before starting a build how long it should take; never pass `-Jobs` above what
-  `Get-BuildJobs` gives without the owner's word.
+  check progress only through the build's log files; say before starting a build how long it
+  should take; ask the owner to close big apps (Bambu Studio, Discord, Steam) before a long build
+  if memory is short.
 - Claude stops and asks only for: decisions that change what a player sees or hears, a push, a
   release, and every Switch test.
 - Logs: Switch in `out\sd\switch\switchlogs`, PC runs in `out\pc_runs\<name>\` (and `out\logs`).
