@@ -4,6 +4,41 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-21 (afternoon): switch-test3 read, movie fixes (patch 0055), switch-test4
+
+switch-test3 (owner's logs and screenshots, `out/sd/switch/switchlogs`), clocks CPU 1020, GPU 307,
+memory 1331 MHz in every line:
+- Every movie played natively (SOFDEC, ATVILOGO, NEVERSOFT, TREYARCH, LEGAL, L1M1), 0 skipped late,
+  but at 0.56 to 0.64x: `perf: 33.6 fps shown ... speed 0.56x | game 62% ... present 38% ... sleep 0%`.
+  Play after the movies held 1.00x.
+- Profile, movie samples (27,273): `Player::convert` 31% (called from the present inside
+  `Spg::on_line`, converting and scaling to the whole frame, then about 5 MB uploaded each refresh);
+  about half in the middleware's server loop 0x0C03CFC0 -> 0x0C03CF90 -> Sofdec's server 0x8C02ABEC
+  (it times itself with 0x8C047206 and divides through 0x0C19D9F8). The loop runs whenever the
+  game's threads wait.
+- White garbage on the movie's top rows: `Presenter::overlay` wrote the movie and then the FPS
+  counter into one staging buffer before either copy ran; the counter's pixels landed on row 0.
+- Letterbox line: the frame capture (PC run movie5, capture-000 at presented frame 7600) has the
+  game's own bars at y 0 to 60 and 419 to 479, so row 479 shows the scene by the game's own
+  numbers (PC screenshots of movie3 show the same). Not a renderer bug; a fix is the owner's call.
+
+Patch 0055: the movie thread converts each picture at its own size; `Presenter::movie` uploads it
+only when new (own image, three staging buffers) and blits it onto the frame; `--sofdec-server
+0x8C02ABEC:0x0C03CFB0` ends each pass of that loop with a clock jump while a movie plays natively.
+
+PC runs: movie6 (`--sofdec-server none`): every intro movie natively at 1.00x. movie5 (whole
+route, `--present-mode immediate`): `movie: SOFDEC.SFD stopped after 5.0 s: 150 pictures decoded
+(1.54 ms each), 150 shown, 0 skipped late`, `server loop 218263 passes, 218253 ended with a clock
+jump (3.39 s of guest time not run)`; all six movies 0 late; game thread median 8% (movie3: 15%);
+403 untranslated calls as before; colours equal to movie3's (mean difference under 0.1 level).
+Runs dbg1 to dbg4 and the first movie5 hung at boot: the window's vsync present stalled from about
+14:38 (first perf line 22 fps, present 77%), with or without the new code; `--present-mode
+immediate` ran normally. A Cap360-nx Switch build was also running then (one compiler 2.2 GB).
+
+switch-test4: NRO 91,906,137 bytes, SHA-256 7947aa07a1230ca4a69092bb5e611419c3388db58ce71c18fc3386cd52347f99;
+`vkCreateInstance` (T) in the ELF, no "no renderer", version 0.1.0, `--sofdec-server` and
+`Presenter::movie` present. ELF SHA-256 35030bed...; both in `out/builds/switch-test4`.
+
 ## 2026-12-21 (late night): native movie player (patch 0054), PC runs movie0 to movie3
 
 - The owner chose a fully native player, the port drawing the picture and mixing the sound.

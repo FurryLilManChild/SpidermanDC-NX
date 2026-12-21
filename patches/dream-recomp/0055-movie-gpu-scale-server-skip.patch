@@ -1,0 +1,603 @@
+diff --git a/render/include/dream/render/vk/present.h b/render/include/dream/render/vk/present.h
+index d0c3e12..f5201f3 100644
+--- a/render/include/dream/render/vk/present.h
++++ b/render/include/dream/render/vk/present.h
+@@ -52,6 +52,14 @@ public:
+     // at (x, y). `rgba` is width * height pixels. Call outside the render pass.
+     bool overlay(VkCommandBuffer cmd, const std::uint32_t* rgba, std::uint32_t x, std::uint32_t y,
+                  std::uint32_t width, std::uint32_t height);
++    // SpidermanDC-nx: after copy_from, covers the frame with a movie picture (`width` x `height`,
++    // RGBA, at the movie's own size), scaled by the GPU to fit with black around it. The picture
++    // is uploaded only when `serial` differs from the last one's, into an image and staging
++    // buffers of its own (sharing overlay()'s staging buffer put the FPS counter's pixels on the
++    // movie's top rows: both copies read the buffer after the second write). Call outside the
++    // render pass.
++    bool movie(VkCommandBuffer cmd, const std::uint32_t* rgba, std::uint32_t width,
++               std::uint32_t height, std::uint64_t serial);
+     // Draws the uploaded image, fitted to `target`. Call inside the window's render pass. False
+     // when nothing has been uploaded yet, which leaves the cleared background showing.
+     bool draw(VkCommandBuffer cmd, VkExtent2D target);
+@@ -86,6 +94,16 @@ private:
+     VkDeviceMemory memory_ = VK_NULL_HANDLE;
+     VkImageView view_ = VK_NULL_HANDLE;
+     HostBuffer staging_;
++    // The movie picture (movie()): its image, and one staging buffer per frame in flight and one
++    // more, so a new picture never overwrites one a queued copy has yet to read.
++    VkImage movie_image_ = VK_NULL_HANDLE;
++    VkDeviceMemory movie_memory_ = VK_NULL_HANDLE;
++    std::uint32_t movie_w_ = 0, movie_h_ = 0;
++    std::uint64_t movie_serial_ = 0;
++    bool movie_ready_ = false;  // holds a picture, in TRANSFER_SRC_OPTIMAL
++    HostBuffer movie_staging_[3];
++    unsigned movie_slot_ = 0;
++    void destroy_movie_image();
+     std::uint32_t width_ = 0, height_ = 0;
+     bool uploaded_ = false;
+     std::string error_;
+diff --git a/render/src/vk/present.cpp b/render/src/vk/present.cpp
+index 4fc00a3..7fc668c 100644
+--- a/render/src/vk/present.cpp
++++ b/render/src/vk/present.cpp
+@@ -1,6 +1,8 @@
+ // See present.h.
+ #include "dream/render/vk/present.h"
+ 
++#include <algorithm>
++
+ #include <cstring>
+ 
+ #include "present_frag.h"
+@@ -194,6 +196,7 @@ void Presenter::destroy() {
+     if (ctx_ && ctx_->device()) {
+         VkDevice dev = ctx_->device();
+         destroy_image();
++        destroy_movie_image();
+         if (pipeline_)
+             vkDestroyPipeline(dev, pipeline_, nullptr);
+         if (layout_)
+@@ -217,6 +220,8 @@ void Presenter::destroy() {
+     set_ = VK_NULL_HANDLE;
+     set_layout_ = VK_NULL_HANDLE;
+     staging_.destroy();
++    for (HostBuffer& b : movie_staging_)
++        b.destroy();
+     ctx_ = nullptr;
+ }
+ 
+@@ -409,6 +414,133 @@ bool Presenter::overlay(VkCommandBuffer cmd, const std::uint32_t* rgba, std::uin
+     return true;
+ }
+ 
++void Presenter::destroy_movie_image() {
++    if (!ctx_ || !ctx_->device())
++        return;
++    if (movie_image_)
++        vkDestroyImage(ctx_->device(), movie_image_, nullptr);
++    if (movie_memory_)
++        vkFreeMemory(ctx_->device(), movie_memory_, nullptr);
++    movie_image_ = VK_NULL_HANDLE;
++    movie_memory_ = VK_NULL_HANDLE;
++    movie_w_ = movie_h_ = 0;
++    movie_ready_ = false;
++}
++
++bool Presenter::movie(VkCommandBuffer cmd, const std::uint32_t* rgba, std::uint32_t width,
++                      std::uint32_t height, std::uint64_t serial) {
++    if (!ctx_ || !uploaded_ || !rgba || width == 0 || height == 0 || width_ == 0 || height_ == 0)
++        return false;
++    VkDevice dev = ctx_->device();
++    if (!movie_image_ || width != movie_w_ || height != movie_h_) {
++        // A size change waits for the queue: an older frame may still be reading the old image.
++        if (movie_image_)
++            vkDeviceWaitIdle(dev);
++        destroy_movie_image();
++        VkImageCreateInfo ici{};
++        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
++        ici.imageType = VK_IMAGE_TYPE_2D;
++        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
++        ici.extent = {width, height, 1};
++        ici.mipLevels = 1;
++        ici.arrayLayers = 1;
++        ici.samples = VK_SAMPLE_COUNT_1_BIT;
++        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
++        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++        if (vkCreateImage(dev, &ici, nullptr, &movie_image_) != VK_SUCCESS) {
++            error_ = "vkCreateImage failed for the movie picture";
++            movie_image_ = VK_NULL_HANDLE;
++            return false;
++        }
++        VkMemoryRequirements req{};
++        vkGetImageMemoryRequirements(dev, movie_image_, &req);
++        const std::uint32_t type = find_memory_type(ctx_->physical_device(), req.memoryTypeBits,
++                                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++        VkMemoryAllocateInfo mai{};
++        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++        mai.allocationSize = req.size;
++        mai.memoryTypeIndex = type;
++        if (type == UINT32_MAX || vkAllocateMemory(dev, &mai, nullptr, &movie_memory_) != VK_SUCCESS) {
++            error_ = "no memory for the movie picture";
++            movie_memory_ = VK_NULL_HANDLE;
++            destroy_movie_image();
++            return false;
++        }
++        vkBindImageMemory(dev, movie_image_, movie_memory_, 0);
++        movie_w_ = width;
++        movie_h_ = height;
++    }
++
++    VkImageMemoryBarrier b{};
++    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++
++    if (!movie_ready_ || serial != movie_serial_) {
++        const VkDeviceSize bytes = static_cast<VkDeviceSize>(width) * height * 4;
++        movie_slot_ = (movie_slot_ + 1) % 3;
++        HostBuffer& st = movie_staging_[movie_slot_];
++        if (!st.ensure(*ctx_, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
++            error_ = "could not allocate the movie's staging buffer";
++            return false;
++        }
++        st.write(rgba, static_cast<std::size_t>(bytes));
++        b.image = movie_image_;
++        b.oldLayout = movie_ready_ ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
++        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        b.srcAccessMask = movie_ready_ ? VK_ACCESS_TRANSFER_READ_BIT : 0;
++        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
++                             0, nullptr, 0, nullptr, 1, &b);
++        VkBufferImageCopy copy{};
++        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++        copy.imageExtent = {width, height, 1};
++        vkCmdCopyBufferToImage(cmd, st.handle(), movie_image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                               1, &copy);
++        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
++                             0, nullptr, 0, nullptr, 1, &b);
++        movie_ready_ = true;
++        movie_serial_ = serial;
++    }
++
++    // The frame image (copy_from left it shader-readable) becomes the blit's destination.
++    b.image = image_;
++    b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
++    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
++    const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
++    vkCmdClearColorImage(cmd, image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1,
++                         &b.subresourceRange);
++    b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++    b.srcAccessMask = b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
++                         nullptr, 0, nullptr, 1, &b);
++    // Fitted inside the frame with its own aspect, as the game draws it.
++    const double s = std::min(static_cast<double>(width_) / width, static_cast<double>(height_) / height);
++    const auto dw = static_cast<std::int32_t>(width * s), dh = static_cast<std::int32_t>(height * s);
++    const auto ox = static_cast<std::int32_t>((width_ - dw) / 2);
++    const auto oy = static_cast<std::int32_t>((height_ - dh) / 2);
++    VkImageBlit blit{};
++    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    blit.srcOffsets[1] = {static_cast<std::int32_t>(width), static_cast<std::int32_t>(height), 1};
++    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    blit.dstOffsets[0] = {ox, oy, 0};
++    blit.dstOffsets[1] = {ox + dw, oy + dh, 1};
++    vkCmdBlitImage(cmd, movie_image_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image_,
++                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
++    finish_transfer(cmd);
++    return true;
++}
++
+ void Presenter::finish_transfer(VkCommandBuffer cmd) {
+     VkImageMemoryBarrier to_read{};
+     to_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index a315f59..5a788a0 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -1057,8 +1057,9 @@ struct Live {
+         // takes the held copy through the CPU path; the colour image has the texture in it.
+         if (from_renderer && gpu_present && !holding_frame && !menu.is_open() && !port.is_open()) {
+             presenter.copy_from(cmd, off_->colour_image(), shown.width, shown.height);
+-            if (g_movie_hooked && g_movie.picture(g_movie_rgba, shown.width, shown.height))
+-                presenter.overlay(cmd, g_movie_rgba.data(), 0, 0, shown.width, shown.height);
++            if (g_movie_hooked)
++                if (const dream::movie::Frame* f = g_movie.picture())
++                    presenter.movie(cmd, f->rgba.data(), f->width, f->height, f->serial);
+             if (show_fps || g_tags)
+                 draw_counter_tile(shown.width);
+             if ((show_fps || g_tags) && !counter_tile.empty())
+@@ -1068,8 +1069,11 @@ struct Live {
+             return true;
+         }
+         const std::uint32_t* source = from_renderer ? frame_pixels() : pixels.data();
+-        if (g_movie_hooked && g_movie.picture(g_movie_rgba, shown.width, shown.height))
+-            source = g_movie_rgba.data();
++        if (g_movie_hooked)
++            if (const dream::movie::Frame* f = g_movie.picture()) {
++                dream::movie::Player::fit(*f, g_movie_rgba, shown.width, shown.height);
++                source = g_movie_rgba.data();
++            }
+         // Composited into the frame as it is handed to the GPU, so it costs no extra copy of the
+         // picture. Deliberately not into the buffers screenshot() and capture() read: F12 and F11
+         // are meant to produce the game's own pixels, which is what makes one comparable with
+@@ -1700,8 +1704,11 @@ struct Live {
+             return;
+         std::fprintf(f, "P6\n%u %u\n255\n", shown.width, shown.height);
+         const std::uint32_t* src = from_renderer ? frame_pixels() : pixels.data();
+-        if (g_movie_hooked && g_movie.picture(g_movie_rgba, shown.width, shown.height))
+-            src = g_movie_rgba.data();  // the movie is what is on the screen
++        if (g_movie_hooked)
++            if (const dream::movie::Frame* f = g_movie.picture()) {
++                dream::movie::Player::fit(*f, g_movie_rgba, shown.width, shown.height);
++                src = g_movie_rgba.data();  // the movie is what is on the screen
++            }
+         const std::size_t n = static_cast<std::size_t>(shown.width) * shown.height;
+         for (std::size_t i = 0; i < n; ++i) {
+             const std::uint32_t p = src[i];
+@@ -2414,6 +2421,10 @@ void usage(const char* argv0, std::FILE* out) {
+         "  --sofdec-vtable ADDR   play Sofdec movies natively: ADDR is the guest's mwPly function\n"
+         "                         table (slots 5 to 8, 10, 11: destroy, start, stop, status,\n"
+         "                         pause, volume)\n"
++        "  --sofdec-server F:C    with --sofdec-vtable: F is Sofdec's server, called from return\n"
++        "                         address C in the middleware's idle-time server loop. While a\n"
++        "                         movie plays natively, each such call ends with the clock\n"
++        "                         jumping to the next event (the loop has nothing left to do)\n"
+         "  --aica-thread          run the sound processor on its own thread (default on the Switch;\n"
+         "                         --no-aica-thread keeps it on the game thread)\n"
+         "  --present-mode M       vsync (default), mailbox or immediate. The default paces the\n"
+@@ -2720,6 +2731,49 @@ void sofdec_volume(dream::sh4::Ctx& c, dream::Memory& m) {
+     g_sofdec_orig[11](c, m);
+ }
+ 
++// --sofdec-server: the middleware's server loop runs whenever the game's own threads wait, calling
++// every registered server (Sofdec's among them) over and over until an interrupt switches threads.
++// With the native player nothing in it has work to do, yet each pass costs guest cycles, so every
++// waiting moment of a movie was host time (switch-test3: that loop was half the game thread in
++// movies at stock). After the pass, the clock jumps to the next event, which is what the spinning
++// would have reached.
++dream::sh4::GuestFn g_sofdec_server_orig = nullptr;
++std::uint32_t g_sofdec_server_caller = 0;
++std::uint64_t g_server_calls = 0, g_server_skips = 0, g_server_cycles = 0;
++
++void sofdec_server(dream::sh4::Ctx& c, dream::Memory& m) {
++    const std::uint32_t back = c.pr & 0x1FFFFFFFu;
++    g_sofdec_server_orig(c, m);
++    if (!g_movie_native || !g_movie.active() || back != g_sofdec_server_caller)
++        return;
++    ++g_server_calls;
++    if (c.next_event > c.cycles) {
++        ++g_server_skips;
++        g_server_cycles += c.next_event - c.cycles;
++        c.cycles = c.next_event;  // the loop's next check delivers the event
++    }
++}
++
++void install_sofdec_server(dream::Memory& m, const std::string& spec) {
++    const auto colon = spec.find(':');
++    if (!g_movie_hooked || colon == std::string::npos) {
++        std::printf("movies: --sofdec-server %s ignored (%s)\n", spec.c_str(),
++                    g_movie_hooked ? "expected FUNCTION:CALLER" : "no native player");
++        return;
++    }
++    const auto fn = static_cast<std::uint32_t>(std::strtoul(spec.c_str(), nullptr, 0));
++    g_sofdec_server_caller =
++        static_cast<std::uint32_t>(std::strtoul(spec.c_str() + colon + 1, nullptr, 0)) & 0x1FFFFFFFu;
++    g_sofdec_server_orig = dream::sh4::find_function(fn, &m);
++    if (!g_sofdec_server_orig) {
++        std::printf("movies: Sofdec's server 0x%08X has no translation; not skipped\n", fn);
++        return;
++    }
++    dream::sh4::override_function(fn, sofdec_server);
++    std::printf("movies: Sofdec's server 0x%08X, from 0x%08X, ends with a clock jump in movies\n",
++                fn, g_sofdec_server_caller);
++}
++
+ // Points the six slots of the guest's mwPly table at the functions above, keeping the originals
+ // for what the native player does not take over (and for Destroy, which frees Sofdec's handle).
+ void install_native_sofdec(dream::Memory& m, std::uint32_t table, dream::gdrom::Disc* disc) {
+@@ -2747,6 +2801,13 @@ void install_native_sofdec(dream::Memory& m, std::uint32_t table, dream::gdrom::
+     g_movie_disc = disc;
+     g_movie.on_log = [](const std::string& line) {
+         std::printf("%s (%s)\n", line.c_str(), g_movie.describe().c_str());
++        if (g_sofdec_server_orig) {
++            std::printf("movie: server loop %llu passes, %llu ended with a clock jump (%.2f s of "
++                        "guest time not run)\n",
++                        static_cast<unsigned long long>(g_server_calls),
++                        static_cast<unsigned long long>(g_server_skips), g_server_cycles / 200e6);
++            g_server_calls = g_server_skips = g_server_cycles = 0;
++        }
+         std::fflush(stdout);
+     };
+     g_movie_hooked = true;
+@@ -2833,6 +2894,7 @@ int main(int argc, char** argv) {
+     std::string pipeline_cache_file;  // SA-nx: --pipeline-cache FILE (default on the Switch)
+     std::string idle_skip;            // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...]
+     std::uint32_t sofdec_vtable = 0;  // SpidermanDC-nx: --sofdec-vtable ADDR (native movies)
++    std::string sofdec_server;        // SpidermanDC-nx: --sofdec-server FUNCTION:CALLER
+     bool quick_exit = false;          // SA-nx: --quick-exit, no end-of-run report
+     bool ta_tags = false;             // SA-nx Test 2.3: --ta-tags (TaTagDiag)
+     bool render_thread = true;        // SA-nx: --no-render-thread
+@@ -2984,6 +3046,8 @@ int main(int argc, char** argv) {
+             idle_skip = argv[++i];
+         else if (!std::strcmp(argv[i], "--sofdec-vtable") && i + 1 < argc)
+             sofdec_vtable = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
++        else if (!std::strcmp(argv[i], "--sofdec-server") && i + 1 < argc)
++            sofdec_server = argv[++i];
+         else if (!std::strcmp(argv[i], "--alt-config") && i + 1 < argc)
+             alt_configs.push_back(argv[++i]);
+         else if (!std::strcmp(argv[i], "--charsel-words") && i + 1 < argc)
+@@ -4001,6 +4065,8 @@ int main(int argc, char** argv) {
+             (void)entry;
+             if (sofdec_vtable)
+                 install_native_sofdec(sys.memory, sofdec_vtable, disc.get());
++            if (!sofdec_server.empty())
++                install_sofdec_server(sys.memory, sofdec_server);
+             // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...] (idle_skip.h).
+             if (!idle_skip.empty()) {
+                 std::vector<dream::sh4::IdleCaller> callers;
+diff --git a/runtime/include/dream/runtime/movie/movie.h b/runtime/include/dream/runtime/movie/movie.h
+index 7fbb222..f183070 100644
+--- a/runtime/include/dream/runtime/movie/movie.h
++++ b/runtime/include/dream/runtime/movie/movie.h
+@@ -153,6 +153,13 @@ enum Stat : int { kStop = 0, kPrep = 1, kPlaying = 2, kPlayEnd = 3, kError = 4 }
+ // Switch's layer picks its core and priority). Null by default.
+ extern void (*on_worker_thread)(const char* name);
+ 
++// One picture ready to show: RGBA, red in the low byte, at the movie's own size.
++struct Frame {
++    unsigned width = 0, height = 0;
++    std::uint64_t serial = 0;
++    std::vector<std::uint32_t> rgba;
++};
++
+ class Player {
+ public:
+     ~Player() { stop(); }
+@@ -169,9 +176,16 @@ public:
+     // sound to (l, r) and moves the movie's clock on.
+     void mix(std::int16_t& l, std::int16_t& r);
+ 
+-    // The picture to show now, converted to RGBA (red in the low byte) at width x height with the
+-    // movie fitted inside and black around it. False when no picture is due yet.
+-    bool picture(std::vector<std::uint32_t>& rgba, unsigned width, unsigned height);
++    // The picture to show now, RGBA (red in the low byte) at the movie's own size, converted on
++    // the movie's thread. Null when no picture is due yet. `serial` changes with every new
++    // picture, so a caller uploads only what it has not seen. The game thread's present calls
++    // this; scaling to the screen is the GPU's (switch-test3: converting and scaling 1280x960 on
++    // the game thread was 31% of it in movies).
++    const Frame* picture();
++    // Fits `f` into width x height (bilinear, black around it), for the CPU present path and
++    // screenshots.
++    static void fit(const Frame& f, std::vector<std::uint32_t>& out, unsigned width,
++                    unsigned height);
+ 
+     // For the log.
+     std::string name() const;
+@@ -181,7 +195,7 @@ public:
+ 
+ private:
+     void worker(std::unique_ptr<Source> src);
+-    void convert(const Picture& p, std::vector<std::uint32_t>& rgba, unsigned w, unsigned h);
++    static void convert(const Picture& p, Frame& out);
+     void log_end(const char* how);
+ 
+     mutable std::mutex mu_;
+@@ -192,7 +206,7 @@ private:
+     std::string name_;
+ 
+     // Decoded, waiting to be shown (display order), with their display index.
+-    std::deque<std::pair<std::uint64_t, Picture>> pictures_;
++    std::deque<std::pair<std::uint64_t, Frame>> pictures_;
+     std::uint64_t next_index_ = 0;  // index of the next picture the worker will queue
+     bool worker_done_ = false, have_audio_ = false;
+     unsigned audio_rate_ = 0, audio_channels_ = 0;
+@@ -208,9 +222,9 @@ private:
+ 
+     // Shown picture cache.
+     std::uint64_t shown_index_ = ~0ull;
+-    unsigned shown_w_ = 0, shown_h_ = 0;
+-    Picture shown_;
++    Frame shown_;
+     bool have_shown_ = false;
++    std::uint64_t serial_ = 0;  // never reset: a new movie's first picture is new too
+ 
+     // Statistics.
+     std::uint64_t decoded_ = 0, shown_count_ = 0, late_ = 0;
+diff --git a/runtime/src/movie/player.cpp b/runtime/src/movie/player.cpp
+index 8a7fa41..5634cad 100644
+--- a/runtime/src/movie/player.cpp
++++ b/runtime/src/movie/player.cpp
+@@ -302,6 +302,8 @@ void Player::worker(std::unique_ptr<Source> src) {
+             Picture p;
+             const auto t0 = std::chrono::steady_clock::now();
+             if (video.next(p)) {
++                Frame f;
++                convert(p, f);  // here, on the movie's thread, at the movie's own size
+                 const double ms =
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                 std::lock_guard<std::mutex> lock(mu_);
+@@ -310,7 +312,7 @@ void Player::worker(std::unique_ptr<Source> src) {
+                 fps_ = video.frame_rate();
+                 width_ = video.width();
+                 height_ = video.height();
+-                pictures_.emplace_back(next_index_++, std::move(p));
++                pictures_.emplace_back(next_index_++, std::move(f));
+                 if (stat_ == kPrep)
+                     stat_ = kPlaying;
+                 progress = true;
+@@ -394,10 +396,9 @@ void Player::mix(std::int16_t& l, std::int16_t& r) {
+     }
+ }
+ 
+-bool Player::picture(std::vector<std::uint32_t>& rgba, unsigned width, unsigned height) {
++const Frame* Player::picture() {
+     if (!active_.load())
+-        return false;
+-    bool changed = false;
++        return nullptr;
+     {
+         std::lock_guard<std::mutex> lock(mu_);
+         const std::uint64_t due = static_cast<std::uint64_t>(ticks_ / 44100.0 * fps_);
+@@ -405,79 +406,104 @@ bool Player::picture(std::vector<std::uint32_t>& rgba, unsigned width, unsigned
+             pictures_.pop_front();
+             ++late_;
+         }
+-        if (!pictures_.empty() && pictures_.front().first <= due &&
+-            (!have_shown_ || pictures_.front().first != shown_index_)) {
+-            shown_index_ = pictures_.front().first;
+-            shown_ = std::move(pictures_.front().second);
+-            pictures_.pop_front();
+-            have_shown_ = true;
+-            ++shown_count_;
+-            changed = true;
+-        }
++        bool take = !pictures_.empty() && pictures_.front().first <= due &&
++                    (!have_shown_ || pictures_.front().first != shown_index_);
+         // The first picture goes up as soon as it exists, before the clock starts.
+-        if (!have_shown_ && !pictures_.empty() && pictures_.front().first == 0) {
+-            shown_index_ = 0;
++        take = take || (!have_shown_ && !pictures_.empty() && pictures_.front().first == 0);
++        if (take) {
++            shown_index_ = pictures_.front().first;
+             shown_ = std::move(pictures_.front().second);
++            shown_.serial = ++serial_;
+             pictures_.pop_front();
+             have_shown_ = true;
+             ++shown_count_;
+-            changed = true;
+         }
+         if (!have_shown_)
+-            return false;
+-    }
+-    if (changed || width != shown_w_ || height != shown_h_ || rgba.size() != std::size_t(width) * height) {
+-        convert(shown_, rgba, width, height);
+-        shown_w_ = width;
+-        shown_h_ = height;
++            return nullptr;
+     }
+     if (stat_ == kPlayEnd && !logged_)
+         log_end("ended");
+-    return true;
++    return &shown_;
+ }
+ 
+-void Player::convert(const Picture& p, std::vector<std::uint32_t>& rgba, unsigned w, unsigned h) {
+-    rgba.assign(std::size_t(w) * h, 0xFF000000u);
++// YUV 4:2:0 to RGBA at the picture's own size. MPEG-1 sites chroma between the four luma samples
++// it covers, so each output pixel mixes the two nearest chroma samples on each axis, 3:1.
++void Player::convert(const Picture& p, Frame& out) {
++    out.width = p.width;
++    out.height = p.height;
++    out.rgba.resize(std::size_t(p.width) * p.height);
+     if (!p.width || !p.height)
+         return;
+-    const double s = std::min(static_cast<double>(w) / p.width, static_cast<double>(h) / p.height);
+-    const unsigned dw = static_cast<unsigned>(p.width * s), dh = static_cast<unsigned>(p.height * s);
+-    const unsigned ox = (w - dw) / 2, oy = (h - dh) / 2;
+-    // Source position of each output pixel centre, in 1/256 pixel.
+-    const int step_x = static_cast<int>(std::lround(256.0 * p.width / dw));
+-    const int step_y = static_cast<int>(std::lround(256.0 * p.height / dh));
+-    const auto sample = [](const std::uint8_t* plane, unsigned pitch, int pw, int ph, int fx, int fy) {
+-        int x0 = fx >> 8, y0 = fy >> 8;
+-        const int ax = fx & 255, ay = fy & 255;
+-        const int x1 = std::min(x0 + 1, pw - 1), y1 = std::min(y0 + 1, ph - 1);
+-        x0 = std::clamp(x0, 0, pw - 1);
+-        y0 = std::clamp(y0, 0, ph - 1);
+-        const int a = plane[y0 * pitch + x0], b = plane[y0 * pitch + x1];
+-        const int c = plane[y1 * pitch + x0], d = plane[y1 * pitch + x1];
+-        const int top = a * (256 - ax) + b * ax, bottom = c * (256 - ax) + d * ax;
+-        return (top * (256 - ay) + bottom * ay + 32768) >> 16;
++    const int cw = static_cast<int>((p.width + 1) / 2), ch = static_cast<int>((p.height + 1) / 2);
++    // Per output column (and row): the two chroma samples and the first one's weight, in quarters.
++    const auto taps = [](unsigned n, int cn, std::vector<int>& a, std::vector<int>& b,
++                         std::vector<int>& wa) {
++        a.resize(n);
++        b.resize(n);
++        wa.resize(n);
++        for (unsigned i = 0; i < n; ++i) {
++            const int half = static_cast<int>(i / 2);
++            const int other = (i & 1) ? half + 1 : half - 1;  // position i/2 - 1/4
++            a[i] = half;
++            b[i] = std::clamp(other, 0, cn - 1);
++            wa[i] = 3;
++        }
+     };
+-    const int pw = static_cast<int>(p.width), ph = static_cast<int>(p.height);
+-    for (unsigned y = 0; y < dh; ++y) {
+-        const int fy = (static_cast<int>(y) * step_y) + step_y / 2 - 128;
+-        const int cfy = fy / 2 - 64;
+-        std::uint32_t* row = rgba.data() + std::size_t(oy + y) * w + ox;
+-        for (unsigned x = 0; x < dw; ++x) {
+-            const int fx = (static_cast<int>(x) * step_x) + step_x / 2 - 128;
+-            const int cfx = fx / 2 - 64;
+-            const int Y = sample(p.y.data(), p.stride, pw, ph, std::max(fx, 0), std::max(fy, 0));
+-            const int U = sample(p.cb.data(), p.cstride, pw / 2, ph / 2, std::max(cfx, 0), std::max(cfy, 0)) - 128;
+-            const int V = sample(p.cr.data(), p.cstride, pw / 2, ph / 2, std::max(cfx, 0), std::max(cfy, 0)) - 128;
++    std::vector<int> xa, xb, xw, ya, yb, yw;
++    taps(p.width, cw, xa, xb, xw);
++    taps(p.height, ch, ya, yb, yw);
++    const auto cl = [](int v) { return v < 0 ? 0 : v > 255 ? 255 : v; };
++    const auto dim = [](int v) { return static_cast<std::uint32_t>((v * 235 + 127) / 255); };
++    for (unsigned y = 0; y < p.height; ++y) {
++        const std::uint8_t* yr = p.y.data() + std::size_t(y) * p.stride;
++        const std::size_t r0 = std::size_t(ya[y]) * p.cstride, r1 = std::size_t(yb[y]) * p.cstride;
++        std::uint32_t* row = out.rgba.data() + std::size_t(y) * p.width;
++        for (unsigned x = 0; x < p.width; ++x) {
++            const auto chroma = [&](const std::vector<std::uint8_t>& c) {
++                const int top = c[r0 + xa[x]] * 3 + c[r0 + xb[x]];
++                const int bottom = c[r1 + xa[x]] * 3 + c[r1 + xb[x]];
++                return (top * 3 + bottom + 8) >> 4;
++            };
++            const int Y = yr[x];
++            const int U = chroma(p.cb) - 128, V = chroma(p.cr) - 128;
+             // What the game shows: the PowerVR's YUV texture conversion (full range, the renderer's
+             // yuv_to_rgba), on a polygon Sofdec shades at about 235/255. Fitted against the game's
+             // own movie frames (PC runs movie0 and movie1, the legal screen): game = 0.92 x full
+             // range, where a video-range conversion came out 12 levels brighter.
+-            const auto cl = [](int v) { return v < 0 ? 0 : v > 255 ? 255 : v; };
+             const int R = cl(Y + V * 11 / 8), G = cl(Y - (U * 11 + V * 22) / 32), B = cl(Y + U * 110 / 64);
+-            const auto dim = [](int v) { return static_cast<std::uint32_t>((v * 235 + 127) / 255); };
+             row[x] = 0xFF000000u | dim(B) << 16 | dim(G) << 8 | dim(R);
+         }
+     }
+ }
+ 
++void Player::fit(const Frame& f, std::vector<std::uint32_t>& out, unsigned w, unsigned h) {
++    out.assign(std::size_t(w) * h, 0xFF000000u);
++    if (!f.width || !f.height || !w || !h)
++        return;
++    const double s = std::min(static_cast<double>(w) / f.width, static_cast<double>(h) / f.height);
++    const unsigned dw = static_cast<unsigned>(f.width * s), dh = static_cast<unsigned>(f.height * s);
++    const unsigned ox = (w - dw) / 2, oy = (h - dh) / 2;
++    const int step_x = static_cast<int>(std::lround(256.0 * f.width / dw));
++    const int step_y = static_cast<int>(std::lround(256.0 * f.height / dh));
++    const int fw = static_cast<int>(f.width), fh = static_cast<int>(f.height);
++    for (unsigned y = 0; y < dh; ++y) {
++        const int fy = std::max(static_cast<int>(y) * step_y + step_y / 2 - 128, 0);
++        const int y0 = std::min(fy >> 8, fh - 1), y1 = std::min(y0 + 1, fh - 1), ay = fy & 255;
++        std::uint32_t* row = out.data() + std::size_t(oy + y) * w + ox;
++        for (unsigned x = 0; x < dw; ++x) {
++            const int fx = std::max(static_cast<int>(x) * step_x + step_x / 2 - 128, 0);
++            const int x0 = std::min(fx >> 8, fw - 1), x1 = std::min(x0 + 1, fw - 1), ax = fx & 255;
++            const std::uint32_t a = f.rgba[std::size_t(y0) * fw + x0], b = f.rgba[std::size_t(y0) * fw + x1];
++            const std::uint32_t c = f.rgba[std::size_t(y1) * fw + x0], d = f.rgba[std::size_t(y1) * fw + x1];
++            std::uint32_t px = 0xFF000000u;
++            for (int sh = 0; sh < 24; sh += 8) {
++                const int top = int(a >> sh & 255) * (256 - ax) + int(b >> sh & 255) * ax;
++                const int bottom = int(c >> sh & 255) * (256 - ax) + int(d >> sh & 255) * ax;
++                px |= static_cast<std::uint32_t>((top * (256 - ay) + bottom * ay + 32768) >> 16) << sh;
++            }
++            row[x] = px;
++        }
++    }
++}
++
+ }  // namespace dream::movie

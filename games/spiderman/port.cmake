@@ -60,8 +60,13 @@ set(PORT_STICK_SQUARE ON)
 # name 0x8C02A13C, +28 stop 0x8C02A32C, +32 status 0x8C02A36E, +40 pause 0x8C02B1EC, +44 volume
 # 0x8C02B452 (read from mov_game.txt, the disassembly from 0x0C190200). switch-test2's profile:
 # Sofdec's server was 64% or more of movie samples, movies at 0.28 to 0.32x at stock.
+# The middleware's server loop (switch-test3, 2026-12-21): with native movies, half of the game
+# thread in movies at stock was the loop 0x0C03CFC0..0x0C03CFE2, which while the word at
+# 0x8C059C3C is not 1 calls 0x0C03CF90, and that calls each (function, argument) pair of the table
+# at 0x8C37FA9C with jsr @r2 at 0x0C03CFAC (return 0x0C03CFB0). Sofdec's server 0x8C02ABEC is one
+# of them (it times itself with 0x8C047206 and divides through 0x0C19D9F8, the other hot spot).
 set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E
-    --sofdec-vtable 0x8C059338)
+    --sofdec-vtable 0x8C059338 --sofdec-server 0x8C02ABEC:0x0C03CFB0)
 
 # Translated units at -O2 -fno-strict-aliasing (ON). Measure it: CTDC-nx gained about 15%,
 # SA-nx nothing.
