@@ -42,6 +42,13 @@ and the PC run names (`out\pc_runs\<name>\`). The base's own history is in Dream
   of 154 MB of bodies, 286 added, 156 removed, 35 changed, all in 0x0C080000 to 0x0C0B0000).
   1.5 MB target, 256 parts: 134 chunks, median 1.0 MB, largest 2.4 MB. Full PC build 10 min, peak
   974 MB per compiler.
+- **switch-test1** built (`build_switch.ps1`, 25 min, 355 steps, peak cc1plus 1,514 MB, no
+  guard pauses): `spiderman.nro` 91,799,088 bytes (Crazy Taxi 2's base NRO: 87,510,576), SHA-256
+  ba2cf611537c847d18f95b8d08abe3fcb650e5e3925a2f4820fb4b349382c18e; `vkCreateInstance` and
+  `vk_icdNegotiateLoaderICDInterfaceVersion` linked, no "no renderer" text; NACP "Spider-Man
+  (SpidermanDC-nx)", version 0.1.0. ELF and NRO kept in `out\builds\switch-test1`. NVK copied
+  from DreamBase-NX's `.deps` (same SHA-256 layers) instead of downloading it again. Staged with
+  `stage_switch.ps1`. Waiting for the owner's Switch run.
 - Visuals checked on stills of the title, menus, movies, cutscene and the first level (shadows,
   fog, translucent spotlights, HUD, letterbox): no major problem seen; no reference footage from
   the original to compare against yet.
