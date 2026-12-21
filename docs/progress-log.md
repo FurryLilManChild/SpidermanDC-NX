@@ -4,6 +4,40 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-21 (evening): switch-test4 read, translucency speedups and letterbox fill (patch 0056)
+
+switch-test4 (owner's logs), clocks CPU 1020, GPU 307, memory 1331 MHz in every line:
+- Movies: every one at 1.00x, game thread 11 to 12%, 0 skipped late (the first 5 s line 0.90x);
+  `movie: server loop 8606 passes ... (4.89 s of guest time not run)` in the Sofdec logo. Decode
+  3.8 to 7.2 ms a picture on core 0. The owner: "movies ran at full speed".
+- Play at 1x: 1.00x, game thread 42 to 75%, GPU 3.7 to 5.5 ms per render.
+- At 1.5x (960x720, the owner's test): mostly 1.00x at GPU 8 to 12.5 ms per render. The two dips
+  (0.91x, 0.92x) are GPU-bound: GPU 12 to 15 ms per render (translucency gather 4 to 6 ms),
+  per-pixel fragments peaking at 0.87M to 1.1M (0.2M to 0.3M usually), the render thread's GPU
+  wait 10 to 12 ms and the game thread waiting on it 16 to 17%. The owner saw them when the
+  spider-sense effect triggered.
+- A 0.00x stretch before `resolution: 640x480` was the port menu open (game paused), not a hang.
+
+Patch 0056 (render, launcher):
+- The gather takes its list slots once per subgroup (`oit_gather_sg.frag`, chosen at start when
+  the device offers fragment-stage ballot and shuffle; the log says which) and writes each node as
+  one 16-byte store. The resolve blends one or two fragments straight away (most pixels), in the
+  general walk's order. Technique as SA-nx documents it (11.5 to 6.4 ms in its heaviest scene);
+  written here, a guess for Spider-Man until switch-test5.
+- `--oit-ab SECONDS` cycles new and old gather and resolve and logs `translucency a/b totals`
+  per variant (renders, fragments, ms per render and per million fragments).
+- `--letterbox-fill` (the owner: "cover it in the next build"): a full-width opaque bar ending
+  one line above the bottom is drawn to the bottom.
+
+PC runs: oit1 (whole route, `--capture-at 7600`): `translucency lists: slots taken once per
+subgroup of 64`, `letterbox: the bottom bar drawn down to the last line`; screenshots equal to
+movie5's except movie frames and animation poses caught at another moment (checked by crop) and
+row 479; the cutscene capture's display list identical, pixels equal except row 479 (mean 159 to
+0). oit2 (`--oit-ab 5`): all four variants drawn and timed; the PC GPU spends about 0.2 ms per
+pass either way, so no measure there.
+
+switch-test5: patch 0056 with `--oit-ab 10` for this test only.
+
 ## 2026-12-21 (afternoon): switch-test3 read, movie fixes (patch 0055), switch-test4
 
 switch-test3 (owner's logs and screenshots, `out/sd/switch/switchlogs`), clocks CPU 1020, GPU 307,

@@ -1,0 +1,715 @@
+diff --git a/render/CMakeLists.txt b/render/CMakeLists.txt
+index 43d8bbb..6892c67 100644
+--- a/render/CMakeLists.txt
++++ b/render/CMakeLists.txt
+@@ -74,9 +74,10 @@ set(_spv_headers)
+ # SA-nx: oit_* are the per-pixel translucency passes; shade.glsl and oit_common.glsl are included
+ # by them and by geometry.frag (glslc resolves #include relative to the including file).
+ set(_shader_includes ${CMAKE_CURRENT_SOURCE_DIR}/shaders/shade.glsl
+-                     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/oit_common.glsl)
++                     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/oit_common.glsl
++                     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/oit_gather.glsl)
+ foreach(_shader triangle.vert triangle.frag geometry.vert geometry.frag present.vert present.frag
+-                oit_gather.frag oit_resolve.vert oit_resolve.frag)
++                oit_gather.frag oit_gather_sg.frag oit_resolve.vert oit_resolve.frag)
+   string(REPLACE "." "_" _sym ${_shader})
+   set(_out ${_spv_dir}/${_sym}.h)
+   # glslc -mfmt=c emits a bare initialiser list; wrap it in a declaration so the header can just
+diff --git a/render/include/dream/render/vk/offscreen.h b/render/include/dream/render/vk/offscreen.h
+index db37a19..6c1943d 100644
+--- a/render/include/dream/render/vk/offscreen.h
++++ b/render/include/dream/render/vk/offscreen.h
+@@ -99,6 +99,12 @@ public:
+     // how many the last render cut.
+     bool guard_band = true;
+     std::uint32_t last_cut = 0;
++    // SpidermanDC-nx: a full-width opaque bar whose bottom edge stops one line short of the
++    // frame's bottom (Spider-Man's cutscene letterbox: y 419 to 479 of 480) is drawn down to the
++    // bottom, so the last line no longer shows the scene below it. Off unless set
++    // (--letterbox-fill); `letterbox_filled` counts the renders it changed.
++    bool letterbox_fill = false;
++    std::uint64_t letterbox_filled = 0;
+     std::uint64_t cut_ns = 0;  // CT2-nx (switch-test2): time spent cutting, all renders so far
+     // SA-nx: switches for the capture replayer (switch/replay), to find what makes the per-pixel
+     // pass slow on the Switch. All off in the game.
+@@ -117,6 +123,11 @@ public:
+     struct GpuTimes {
+         std::uint64_t frames = 0, total_ns = 0, opaque_ns = 0, gather_ns = 0, resolve_ns = 0;
+     } gpu;
++    // SpidermanDC-nx: per-pixel translucency renders by Renderer::oit_variant (--oit-ab), counted
++    // since start: GPU time of the gather and resolve and the fragments they handled.
++    struct OitAb {
++        std::uint64_t renders = 0, gather_ns = 0, resolve_ns = 0, fragments = 0;
++    } oit_ab[4];
+     struct TranslucencyStats {
+         std::uint64_t frames = 0, oit_frames = 0, translucent_polygons = 0, box_pixels = 0;
+         std::uint64_t target_pixels = 0;
+@@ -131,6 +142,8 @@ public:
+     } stats;
+ 
+ private:
++    int pending_variant_ = 0;  // SpidermanDC-nx: the oit_variant of the render in flight
++    Frame letterbox_frame_;  // SpidermanDC-nx: the frame with the bottom bar extended
+     Frame guard_frame_;  // CT2-nx: the frame with its far-reaching strips cut, when any were
+     Context* ctx_ = nullptr;
+     VkExtent2D extent_{};
+diff --git a/render/include/dream/render/vk/renderer.h b/render/include/dream/render/vk/renderer.h
+index fa480e9..d4b0f9d 100644
+--- a/render/include/dream/render/vk/renderer.h
++++ b/render/include/dream/render/vk/renderer.h
+@@ -70,6 +70,14 @@ public:
+     }
+     // Records the resolve: one full-screen triangle in subpass 1 of the pass prepare_oit() saw.
+     void draw_resolve(VkCommandBuffer cmd, bool lean = false);  // lean: 8 layers (SA-nx)
++    // SpidermanDC-nx: whether the gather takes list slots once per subgroup (and its size), for
++    // the log. DREAM_NO_SUBGROUP_OIT=1 forces the one-atomic-per-fragment gather, to compare.
++    bool subgroup_gather() const { return subgroup_gather_; }
++    // SpidermanDC-nx: the translucency a/b (--oit-ab), set before a render like depth_variant.
++    // Bit 0: take list slots one fragment at a time even where subgroups are offered. Bit 1:
++    // resolve every pixel by the general walk (no direct path for one or two fragments).
++    int oit_variant = 0;
++    std::uint32_t subgroup_size() const { return subgroup_size_; }
+     // Decodes and uploads every texture the frame needs. Call outside the render pass.
+     void prepare(VkCommandBuffer upload, const Frame& frame);
+     // Bring-up aid: draw every list with blending off, to see the geometry a frame contains
+@@ -136,9 +144,12 @@ private:
+         // SA-nx: when non-zero, the fragment shader's specialisation constant 0 (the resolve's
+         // layers kept per pixel).
+         std::int32_t fs_constant0 = 0;
++        // SpidermanDC-nx: when not negative, constant 1 too (the resolve's direct path for one
++        // or two fragments); constant 0 is then passed as given.
++        std::int32_t fs_constant1 = -1;
+     };
+     VkPipeline build_pipeline(const PipelineDesc& d);
+-    VkPipeline gather_pipeline(std::uint32_t cull_mode);
++    VkPipeline gather_pipeline(std::uint32_t cull_mode, bool plain);
+ 
+     Context* ctx_ = nullptr;
+     VkRenderPass render_pass_ = VK_NULL_HANDLE;
+@@ -146,11 +157,16 @@ private:
+     // Per-pixel translucency (SA-nx).
+     VkShaderModule gather_fs_ = VK_NULL_HANDLE, resolve_vs_ = VK_NULL_HANDLE,
+                    resolve_fs_ = VK_NULL_HANDLE;
++    VkShaderModule gather_sg_fs_ = VK_NULL_HANDLE;  // SpidermanDC-nx: slots once per subgroup
+     VkDescriptorSetLayout oit_set_layout_ = VK_NULL_HANDLE;
+     VkRenderPass oit_pass_ = VK_NULL_HANDLE;
+     std::unordered_map<std::uint32_t, VkPipeline> gather_pipelines_;
+     VkPipeline resolve_pipeline_ = VK_NULL_HANDLE;
+     VkPipeline resolve_lean_pipeline_ = VK_NULL_HANDLE;  // SA-nx: 8 layers per pixel
++    // SpidermanDC-nx: the same two without the direct path for one or two fragments (--oit-ab).
++    VkPipeline resolve_walk_pipeline_ = VK_NULL_HANDLE, resolve_lean_walk_pipeline_ = VK_NULL_HANDLE;
++    bool subgroup_gather_ = false;
++    std::uint32_t subgroup_size_ = 0;
+     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;    // SA-nx: see load_pipelines()
+     std::string pipeline_cache_path_;
+     bool pipelines_dirty_ = false;
+diff --git a/render/shaders/oit_common.glsl b/render/shaders/oit_common.glsl
+index a43d219..b266d22 100644
+--- a/render/shaders/oit_common.glsl
++++ b/render/shaders/oit_common.glsl
+@@ -38,9 +38,16 @@ counter;
+ layout(set = 2, binding = 1) buffer Heads {
+     uint heads[];
+ };
++#ifdef OIT_NODES_UVEC4
++// The gather writes each node whole: colour, depth bits, info, next.
++layout(set = 2, binding = 2) buffer Nodes {
++    uvec4 nodes_v[];
++};
++#else
+ layout(set = 2, binding = 2) buffer Nodes {
+     Node nodes[];
+ };
++#endif
+ layout(set = 2, binding = 3) uniform sampler2D opaque_depth;
+ layout(set = 2, binding = 4) uniform sampler2D opaque_colour;
+ 
+diff --git a/render/shaders/oit_gather.frag b/render/shaders/oit_gather.frag
+index 6523157..e1c9dad 100644
+--- a/render/shaders/oit_gather.frag
++++ b/render/shaders/oit_gather.frag
+@@ -1,47 +1,4 @@
+-// Translucent gather pass (SA-nx): shade, test against the opaque depth, append to the pixel's
+-// list. Nothing is written to the colour attachment; oit_resolve.frag does the blending.
++// Translucent gather pass, one atomic per fragment (the body is oit_gather.glsl).
+ #version 450
+ #extension GL_GOOGLE_include_directive : require
+-
+-layout(set = 0, binding = 0) uniform sampler2D tex;
+-
+-layout(location = 0) in vec4 v_base;
+-layout(location = 1) in vec4 v_offset;
+-layout(location = 2) in vec3 v_uv;
+-layout(location = 3) in vec2 v_pos;
+-
+-#include "oit_common.glsl"
+-#include "shade.glsl"
+-
+-// The hardware's eight depth comparisons, in its own order, new value against stored value. The
+-// fixed-function test is not used here: a fragment that fails it would still have appended
+-// itself, since the shader writes gl_FragDepth and so runs before the late depth test.
+-bool depth_passes(int m, float d, float stored) {
+-    switch (m) {
+-        case 0: return false;
+-        case 1: return d < stored;
+-        case 2: return d == stored;
+-        case 3: return d <= stored;
+-        case 4: return d > stored;
+-        case 5: return d != stored;
+-        case 6: return d >= stored;
+-        default: return true;
+-    }
+-}
+-
+-void main() {
+-    const vec4 colour = clamp(shade_fragment(), 0.0, 1.0);
+-    const float d = pvr_depth(v_uv.z);
+-    const ivec2 p = ivec2(gl_FragCoord.xy);
+-    if (!depth_passes((push.mode >> 16) & 7, d, texelFetch(opaque_depth, p, 0).r))
+-        discard;
+-    const uint i = atomicAdd(counter.count, 1u);
+-    if (i >= push.capacity)
+-        discard;  // out of room: this fragment is lost, the rest of the frame is not
+-    const uint slot = uint(p.y) * push.width + uint(p.x);
+-    const uint prev = atomicExchange(heads[slot], i);
+-    nodes[i].colour = packUnorm4x8(colour);
+-    nodes[i].depth = d;
+-    nodes[i].info = (uint(push.mode >> 19) & 63u) | (push.poly << 6);
+-    nodes[i].next = prev;
+-}
++#include "oit_gather.glsl"
+diff --git a/render/shaders/oit_gather.glsl b/render/shaders/oit_gather.glsl
+new file mode 100644
+index 0000000..707b66f
+--- /dev/null
++++ b/render/shaders/oit_gather.glsl
+@@ -0,0 +1,66 @@
++// The translucent gather pass's body, built twice: oit_gather.frag (one atomic per fragment)
++// and oit_gather_sg.frag (one per subgroup, where the device has fragment-stage subgroup ballot
++// and shuffle). Included after #version and the extensions.
++// Translucent gather pass (SA-nx): shade, test against the opaque depth, append to the pixel's
++// list. Nothing is written to the colour attachment; oit_resolve.frag does the blending.
++
++layout(set = 0, binding = 0) uniform sampler2D tex;
++
++layout(location = 0) in vec4 v_base;
++layout(location = 1) in vec4 v_offset;
++layout(location = 2) in vec3 v_uv;
++layout(location = 3) in vec2 v_pos;
++
++#define OIT_NODES_UVEC4
++#include "oit_common.glsl"
++#include "shade.glsl"
++
++// The hardware's eight depth comparisons, in its own order, new value against stored value. The
++// fixed-function test is not used here: a fragment that fails it would still have appended
++// itself, since the shader writes gl_FragDepth and so runs before the late depth test.
++bool depth_passes(int m, float d, float stored) {
++    switch (m) {
++        case 0: return false;
++        case 1: return d < stored;
++        case 2: return d == stored;
++        case 3: return d <= stored;
++        case 4: return d > stored;
++        case 5: return d != stored;
++        case 6: return d >= stored;
++        default: return true;
++    }
++}
++
++void main() {
++    const vec4 colour = clamp(shade_fragment(), 0.0, 1.0);
++    const float d = pvr_depth(v_uv.z);
++    const ivec2 p = ivec2(gl_FragCoord.xy);
++    if (!depth_passes((push.mode >> 16) & 7, d, texelFetch(opaque_depth, p, 0).r))
++        discard;
++#ifdef OIT_SUBGROUP
++    // SpidermanDC-nx: one atomicAdd per subgroup instead of one per fragment. The fragments that
++    // passed (the others have discarded) count themselves with a ballot; the lowest real one (a
++    // helper invocation's atomics do nothing, so it is never the leader) takes all their slots at
++    // once and shares the first; each takes base + its rank among them. Same slots in a different
++    // order, and the resolve orders by depth, submission and slot as before: the same picture.
++    const bool real = !gl_HelperInvocation;
++    const uvec4 who = subgroupBallot(real);
++    const uint leader = subgroupBallotFindLSB(who);
++    uint base = 0u;
++    if (gl_SubgroupInvocationID == leader)
++        base = atomicAdd(counter.count, subgroupBallotBitCount(who));
++    base = subgroupShuffle(base, leader);
++    if (!real)
++        discard;
++    const uint i = base + subgroupBallotExclusiveBitCount(who);
++#else
++    const uint i = atomicAdd(counter.count, 1u);
++#endif
++    if (i >= push.capacity)
++        discard;  // out of room: this fragment is lost, the rest of the frame is not
++    const uint slot = uint(p.y) * push.width + uint(p.x);
++    const uint prev = atomicExchange(heads[slot], i);
++    // SpidermanDC-nx: the node in one 16-byte store rather than four.
++    nodes_v[i] = uvec4(packUnorm4x8(colour), floatBitsToUint(d),
++                       (uint(push.mode >> 19) & 63u) | (push.poly << 6), prev);
++}
+diff --git a/render/shaders/oit_gather_sg.frag b/render/shaders/oit_gather_sg.frag
+new file mode 100644
+index 0000000..084cd4f
+--- /dev/null
++++ b/render/shaders/oit_gather_sg.frag
+@@ -0,0 +1,8 @@
++// Translucent gather pass, one atomic per subgroup (SpidermanDC-nx; the body is oit_gather.glsl).
++// Used only where the device reports subgroup ballot and shuffle in the fragment stage.
++#version 450
++#extension GL_GOOGLE_include_directive : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#define OIT_SUBGROUP
++#include "oit_gather.glsl"
+diff --git a/render/shaders/oit_resolve.frag b/render/shaders/oit_resolve.frag
+index 414f5a6..0591c16 100644
+--- a/render/shaders/oit_resolve.frag
++++ b/render/shaders/oit_resolve.frag
+@@ -11,6 +11,9 @@ layout(location = 0) out vec4 o_colour;
+ // SA-nx: a specialisation constant, so the renderer can also build a lean resolve that keeps 8
+ // (the port menu's "lean").
+ layout(constant_id = 0) const int kMax = 32;
++// SpidermanDC-nx: pixels with one or two fragments blended straight away. A constant so a run can
++// compare against the general walk (--oit-ab).
++layout(constant_id = 1) const bool kFewDirect = true;
+ 
+ // The hardware's eight blend factors. 2 and 3 are "the other colour": the destination for the
+ // source factor, the source for the destination factor.
+@@ -43,6 +46,42 @@ void main() {
+         o_colour = dst;  // no translucent fragment here: the opaque colour as it is
+         return;
+     }
++    // SpidermanDC-nx: one or two fragments (most pixels) are blended straight from two reads,
++    // in the order the general walk below would pick them, so the picture is the same.
++    const Node a = nodes[head];
++    if (kFewDirect && (a.next == kEnd || nodes[a.next].next == kEnd)) {
++        const uint oa = a.info >> 6;
++        if (a.next != kEnd) {
++            const Node b = nodes[a.next];
++            // Farther first: b first unless a comes before it.
++            if (!before(a.depth, oa, head, b.depth, b.info >> 6, a.next)) {
++                const vec4 sb = unpackUnorm4x8(b.colour);
++                dst = clamp(sb * factor(b.info & 7u, sb, dst, true) +
++                                dst * factor((b.info >> 3) & 7u, sb, dst, false),
++                            0.0, 1.0);
++                const vec4 sa = unpackUnorm4x8(a.colour);
++                o_colour = clamp(sa * factor(a.info & 7u, sa, dst, true) +
++                                     dst * factor((a.info >> 3) & 7u, sa, dst, false),
++                                 0.0, 1.0);
++                return;
++            }
++            const vec4 sa = unpackUnorm4x8(a.colour);
++            dst = clamp(sa * factor(a.info & 7u, sa, dst, true) +
++                            dst * factor((a.info >> 3) & 7u, sa, dst, false),
++                        0.0, 1.0);
++            const vec4 sb = unpackUnorm4x8(b.colour);
++            o_colour = clamp(sb * factor(b.info & 7u, sb, dst, true) +
++                                 dst * factor((b.info >> 3) & 7u, sb, dst, false),
++                             0.0, 1.0);
++            return;
++        }
++        const vec4 sa = unpackUnorm4x8(a.colour);
++        o_colour = clamp(sa * factor(a.info & 7u, sa, dst, true) +
++                             dst * factor((a.info >> 3) & 7u, sa, dst, false),
++                         0.0, 1.0);
++        return;
++    }
++
+     // SA-nx (switch-test12): no per-pixel working array at all. The list is walked again for each
+     // fragment blended, each time picking the farthest fragment not yet blended. Lists are short
+     // (one or two fragments on most pixels), so the extra reads are cheap, and nothing is kept in
+diff --git a/render/src/vk/offscreen.cpp b/render/src/vk/offscreen.cpp
+index b525a52..be718f0 100644
+--- a/render/src/vk/offscreen.cpp
++++ b/render/src/vk/offscreen.cpp
+@@ -409,8 +409,10 @@ bool Offscreen::finish() {
+     }
+     readback_.invalidate();
+     have_pixels_ = true;
++    bool counted_now = false;
+     if (counted_) {
+         counted_ = false;
++        counted_now = true;
+         oit_count_out_.invalidate();
+         std::uint32_t words[4]{};
+         std::memcpy(words, oit_count_out_.mapped(), sizeof words);
+@@ -442,6 +444,13 @@ bool Offscreen::finish() {
+             gpu.opaque_ns += ns(t[0], t[1]);
+             gpu.gather_ns += ns(t[1], t[2]);
+             gpu.resolve_ns += ns(t[2], t[3]);
++            if (counted_now) {
++                OitAb& ab = oit_ab[pending_variant_ & 3];
++                ab.renders += 1;
++                ab.gather_ns += ns(t[1], t[2]);
++                ab.resolve_ns += ns(t[2], t[3]);
++                ab.fragments += last_fragments_;
++            }
+             if (ns(t[2], t[3]) > kSlowResolveNs)
+                 stats.slow_resolves += 1;  // counted for the log; nothing changes because of it
+         }
+@@ -463,8 +472,43 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+     band.right = geometry.left + geometry.width;
+     band.bottom = geometry.top + geometry.height;
+     const auto cut_from = std::chrono::steady_clock::now();
++    pending_variant_ = renderer.oit_variant;
++    const Frame* source = &frame_in;
++    if (letterbox_fill) {
++        // A strip in the opaque list, every vertex on the left or right edge, its lowest at
++        // exactly one line above the bottom and its highest within a quarter of the screen of it.
++        const float bottom = band.bottom, left = band.left, right = band.right;
++        const auto is_bar = [&](const Polygon& p) {
++            if (p.count != 4)
++                return false;
++            float lo = bottom, hi = 0;
++            for (std::uint32_t k = 0; k < 4; ++k) {
++                const Vertex& v = frame_in.vertices[p.first + k];
++                if (v.x != left && v.x != right)
++                    return false;
++                lo = std::min(lo, v.y);
++                hi = std::max(hi, v.y);
++            }
++            return hi == bottom - 1.0f && lo < hi && lo >= bottom - (band.bottom - band.top) / 4;
++        };
++        bool any = false;
++        for (const Polygon& p : frame_in.lists[static_cast<unsigned>(ListType::Opaque)])
++            if (is_bar(p)) {
++                if (!any) {
++                    letterbox_frame_ = frame_in;
++                    any = true;
++                }
++                for (std::uint32_t k = 0; k < 4; ++k)
++                    if (Vertex& v = letterbox_frame_.vertices[p.first + k]; v.y == bottom - 1.0f)
++                        v.y = bottom;
++            }
++        if (any) {
++            ++letterbox_filled;
++            source = &letterbox_frame_;
++        }
++    }
+     const Frame& frame =
+-        guard_band ? clip_to_guard_band(frame_in, band, guard_frame_, &last_cut) : frame_in;
++        guard_band ? clip_to_guard_band(*source, band, guard_frame_, &last_cut) : *source;
+     cut_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - cut_from)
+                                              .count());
+diff --git a/render/src/vk/renderer.cpp b/render/src/vk/renderer.cpp
+index 641efaa..9b7235b 100644
+--- a/render/src/vk/renderer.cpp
++++ b/render/src/vk/renderer.cpp
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <string>
+ #include <vector>
+@@ -14,6 +15,7 @@
+ #include "geometry_frag.h"
+ #include "geometry_vert.h"
+ #include "oit_gather_frag.h"
++#include "oit_gather_sg_frag.h"
+ #include "oit_resolve_frag.h"
+ #include "oit_resolve_vert.h"
+ 
+@@ -206,7 +208,27 @@ bool Renderer::create(Context& ctx, VkRenderPass render_pass) {
+     render_pass_ = render_pass;
+     vs_ = make_module(ctx.device(), geometry_vert, sizeof geometry_vert);
+     fs_ = make_module(ctx.device(), geometry_frag, sizeof geometry_frag);
++    // SpidermanDC-nx: the gather that takes its list slots once per subgroup, where the device
++    // offers subgroup ballot and shuffle to fragment shaders (Vulkan 1.1 makes neither a must).
++    {
++        VkPhysicalDeviceSubgroupProperties sg{};
++        sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
++        VkPhysicalDeviceProperties2 props{};
++        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
++        props.pNext = &sg;
++        vkGetPhysicalDeviceProperties2(ctx.physical_device(), &props);
++        const VkSubgroupFeatureFlags need =
++            VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
++        subgroup_size_ = sg.subgroupSize;
++        subgroup_gather_ = props.properties.apiVersion >= VK_API_VERSION_1_1 &&
++                           (sg.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
++                           (sg.supportedOperations & need) == need && !std::getenv("DREAM_NO_SUBGROUP_OIT");
++    }
+     gather_fs_ = make_module(ctx.device(), oit_gather_frag, sizeof oit_gather_frag);
++    if (subgroup_gather_) {
++        gather_sg_fs_ = make_module(ctx.device(), oit_gather_sg_frag, sizeof oit_gather_sg_frag);
++        subgroup_gather_ = gather_sg_fs_ != VK_NULL_HANDLE;
++    }
+     resolve_vs_ = make_module(ctx.device(), oit_resolve_vert, sizeof oit_resolve_vert);
+     resolve_fs_ = make_module(ctx.device(), oit_resolve_frag, sizeof oit_resolve_frag);
+     if (!vs_ || !fs_ || !gather_fs_ || !resolve_vs_ || !resolve_fs_) {
+@@ -418,8 +440,11 @@ bool Renderer::save_pipelines() {
+ }
+ 
+ void Renderer::warm_oit() {
+-    for (std::uint32_t cull = 0; cull < 4; ++cull)
+-        gather_pipeline(cull);
++    for (std::uint32_t cull = 0; cull < 4; ++cull) {
++        gather_pipeline(cull, true);
++        if (subgroup_gather_)
++            gather_pipeline(cull, false);
++    }
+ }
+ 
+ VkPipeline Renderer::build_pipeline(const PipelineDesc& d) {
+@@ -434,7 +459,16 @@ VkPipeline Renderer::build_pipeline(const PipelineDesc& d) {
+     stages[1].pName = "main";
+     const VkSpecializationMapEntry spec_entry{0, 0, sizeof(std::int32_t)};
+     VkSpecializationInfo spec{};
+-    if (d.fs_constant0) {
++    const VkSpecializationMapEntry spec_entries[2] = {{0, 0, sizeof(std::int32_t)},
++                                                      {1, 4, sizeof(std::int32_t)}};
++    const std::int32_t spec_data[2] = {d.fs_constant0, d.fs_constant1};
++    if (d.fs_constant1 >= 0) {
++        spec.mapEntryCount = 2;
++        spec.pMapEntries = spec_entries;
++        spec.dataSize = sizeof spec_data;
++        spec.pData = spec_data;
++        stages[1].pSpecializationInfo = &spec;
++    } else if (d.fs_constant0) {
+         spec.mapEntryCount = 1;
+         spec.pMapEntries = &spec_entry;
+         spec.dataSize = sizeof d.fs_constant0;
+@@ -540,7 +574,8 @@ VkPipeline Renderer::build_pipeline(const PipelineDesc& d) {
+ // Per-pixel translucency (SA-nx). The gather pipelines differ only in culling: depth is tested in
+ // the shader against the opaque pass's depth, blending happens in the resolve.
+ bool Renderer::prepare_oit(VkRenderPass pass) {
+-    if (pass == oit_pass_ && resolve_pipeline_ && resolve_lean_pipeline_)
++    if (pass == oit_pass_ && resolve_pipeline_ && resolve_lean_pipeline_ && resolve_walk_pipeline_ &&
++        resolve_lean_walk_pipeline_)
+         return true;
+     for (auto& [k, pl] : gather_pipelines_) vkDestroyPipeline(ctx_->device(), pl, nullptr);
+     gather_pipelines_.clear();
+@@ -552,6 +587,11 @@ bool Renderer::prepare_oit(VkRenderPass pass) {
+         vkDestroyPipeline(ctx_->device(), resolve_lean_pipeline_, nullptr);
+         resolve_lean_pipeline_ = VK_NULL_HANDLE;
+     }
++    for (VkPipeline* pl : {&resolve_walk_pipeline_, &resolve_lean_walk_pipeline_})
++        if (*pl) {
++            vkDestroyPipeline(ctx_->device(), *pl, nullptr);
++            *pl = VK_NULL_HANDLE;
++        }
+     oit_pass_ = pass;
+     PipelineDesc d;
+     d.vs = resolve_vs_;
+@@ -563,15 +603,23 @@ bool Renderer::prepare_oit(VkRenderPass pass) {
+     resolve_pipeline_ = build_pipeline(d);
+     d.fs_constant0 = 8;
+     resolve_lean_pipeline_ = build_pipeline(d);
+-    return resolve_pipeline_ != VK_NULL_HANDLE && resolve_lean_pipeline_ != VK_NULL_HANDLE;
++    d.fs_constant0 = 32;
++    d.fs_constant1 = 0;
++    resolve_walk_pipeline_ = build_pipeline(d);
++    d.fs_constant0 = 8;
++    resolve_lean_walk_pipeline_ = build_pipeline(d);
++    return resolve_pipeline_ != VK_NULL_HANDLE && resolve_lean_pipeline_ != VK_NULL_HANDLE &&
++           resolve_walk_pipeline_ != VK_NULL_HANDLE && resolve_lean_walk_pipeline_ != VK_NULL_HANDLE;
+ }
+ 
+-VkPipeline Renderer::gather_pipeline(std::uint32_t cull_mode) {
+-    if (auto it = gather_pipelines_.find(cull_mode); it != gather_pipelines_.end())
++VkPipeline Renderer::gather_pipeline(std::uint32_t cull_mode, bool plain) {
++    plain = plain || !subgroup_gather_;
++    const std::uint32_t key = cull_mode | (plain ? 0u : 0x100u);
++    if (auto it = gather_pipelines_.find(key); it != gather_pipelines_.end())
+         return it->second;
+     PipelineDesc d;
+     d.vs = vs_;
+-    d.fs = gather_fs_;
++    d.fs = plain ? gather_fs_ : gather_sg_fs_;
+     d.cull = cull_flags(cull_mode);
+     d.depth_test = false;
+     d.colour_write = false;
+@@ -579,12 +627,14 @@ VkPipeline Renderer::gather_pipeline(std::uint32_t cull_mode) {
+     d.subpass = 0;
+     VkPipeline pl = build_pipeline(d);
+     if (pl)
+-        gather_pipelines_.emplace(cull_mode, pl);
++        gather_pipelines_.emplace(key, pl);
+     return pl;
+ }
+ 
+ void Renderer::draw_resolve(VkCommandBuffer cmd, bool lean) {
+-    VkPipeline pl = lean ? resolve_lean_pipeline_ : resolve_pipeline_;
++    const bool walk = (oit_variant & 2) != 0;
++    VkPipeline pl = lean ? (walk ? resolve_lean_walk_pipeline_ : resolve_lean_pipeline_)
++                         : (walk ? resolve_walk_pipeline_ : resolve_pipeline_);
+     if (!pl || !oit_set_)
+         return;
+     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl);
+@@ -764,7 +814,7 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
+         key.src_blend = tsp_src_instr(p.tsp) & 7u;
+         key.dst_blend = tsp_dst_instr(p.tsp) & 7u;
+         key.padding = 0;
+-        VkPipeline pipeline = gather ? gather_pipeline(key.cull_mode) : pipeline_for(key);
++        VkPipeline pipeline = gather ? gather_pipeline(key.cull_mode, (oit_variant & 1) != 0) : pipeline_for(key);
+         if (!pipeline)
+             continue;
+         if (pipeline != bound) {
+@@ -857,13 +907,18 @@ void Renderer::destroy() {
+         vkDestroyPipeline(ctx_->device(), resolve_lean_pipeline_, nullptr);
+         resolve_lean_pipeline_ = VK_NULL_HANDLE;
+     }
++    for (VkPipeline* pl : {&resolve_walk_pipeline_, &resolve_lean_walk_pipeline_})
++        if (*pl) {
++            vkDestroyPipeline(ctx_->device(), *pl, nullptr);
++            *pl = VK_NULL_HANDLE;
++        }
+     oit_pass_ = VK_NULL_HANDLE;
+     oit_set_ = VK_NULL_HANDLE;
+     if (oit_set_layout_) {
+         vkDestroyDescriptorSetLayout(ctx_->device(), oit_set_layout_, nullptr);
+         oit_set_layout_ = VK_NULL_HANDLE;
+     }
+-    for (VkShaderModule* m : {&gather_fs_, &resolve_vs_, &resolve_fs_})
++    for (VkShaderModule* m : {&gather_fs_, &gather_sg_fs_, &resolve_vs_, &resolve_fs_})
+         if (*m) {
+             vkDestroyShaderModule(ctx_->device(), *m, nullptr);
+             *m = VK_NULL_HANDLE;
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 5a788a0..32180d6 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -366,6 +366,12 @@ struct Live {
+             error = renderer.error();
+             return false;
+         }
++        if (renderer.subgroup_gather())
++            std::printf("translucency lists: slots taken once per subgroup of %u\n",
++                        renderer.subgroup_size());
++        else
++            std::printf("translucency lists: slots taken one fragment at a time (no fragment "
++                        "subgroup ballot and shuffle, or DREAM_NO_SUBGROUP_OIT)\n");
+         if (!presenter.create(window.context(), window.render_pass())) {
+             error = presenter.error();
+             return false;
+@@ -792,6 +798,24 @@ struct Live {
+                         static_cast<unsigned long long>(st.slow_resolves -
+                                                         perf_stats_last.slow_resolves));
+             off_->stats.depth_max = 0.0f;  // the peaks are per line
++            if (oit_ab_s > 0) {  // SpidermanDC-nx: each variant's totals since start
++                for (int v = 0; v < 4; ++v) {
++                    const auto& ab = off_->oit_ab[v];
++                    if (!ab.renders)
++                        continue;
++                    const double r = static_cast<double>(ab.renders);
++                    const double mf = static_cast<double>(ab.fragments) / 1e6;
++                    std::printf("translucency a/b totals: %s: %llu renders, %.0f fragments per "
++                                "render, gather %.2f ms and resolve %.2f ms per render, %.2f and "
++                                "%.2f ms per million fragments\n",
++                                oit_variant_label(v), static_cast<unsigned long long>(ab.renders),
++                                static_cast<double>(ab.fragments) / r,
++                                static_cast<double>(ab.gather_ns) / 1e6 / r,
++                                static_cast<double>(ab.resolve_ns) / 1e6 / r,
++                                mf > 0 ? static_cast<double>(ab.gather_ns) / 1e6 / mf : 0.0,
++                                mf > 0 ? static_cast<double>(ab.resolve_ns) / 1e6 / mf : 0.0);
++                }
++            }
+             off_->stats.fragments_max = 0;
+             off_->stats.longest_walk = 0;
+         }
+@@ -908,6 +932,18 @@ struct Live {
+                             static_cast<double>(guest_cycles) / 200e6);
+             }
+         }
++        // SpidermanDC-nx: --oit-ab N cycles Renderer::oit_variant every N seconds of game time (new
++        // gather and resolve, old gather, old resolve, both old), logged; each variant's GPU time
++        // is kept apart (Offscreen::oit_ab) and summed on every perf line.
++        if (oit_ab_s > 0) {
++            const int slot = static_cast<int>(static_cast<double>(guest_cycles) / 200e6 / oit_ab_s);
++            const int variant = slot % 4;
++            if (variant != oit_ab_mode_.load()) {
++                oit_ab_mode_.store(variant);
++                std::printf("translucency a/b: %s from %.1f s\n", oit_variant_label(variant),
++                            static_cast<double>(guest_cycles) / 200e6);
++            }
++        }
+         // CT2-nx: CT2_DEPTH_AB=N cycles Renderer::depth_variant (as computed, tie bias, rounded)
+         // every N seconds of game time, logged and on the FPS counter, for the flickering road lines.
+         if (depth_ab_s_ < 0) {
+@@ -1311,7 +1347,13 @@ struct Live {
+         off_->lean_oit = mode == 2;
+         renderer.sort_triangles = mode == 3;
+         renderer.depth_variant = std::max(0, depth_ab_mode_.load());
++        renderer.oit_variant = std::max(0, oit_ab_mode_.load());  // SpidermanDC-nx: --oit-ab
+         off_->guard_band = clip_ab_mode_.load() != 0;  // CT2-nx: on unless the a/b has it off
++        off_->letterbox_fill = letterbox_fill;  // SpidermanDC-nx: --letterbox-fill
++        if (off_->letterbox_filled && !letterbox_logged_) {
++            letterbox_logged_ = true;
++            std::printf("letterbox: the bottom bar drawn down to the last line\n");
++        }
+         const int here = in_game ? 2 : charsel ? 1 : 0;
+         if (here != menu_logged_) {
+             menu_logged_ = here;
+@@ -1836,12 +1878,25 @@ struct Live {
+     int translucency_ab_s_ = -1;     // CT2-nx: CT2_TRANSLUCENCY_AB seconds, 0 off, -1 not read yet
+     std::atomic<int> translucency_ab_mode_{-1};  // CT2-nx: the a/b's mode now (read on the render thread)
+     int depth_ab_s_ = -1;            // CT2-nx: CT2_DEPTH_AB seconds, 0 off, -1 not read yet
+-    std::atomic<int> depth_ab_mode_{-1};  // CT2-nx: Renderer::depth_variant from the a/b
++    std::atomic<int> depth_ab_mode_{-1};
++    int oit_ab_s = 0;                    // SpidermanDC-nx: --oit-ab seconds, 0 off
++    std::atomic<int> oit_ab_mode_{-1};   // SpidermanDC-nx: Renderer::oit_variant from the a/b  // CT2-nx: Renderer::depth_variant from the a/b
+     int capture_every_s_ = -1;       // CT2-nx: CT2_CAPTURE_EVERY seconds, 0 off, -1 not read yet
+     std::uint64_t capture_slot_ = ~0ull;
+     int clip_ab_s_ = -1;             // CT2-nx: CT2_CLIP_AB seconds, 0 off, -1 not read yet
++    bool letterbox_fill = false;     // SpidermanDC-nx: --letterbox-fill (Offscreen::letterbox_fill)
++    bool letterbox_logged_ = false;
+     std::atomic<int> clip_ab_mode_{-1};  // CT2-nx: 1 cut on, 0 off, -1 no a/b (on)
+     bool capture_due_ = false;
++    // SpidermanDC-nx: Renderer::oit_variant for the log (--oit-ab).
++    static const char* oit_variant_label(int v) {
++        switch (v & 3) {
++            case 0: return "subgroup slots, direct resolve (new)";
++            case 1: return "one slot at a time, direct resolve";
++            case 2: return "subgroup slots, walk resolve";
++            default: return "one slot at a time, walk resolve (old)";
++        }
++    }
+     static const char* depth_label(int v) {
+         return v == 1 ? "DEPTH TIE BIAS" : v == 2 ? "DEPTH ROUNDED" : "DEPTH AS IS";
+     }
+@@ -2421,6 +2476,10 @@ void usage(const char* argv0, std::FILE* out) {
+         "  --sofdec-vtable ADDR   play Sofdec movies natively: ADDR is the guest's mwPly function\n"
+         "                         table (slots 5 to 8, 10, 11: destroy, start, stop, status,\n"
+         "                         pause, volume)\n"
++        "  --oit-ab SECONDS       cycle the per-pixel translucency passes (new, old gather, old\n"
++        "                         resolve, both old) every SECONDS of game time, timed apart\n"
++        "  --letterbox-fill       draw a full-width opaque bar that stops one line above the\n"
++        "                         bottom of the frame down to the bottom (a game's letterbox)\n"
+         "  --sofdec-server F:C    with --sofdec-vtable: F is Sofdec's server, called from return\n"
+         "                         address C in the middleware's idle-time server loop. While a\n"
+         "                         movie plays natively, each such call ends with the clock\n"
+@@ -2895,6 +2954,8 @@ int main(int argc, char** argv) {
+     std::string idle_skip;            // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...]
+     std::uint32_t sofdec_vtable = 0;  // SpidermanDC-nx: --sofdec-vtable ADDR (native movies)
+     std::string sofdec_server;        // SpidermanDC-nx: --sofdec-server FUNCTION:CALLER
++    bool letterbox_fill = false;      // SpidermanDC-nx: --letterbox-fill
++    int oit_ab_s = 0;                 // SpidermanDC-nx: --oit-ab SECONDS
+     bool quick_exit = false;          // SA-nx: --quick-exit, no end-of-run report
+     bool ta_tags = false;             // SA-nx Test 2.3: --ta-tags (TaTagDiag)
+     bool render_thread = true;        // SA-nx: --no-render-thread
+@@ -3048,6 +3109,10 @@ int main(int argc, char** argv) {
+             sofdec_vtable = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+         else if (!std::strcmp(argv[i], "--sofdec-server") && i + 1 < argc)
+             sofdec_server = argv[++i];
++        else if (!std::strcmp(argv[i], "--letterbox-fill"))
++            letterbox_fill = true;
++        else if (!std::strcmp(argv[i], "--oit-ab") && i + 1 < argc)
++            oit_ab_s = std::max(0, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--alt-config") && i + 1 < argc)
+             alt_configs.push_back(argv[++i]);
+         else if (!std::strcmp(argv[i], "--charsel-words") && i + 1 < argc)
+@@ -3603,6 +3668,8 @@ int main(int argc, char** argv) {
+         live->screenshot_at = screenshot_at;
+         live->screenshot_every = screenshot_every;
+         live->capture_at = capture_at;
++        live->letterbox_fill = letterbox_fill;
++        live->oit_ab_s = oit_ab_s;
+         // The window names the title being run. The config is the only place that name is written
+         // down for a human, and a config without one still gets a window with a name on it.
+         // SA-nx: the port menu's resolution applies in play from the first render (pick_target),

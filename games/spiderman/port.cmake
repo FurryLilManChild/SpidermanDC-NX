@@ -65,8 +65,15 @@ set(PORT_STICK_SQUARE ON)
 # 0x8C059C3C is not 1 calls 0x0C03CF90, and that calls each (function, argument) pair of the table
 # at 0x8C37FA9C with jsr @r2 at 0x0C03CFAC (return 0x0C03CFB0). Sofdec's server 0x8C02ABEC is one
 # of them (it times itself with 0x8C047206 and divides through 0x0C19D9F8, the other hot spot).
+# The cutscene letterbox (PC run movie5, capture-000): the game's own bars are y 0 to 60 and 419 to
+# 479 of 480, so the last line shows the scene (hidden by a TV's edge on the Dreamcast). The owner
+# chose to cover it (2026-12-21).
 set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E
-    --sofdec-vtable 0x8C059338 --sofdec-server 0x8C02ABEC:0x0C03CFB0)
+    --sofdec-vtable 0x8C059338 --sofdec-server 0x8C02ABEC:0x0C03CFB0 --letterbox-fill
+    # switch-test5 only: the per-pixel translucency passes, new and old, in turn every 10 s of
+    # game time, each timed apart (patch 0056). Every variant draws the same picture. Comes out
+    # once the Switch numbers are read.
+    --oit-ab 10)
 
 # Translated units at -O2 -fno-strict-aliasing (ON). Measure it: CTDC-nx gained about 15%,
 # SA-nx nothing.
