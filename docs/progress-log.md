@@ -4,6 +4,27 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-21 (evening): switch-test2 read
+
+- **Build**: the profile's module range 0xdf2248000..0xdf7a88000 (92.5 MB) matches switch-test2;
+  the launcher line carries the idle-skip argument and `logs/` report path, and the logs arrived in
+  the new `logs` folder. Clocks stock for every reading ("clock: CPU 1020 MHz, GPU 307 MHz,
+  memory 1331 MHz"); 241 profile samples read "CPU 0 MHz" before the first clock line.
+- **Play holds 30 at stock.** 13 readings in a row (5 s each, 65 s of play): 29.5 to 30.2
+  renders/s, speed 1.00x, the game thread 47 to 73% busy, idle skip taking 49 to 50% of guest
+  time ("idle: 4475 waits skipped, 2495 ms of guest time (50%)"). switch-test1 in play: 0.84 to
+  0.95x at 95% busy. The GPU 3.7 to 6.5 ms a render (accurate translucency), not a limit.
+- Below full speed outside movies, 5 readings, all transitions: 0.85x and 0.58x at start, 0.87x
+  and 0.41x (the latter with 5 movie frames), 0.90x with the game thread only 55% busy (a wait,
+  not CPU). The profile's slow-and-not-movie samples are 6,892 of 65,129.
+- Three readings at 1.00x with 15.7 to 26.6 renders/s and the game thread 33 to 52% busy: the
+  game drew fewer pictures by its own choice (not a slowdown); the scene is not known from the log.
+- **What the log cannot show**: the readings are 5 s averages. A single late frame inside one
+  would barely move "30.0 renders/s". No per-frame timing is logged yet.
+- **Movies unchanged**: 0.28 to 0.32x, game thread 98 to 99% busy, idle skip 0% (the decoder
+  never waits). pc_movie: 78.7% guest code, top pages 0x0C02C000 to 0x0C037000 (the MPEG-1
+  decoder).
+
 ## 2026-12-21 (later): switch-test1 read, idle skip, logs folder (switch-test2)
 
 - **switch-test1, the owner's run** (`switchlogs`, stock clocks the whole run: "clock: CPU 1020
