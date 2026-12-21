@@ -31,6 +31,9 @@ entry = 0x8C010000           # the first instruction
 [functions]
 # Call targets the PC run boot1 (2026-12-20, 120 guest s, no presses, black screen) reached
 # untranslated: 65 targets, 120,315 calls, from its suggested.toml. 0x0C05B6F0 alone was 103,552.
+# Then ingame2 (2026-12-21, 165 guest s, New Game into the first level): 22 targets, 62,491
+# calls (0x0C18AB60 56,206). Its two suggested relocations (0x0C054A08 copied to 0x8C00EBBC and
+# 0x8C00F154) are left out: nothing called them, and low-RAM stubs broke CTDC-nx's boot.
 extra = [0x0C04A59A,  # boot1: 1 call
          0x0C04A5A4,  # boot1: 1 call
          0x0C05B6F0,  # boot1: 103,552 calls
@@ -95,7 +98,29 @@ extra = [0x0C04A59A,  # boot1: 1 call
          0x0C15D580,  # boot1: 1 call
          0x0C16CD8C,  # boot1: 1,350 calls
          0x0C1725E0,  # boot1: 1 call
-         0x0C18AB32]  # boot1: 7,950 calls
+         0x0C18AB32,  # boot1: 7,950 calls
+         0x0C089920,  # ingame2: 10 calls
+         0x0C089940,  # ingame2: 10 calls
+         0x0C0899E0,  # ingame2: 94 calls
+         0x0C089A20,  # ingame2: 1 call
+         0x0C089FE0,  # ingame2: 3,900 calls
+         0x0C08A100,  # ingame2: 5 calls
+         0x0C08A1E0,  # ingame2: 38 calls
+         0x0C08A260,  # ingame2: 37 calls
+         0x0C08A2CC,  # ingame2: 1 call
+         0x0C08A2E0,  # ingame2: 1 call
+         0x0C0903C0,  # ingame2: 29 calls
+         0x0C090566,  # ingame2: 2 calls
+         0x0C090840,  # ingame2: 10 calls
+         0x0C090EA0,  # ingame2: 2 calls
+         0x0C091E00,  # ingame2: 12 calls
+         0x0C091FC0,  # ingame2: 33 calls
+         0x0C0923A0,  # ingame2: 34 calls
+         0x0C0AAC60,  # ingame2: 116 calls
+         0x0C0AAFF8,  # ingame2: 1 call
+         0x0C0D3C5A,  # ingame2: 1 call
+         0x0C18AA20,  # ingame2: 1,948 calls
+         0x0C18AB60]  # ingame2: 56,206 calls
 
 # Exception and interrupt stubs the startup copies below the program. VBR = 0x8C000000, as in
 # Crazy Taxi 2 and Zombie Revenge. Evidence (2026-12-20): the three stubs are byte for byte Crazy

@@ -74,7 +74,8 @@ $Toolchain = (Join-Path $Root 'switch\cmake\switch-windows.cmake').Replace('\', 
 $rc = Invoke-Logged $Cmake @('-S', $Root, '-B', $SwitchDir, '-G', 'Ninja', "-DCMAKE_MAKE_PROGRAM=$Ninja",
     "-DCMAKE_TOOLCHAIN_FILE=$Toolchain", '-DCMAKE_BUILD_TYPE=Release',
     '-DDREAM_DEV_INTERPRETER=ON', '-DDREAM_BUILD_TESTS=OFF', '-DDREAM_WERROR=OFF',
-    "-DDREAM_TRANSLATE_PARTS=$parts", "-DDREAMBASE_RELEASE=$(if ($Release) { 'ON' } else { 'OFF' })",
+    "-DDREAM_TRANSLATE_PARTS=$parts", "-DDREAM_TRANSLATE_EXTRA_FLAGS=$PortTranslateFlags",  # PORT_TRANSLATE_FLAGS
+    "-DDREAMBASE_RELEASE=$(if ($Release) { 'ON' } else { 'OFF' })",
     "-DDREAMBASE_GAME=$GameId", "-DDREAMBASE_FRAMEPROBE=$(if ($Probe) { 'ON' } else { 'OFF' })",
     "-DDREAM_HOST_TRANSLATE=$Translate", "-DNVK_SDK=$($Nvk.Replace('\', '/'))") 'build_switch_configure' '^--'
 if ($rc -ne 0) { throw "Configuring the Switch build failed (exit $rc). Logs are in out\logs; tell Claude." }
@@ -82,7 +83,7 @@ if ($rc -ne 0) { throw "Configuring the Switch build failed (exit $rc). Logs are
 $cache = Get-Content (Join-Path $SwitchDir 'CMakeCache.txt')
 if ($cache -match '^DREAM_GLSLC:FILEPATH=.*NOTFOUND') { throw 'No glslc: the renderer would be left out. Install the Vulkan SDK (setup_pc.ps1).' }
 if (-not ($cache -match '^DREAM_RENDERER:BOOL=ON')) { throw 'The renderer is off. Tell Claude.' }
-Write-Log 'build_switch.log' "release $Release, probe $Probe, parts $parts"
+Write-Log 'build_switch.log' "release $Release, probe $Probe, parts $parts, translator flags '$PortTranslateFlags'"
 
 # 4. Build. The first build compiles all the game code for the Switch (about as long as the PC's).
 if ($Jobs -le 0) { $Jobs = Get-BuildJobs }

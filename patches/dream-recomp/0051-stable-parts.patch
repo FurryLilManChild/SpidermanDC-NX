@@ -25,7 +25,7 @@ index 384f66a..e97ace9 100644
  
  // A run of bytes inside a function that discovery never decoded. Often a literal pool, sometimes
 diff --git a/translator/src/emit/emit.cpp b/translator/src/emit/emit.cpp
-index 37315d3..4202106 100644
+index 37315d3..86856f4 100644
 --- a/translator/src/emit/emit.cpp
 +++ b/translator/src/emit/emit.cpp
 @@ -9,6 +9,8 @@
@@ -79,21 +79,26 @@ index 37315d3..4202106 100644
                  }
              }
              auto pick = [&](unsigned pr) {
-@@ -2201,6 +2217,82 @@ EmitResult emit_unit(const Image& image, const std::vector<FunctionSpec>& functi
+@@ -2201,6 +2217,113 @@ EmitResult emit_unit(const Image& image, const std::vector<FunctionSpec>& functi
      src << clone_decls << "\n";
      if (options.parts <= 1) {
          for (const auto& b : bodies) src << b << "\n";
 +    } else if (options.stable_parts) {
 +        // DreamBase-NX (SpidermanDC-nx): a split that stays put when the function list changes.
 +        // Bodies go in address order and a part ends after a body when the part holds at least
-+        // half the target size and that body's entry hashes to a cut (one in 64), or when it
-+        // reaches one and a half times the target. Each cut depends only on the bodies since the
-+        // previous one, so a new seed changes its own part (and at most the next few, until the
-+        // next hash cut) instead of moving every boundary: content-defined chunking. Each part
++        // half the target size and that body's entry hashes to a cut, or when it reaches one and
++        // a half times the target. A body's chance of being a cut grows with its size (on
++        // average one cut per quarter of the target in bytes), so cuts are nearly always hash
++        // cuts: each depends only on that body, and after a change the split falls back in step
++        // at the next one (content-defined chunking). A fixed one-in-N chance made most cuts
++        // size cuts at 1 MB parts, and one seed round then moved every cut after it. Each part
 +        // declares only the functions its bodies name; part 0 keeps every declaration and the
-+        // table and no bodies. Parts beyond the last cut stay empty (the build's unit list is
-+        // fixed); if the cuts outrun the parts, the last part takes the rest. The bodies are the
-+        // same text as with the balanced split; only where they go differs.
++        // table and no bodies. A chunk's file is picked by a hash of its first body's entry (the
++        // next free file on a collision), not by its place in the list: numbered in order, one
++        // chunk more early on moved every later chunk to the next file. Files no chunk takes stay
++        // empty (the build's unit list is fixed); if the chunks outnumber the files, the rest go
++        // into the file their hash names. The bodies are the same text as with the balanced
++        // split; only where they go differs.
 +        std::unordered_map<std::string_view, std::size_t> decl_index;
 +        for (std::size_t i = 0; i < decl_names.size(); ++i)
 +            decl_index.emplace(decl_names[i], i);
@@ -103,27 +108,53 @@ index 37315d3..4202106 100644
 +        for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
 +        std::stable_sort(order.begin(), order.end(),
 +                         [&](std::size_t x, std::size_t y) { return specs[x].entry < specs[y].entry; });
-+        auto cut_hash = [](std::uint32_t e) {
++        auto cut_hash = [&](std::uint32_t e, std::size_t size) {
 +            std::uint64_t z = e + 0x9E3779B97F4A7C15ull;
 +            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
 +            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-+            return (z ^ (z >> 31)) % 64 == 0;
++            z ^= z >> 31;
++            // Cut when z / 2^64 < 4 * size / target, in 64-bit integers (the same on every
++            // compiler and host).
++            const std::uint64_t quarters = static_cast<std::uint64_t>(size) * 4u;
++            if (quarters >= target)
++                return true;
++            return z < (~std::uint64_t{0} / target) * quarters;
 +        };
-+        std::vector<std::vector<std::size_t>> owned(nb);
-+        unsigned k = 0;
++        std::vector<std::vector<std::size_t>> chunks(1);
 +        std::size_t used = 0;
 +        for (std::size_t i : order) {
-+            owned[k].push_back(i);
++            chunks.back().push_back(i);
 +            used += bodies[i].size() + 1;
-+            const bool cut = (used >= target / 2 && cut_hash(specs[i].entry)) || used >= target + target / 2;
-+            if (cut && k + 1 < nb) {
-+                ++k;
++            const bool cut = (used >= target / 2 && cut_hash(specs[i].entry, bodies[i].size())) ||
++                             used >= target + target / 2;
++            if (cut) {
++                chunks.emplace_back();
 +                used = 0;
 +            }
 +        }
-+        if (k + 1 == nb && used >= target + target / 2)
-+            result.warnings.push_back("stable parts: the last part holds " + std::to_string(used) +
-+                                      " bytes; raise --parts");
++        if (chunks.back().empty())
++            chunks.pop_back();
++        auto slot_hash = [](std::uint32_t e) {
++            std::uint64_t z = (static_cast<std::uint64_t>(e) << 1) + 0x632BE59BD9B4E019ull;
++            z = (z ^ (z >> 33)) * 0xFF51AFD7ED558CCDull;
++            z = (z ^ (z >> 33)) * 0xC4CEB9FE1A85EC53ull;
++            return z ^ (z >> 33);
++        };
++        std::vector<std::vector<std::size_t>> owned(nb);
++        std::size_t crowded = 0;
++        for (const auto& ch : chunks) {
++            const std::size_t home = static_cast<std::size_t>(slot_hash(specs[ch.front()].entry) % nb);
++            std::size_t at = home;
++            while (!owned[at].empty() && (at = (at + 1) % nb) != home) {
++            }
++            if (!owned[at].empty())
++                ++crowded;  // every file taken: share the home file
++            auto& dst = owned[owned[at].empty() ? at : home];
++            dst.insert(dst.end(), ch.begin(), ch.end());
++        }
++        if (crowded)
++            result.warnings.push_back("stable parts: " + std::to_string(chunks.size()) +
++                                      " chunks for " + std::to_string(nb) + " files; raise --parts");
 +        auto is_ident = [](char ch, bool first) {
 +            return ch == '_' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
 +                   (!first && ch >= '0' && ch <= '9');
@@ -197,10 +228,10 @@ index 50dad1b..9a9f89f 100644
  add_test(NAME translator.unit COMMAND dream_translator_tests)
 diff --git a/translator/tests/test_parts.cpp b/translator/tests/test_parts.cpp
 new file mode 100644
-index 0000000..a715e63
+index 0000000..2e21bd2
 --- /dev/null
 +++ b/translator/tests/test_parts.cpp
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,150 @@
 +// DreamBase-NX (SpidermanDC-nx): the stable split (EmitOptions::stable_parts) against the
 +// balanced one, on tests/sh4/cprogs/c1_idioms.bin (21 functions, compiled C), with a small
 +// target size so its bodies spread over several parts.
@@ -329,31 +360,25 @@ index 0000000..a715e63
 +    CHECK(used >= 2);
 +}
 +
-+TEST_CASE("stable parts: dropping one function changes one run of parts, from its own") {
++TEST_CASE("stable parts: dropping one function changes only a few parts") {
 +    const auto full = c1_functions(), less = c1_functions("str_len");
 +    REQUIRE(less.size() + 1 == full.size());
 +    for (bool stable : {true, false}) {
-+        const auto a = emit(full, 5, stable), b = emit(less, 5, stable);
++        const auto a = emit(full, 9, stable), b = emit(less, 9, stable);
 +        REQUIRE(a.extra_sources.size() == b.extra_sources.size());
-+        std::vector<bool> changed, names;
++        int changed = 0, used = 0;
 +        for (std::size_t k = 0; k < a.extra_sources.size(); ++k) {
-+            changed.push_back(a.extra_sources[k] != b.extra_sources[k]);
-+            names.push_back(a.extra_sources[k].find("str_len") != std::string::npos);
++            changed += a.extra_sources[k] != b.extra_sources[k] ? 1 : 0;
++            used += definitions({a.extra_sources[k]}).empty() ? 0 : 1;
 +        }
-+        const auto same = std::count(changed.begin(), changed.end(), false);
-+        if (!stable) {
-+            CHECK(same == 0);  // the balanced split rewrites every part: what this patch fixes
-+            continue;
++        if (stable) {
++            // The chunk that held str_len (its file, and the file it moves to if its first
++            // function was str_len) and at most the next chunk until the cuts fall in step.
++            CHECK(used >= 3);
++            CHECK(changed <= 4);
++            CHECK(changed < used);
++        } else {
++            CHECK(changed == static_cast<int>(a.extra_sources.size()));  // what this patch fixes
 +        }
-+        CHECK(same >= 1);
-+        // Content-defined cuts: the parts before the one that held str_len are untouched, and
-+        // the changed parts form one run from it (the cuts fall back in step after the run).
-+        std::size_t first = 0;
-+        while (first < names.size() && !names[first]) ++first;
-+        REQUIRE(first < names.size());
-+        for (std::size_t k = 0; k < first; ++k) CHECK_MESSAGE(!changed[k], "part " << k + 1);
-+        std::size_t k = first;
-+        while (k < changed.size() && changed[k]) ++k;
-+        for (; k < changed.size(); ++k) CHECK_MESSAGE(!changed[k], "part " << k + 1 << " after the run");
 +    }
 +}

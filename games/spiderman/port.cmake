@@ -33,6 +33,7 @@ set(PORT_PACING_CHOICE OFF)
 #        in play. Offer it when per-pixel sorting visibly matters (SA-nx: Sonic's eyes).
 # Spider-Man: the row always, accurate per pixel the starting mode (the owner, 2026-12-20).
 set(PORT_TRANSLUCENCY_ROW ON)
+set(PORT_TRANSLUCENCY_DEFAULT 0)
 
 # The stick for a player with no bindings file yet (both change in CONTROLS and are saved there).
 # The dead zone is radial, one circle for both axes (patch 0045, SA-nx test2.2), in percent.
@@ -54,11 +55,11 @@ set(PORT_LAUNCH_ARGS --whole-game)
 # SA-nx nothing.
 set(PORT_O2_UNITS ON)
 
-# How the generated C++ is split. SpidermanDC-nx, 2026-12-21: the stable split (patch 0051), parts
-# of about 1 MB (0.3 to 2.3 MB, median 1.3; 122 used of 191) as in the owner's Xbox 360 ports
-# (TFU-nx: 227 units of about 1 MB). The old 40 balanced parts of 4.8 MB needed up to 4.3 GB each
-# under MSVC and stopped a build; dropping one seed rewrote 40 of 44 units, now 2 of 196. Parts
-# past the last cut stay empty, so the count leaves room for seeds. Same on both builds.
-set(PORT_TRANSLATE_FLAGS --stable-parts --part-bytes 1048576)
-set(PORT_PARTS_SWITCH 192)
-set(PORT_PARTS_PC 192)
+# How the generated C++ is split. SpidermanDC-nx, 2026-12-21: the stable split (patch 0051) at a
+# 1.5 MB target: 134 chunks of median 1.0 MB (largest 2.4 MB) in 255 files, each file picked by
+# a hash of its chunk's first function, so free files are left for seeds. The old 40 balanced parts
+# of 4.8 MB needed up to 4.3 GB each under MSVC and stopped a build. The ingame2 seed round (22
+# seeds) rewrites 29 of 256 units, against 40 of 44 balanced ones. Same on both builds.
+set(PORT_TRANSLATE_FLAGS --stable-parts --part-bytes 1572864)
+set(PORT_PARTS_SWITCH 256)
+set(PORT_PARTS_PC 256)

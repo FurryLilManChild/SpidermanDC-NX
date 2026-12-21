@@ -4,6 +4,48 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-21: picture, in game, accurate translucency, first Switch build
+
+- **boot2** (the 65 seeds, 120 s, no presses): untranslated calls 120,315 to 5,930, game thread
+  median 46% to 16%, still all black. Its log: 3,940 renders, 6.2 M TA chunks, 0 textures decoded,
+  frames with the background plane only.
+- **cap1** (`CT2_CAPTURE_EVERY=30`): each capture's TA stream was 128 bytes, the background quad.
+  Registers: TA_ISP_BASE alternating 0x000000 and 0x400000, which looked like a double-buffered
+  TA; a fix for that (render the list written at PARAM_BASE) drew nothing new: **boot3**, "0
+  renders from a held TA buffer". Taken out again.
+- **tatrace1** (`DREAM_TA_TRACE=400`, a development trace added for this): every frame is list
+  init, list init, 456 words, **TA_LIST_CONT**, 16 words, TA_LIST_CONT, 32 words, render. The
+  game draws in three passes, and the runtime cleared the stream on TA_LIST_CONT, so only the last
+  pass (the background quad) reached the renderer. Patch 0052: TA_LIST_CONT keeps the earlier
+  passes and only lets the lists open again (`Ta::continue_lists`); a test in `test_pvr.cpp`
+  (runtime tests 90 of 90).
+- **boot4**: "textures 1727 decoded", "7880 list continues"; screenshots show the Neversoft and
+  Treyarch logos, the loading screen, the title ("PRESS START BUTTON") and the attract demo.
+  **menu1/menu2**: CRI Sofdec and ADX logos, the Activision, Neversoft and Treyarch movies, the
+  legal screen, the title from about 57 s; Start at frame 3800, then A: main menu, New Game,
+  difficulty (Normal), the comic intro and the opening cutscene (Science Expo).
+- **ingame1/ingame2**: Start at frame 7200 skips the cutscene into the first level (the rooftops);
+  forward, left and A at frames 7700 to 9500: Spider-Man runs (screenshot-078, frame 9360), the
+  HUD (health, 07 web cartridges), the compass and "FOLLOW THE SPIDEY COMPASS"; idle once the
+  input stops (screenshot-080). **In game, under control.** Inputs recorded as
+  `out\inputs\newgame_walk.txt` (replayed by ingame3).
+- Translucency ran per triangle (the menu default 3); the owner chose accurate. Patch 0052 also adds
+  `PORT_TRANSLUCENCY_DEFAULT` (3 unless a port sets it; Spider-Man 0). **ingame3** log:
+  "translucency: accurate (32 layers)".
+- Seed round 2: ingame2's 22 seeds (62,491 untranslated calls; its two low-RAM relocations left
+  out). **ingame3** (replay, 165 s): untranslated calls 403, speed median 1.00x, game thread
+  median 19%, 0 unmapped, 0 error lines.
+- The stable split, second and third tries (patch 0051 recut): at 1 MB parts most cuts were size
+  cuts and the seed round rewrote 88 units; with a cut chance that grows with each body's size,
+  142 of 192, because chunks went into files in order. Now each chunk's file is picked by a hash
+  of its first function: the same seed round rewrites 29 of 256 units (the seeds changed 3.3 MB
+  of 154 MB of bodies, 286 added, 156 removed, 35 changed, all in 0x0C080000 to 0x0C0B0000).
+  1.5 MB target, 256 parts: 134 chunks, median 1.0 MB, largest 2.4 MB. Full PC build 10 min, peak
+  974 MB per compiler.
+- Visuals checked on stills of the title, menus, movies, cutscene and the first level (shadows,
+  fog, translucent spotlights, HUD, letterbox): no major problem seen; no reference footage from
+  the original to compare against yet.
+
 ## 2026-12-20 to 21: first PC boot, build memory, stable split, clang-cl
 
 - Run **boot1** (`run_pc.ps1 -Name boot1 -Seconds 120`, no presses): exit 0 at the time limit,

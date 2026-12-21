@@ -1,0 +1,175 @@
+diff --git a/render/include/dream/render/port_identity.h b/render/include/dream/render/port_identity.h
+index dec9b15..e97a135 100644
+--- a/render/include/dream/render/port_identity.h
++++ b/render/include/dream/render/port_identity.h
+@@ -41,6 +41,10 @@
+ #ifndef DREAM_PORT_TRANSLUCENCY_ROW
+ #define DREAM_PORT_TRANSLUCENCY_ROW 0
+ #endif
++// DreamBase-NX (SpidermanDC-nx): the row's mode on a fresh install (3 per triangle as before).
++#ifndef DREAM_PORT_TRANSLUCENCY_DEFAULT
++#define DREAM_PORT_TRANSLUCENCY_DEFAULT 3
++#endif
+ // The stick's defaults for a player with no bindings file yet (SA-nx 0.6.0 chose 0 and square).
+ // Dead zone in percent of the stick's travel, radial (SA-nx test2.2).
+ #ifndef DREAM_PORT_STICK_DEADZONE
+diff --git a/render/include/dream/render/port_menu.h b/render/include/dream/render/port_menu.h
+index 1c93c7f..c6062e4 100644
+--- a/render/include/dream/render/port_menu.h
++++ b/render/include/dream/render/port_menu.h
+@@ -36,7 +36,7 @@ struct PortOptions {
+     // sorted per strip, cheapest, and can draw overlapping translucency in the wrong order
+     // (Sonic's eyes, before the per-pixel sort). 2 (the nearest 8 layers kept) is no longer
+     // offered; an options file that names it gets accurate.
+-    int translucency = 3;
++    int translucency = DREAM_PORT_TRANSLUCENCY_DEFAULT;  // port.cmake PORT_TRANSLUCENCY_DEFAULT
+     // The resolution the game's 3D is drawn at in play, in percent of the console's 640x480: 100,
+     // 150 or 200. The title, the menus and character select always draw at 100 (the launcher
+     // tells them apart). Takes effect at once.
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index da8b0c0..1a0867e 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -2017,10 +2017,11 @@ std::string report_text(dream::System& sys, dream::hle::Bios& bios, const dream:
+     s += buf;
+     std::snprintf(
+         buf, sizeof buf,
+-        "PVR: %llu TA chunks, %llu list inits, %llu renders (%llu done), %llu frame swaps, "
+-        "%llu texture words, %llu yuv words\n",
++        "PVR: %llu TA chunks, %llu list inits, %llu list continues, %llu renders (%llu done), "
++        "%llu frame swaps, %llu texture words, %llu yuv words\n",
+         static_cast<unsigned long long>(pvr.ta.chunks),
+         static_cast<unsigned long long>(pvr.list_inits),
++        static_cast<unsigned long long>(pvr.list_conts),
+         static_cast<unsigned long long>(pvr.renders),
+         static_cast<unsigned long long>(pvr.renders_done),
+         static_cast<unsigned long long>(pvr.frame_swaps),
+diff --git a/runtime/include/dream/runtime/pvr/core.h b/runtime/include/dream/runtime/pvr/core.h
+index ee95aba..9072b27 100644
+--- a/runtime/include/dream/runtime/pvr/core.h
++++ b/runtime/include/dream/runtime/pvr/core.h
+@@ -40,6 +40,10 @@ struct ListStats {
+ class Ta {
+ public:
+     void reset() noexcept;
++    // DreamBase-NX (SpidermanDC-nx): TA_LIST_CONT starts the next pass of a multi-pass frame.
++    // The lists may open again, but the words of the earlier passes stay: the render draws every
++    // pass (Spider-Man sends its scene, then two more passes, the last the background quad).
++    void continue_lists() noexcept;
+     void feed(const std::uint32_t words[8]);
+     std::function<void(unsigned list)> on_list_end;
+ 
+@@ -105,6 +109,8 @@ public:
+     // Counters
+     std::uint64_t renders = 0, renders_done = 0, frame_swaps = 0, yuv_words = 0, texture_words = 0,
+                   list_inits = 0;
++    // DreamBase-NX (SpidermanDC-nx): TA_LIST_CONT writes (multi-pass frames).
++    std::uint64_t list_conts = 0;
+     // Render time model: fixed cost plus per parameter word.
+     std::uint64_t render_base_cycles = 200'000, render_cycles_per_word = 4;
+ 
+diff --git a/runtime/src/pvr/core.cpp b/runtime/src/pvr/core.cpp
+index 49294bb..6f5852b 100644
+--- a/runtime/src/pvr/core.cpp
++++ b/runtime/src/pvr/core.cpp
+@@ -1,9 +1,23 @@
+ #include "dream/runtime/pvr/core.h"
+ 
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace dream::pvr {
+ 
++namespace {
++// DREAM_TA_TRACE=N: the first N list inits, list continues and renders on stderr, with the TA
++// and render buffer addresses and the words collected (development only).
++int ta_trace_left() {
++    static int left = [] {
++        const char* e = std::getenv("DREAM_TA_TRACE");
++        return e ? std::atoi(e) : 0;
++    }();
++    return left > 0 ? left-- : 0;
++}
++}  // namespace
++
+ // ---- Ta ----------------------------------------------------------------------------------------
+ 
+ namespace {
+@@ -51,6 +65,12 @@ void Ta::reset() noexcept {
+     stream.clear();
+ }
+ 
++void Ta::continue_lists() noexcept {
++    state_ = kNs;
++    current_list = 7;
++    pending_v64_ = false;
++}
++
+ void Ta::feed(const std::uint32_t words[8]) {
+     ++chunks;
+     stream.insert(stream.end(), words, words + 8);
+@@ -178,6 +198,9 @@ void Core::reset() {
+ 
+ void Core::start_render() {
+     ++renders;
++    if (ta_trace_left())
++        std::fprintf(stderr, "ta-trace: render PARAM_BASE %06x REGION_BASE %06x, stream %zu words\n",
++                     regs_[kParamBase >> 2], regs_[kRegionBase >> 2], ta.stream.size());
+     const std::size_t words = ta.stream.size();  // CT2-nx: on_render may take the stream
+     if (on_render)
+         on_render(ta.stream);
+@@ -342,13 +365,19 @@ void Core::write(std::uint32_t addr, std::uint32_t value, unsigned size) {
+         case kTaListInit:
+             if (value >> 31) {
+                 ++list_inits;
++                if (ta_trace_left())
++                    std::fprintf(stderr, "ta-trace: list init TA_ISP_BASE %06x TA_OL_BASE %06x, stream %zu words\n",
++                                 regs_[kTaIspBase >> 2], regs_[kTaOlBase >> 2], ta.stream.size());
+                 ta.reset();
+                 regs_[kTaNextOpb >> 2] = regs_[kTaNextOpbInit >> 2];
+                 regs_[kTaItpCurrent >> 2] = regs_[kTaIspBase >> 2];
+             }
+             return;
+         case kTaListCont:
+-            ta.reset();
++            if (ta_trace_left())
++                std::fprintf(stderr, "ta-trace: list cont, stream %zu words\n", ta.stream.size());
++            ++list_conts;
++            ta.continue_lists();
+             return;
+         case kSoftReset:
+             regs_[off >> 2] = value;
+diff --git a/runtime/tests/test_pvr.cpp b/runtime/tests/test_pvr.cpp
+index 559dab5..12660fa 100644
+--- a/runtime/tests/test_pvr.cpp
++++ b/runtime/tests/test_pvr.cpp
+@@ -206,3 +206,28 @@ TEST_CASE("pvr: the translucent header hook sees translucent polygons and sprite
+     REQUIRE(rams.size() == 1);
+     CHECK((rams[0] & 0x1FFFFFFFu) == 0x0C000040u);
+ }
++
++TEST_CASE("pvr: TA_LIST_CONT keeps the earlier passes for the render") {
++    // DreamBase-NX (SpidermanDC-nx): a multi-pass frame (scene, then more passes) renders whole.
++    Rig r;
++    auto& m = r.sys.memory;
++    std::vector<std::uint32_t> drawn;
++    r.core.on_render = [&](std::vector<std::uint32_t>& s) { drawn = s; };
++    auto opaque_list = [&](int vertices) {
++        r.chunk(Rig::pcw(pvr::kPolygonOrModVol, pvr::kOpaque, 0x02));
++        for (int i = 0; i < vertices; ++i) r.chunk(Rig::pcw(pvr::kVertex, 0, 0, i + 1 == vertices));
++        r.chunk(Rig::pcw(pvr::kEndOfList, pvr::kOpaque));
++    };
++    r.list_init();
++    opaque_list(3);                        // pass 1: 5 chunks
++    m.write32(0xA05F8160u, 0x80000000u);  // TA_LIST_CONT
++    opaque_list(1);                        // pass 2: the opaque list opens again, 3 chunks
++    CHECK(r.core.ta.lists[pvr::kOpaque].polygons == 2);
++    CHECK(r.sys.holly.raised(holly::Irq::OpaqueDone));
++    m.write32(0xA05F8014u, 1u);           // STARTRENDER
++    CHECK(drawn.size() == 8 * 8);
++    CHECK(r.core.list_conts == 1);
++    // A list init still starts the next frame empty.
++    r.list_init();
++    CHECK(r.core.ta.stream.empty());
++}
