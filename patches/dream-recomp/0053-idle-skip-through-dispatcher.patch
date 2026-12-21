@@ -1,0 +1,242 @@
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 1a0867e..524ee84 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -2392,7 +2392,8 @@ void usage(const char* argv0, std::FILE* out) {
+         "  --whole-game           every screen counts as play: the menu's resolution and\n"
+         "                         translucency apply on menus too (games without SA's modules)\n"
+         "  --idle-skip F:C[,C..]  F is an empty guest function a wait loop calls; called from\n"
+-        "                         return address C, jump the clock to the next event\n"
++        "                         return address C, jump the clock to the next event. C may be\n"
++        "                         PR@OFF=S: also the word at R15+OFF must be S (through a dispatcher)\n"
+         "  --aica-thread          run the sound processor on its own thread (default on the Switch;\n"
+         "                         --no-aica-thread keeps it on the game thread)\n"
+         "  --present-mode M       vsync (default), mailbox or immediate. The default paces the\n"
+@@ -3801,18 +3802,14 @@ int main(int argc, char** argv) {
+             (void)entry;
+             // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...] (idle_skip.h).
+             if (!idle_skip.empty()) {
+-                std::vector<std::uint32_t> callers;
++                std::vector<dream::sh4::IdleCaller> callers;
+                 std::uint32_t function = 0;
+                 std::string error;
+                 const auto colon = idle_skip.find(':');
+                 if (colon != std::string::npos) {
+                     function = static_cast<std::uint32_t>(std::strtoul(idle_skip.c_str(), nullptr, 0));
+-                    for (std::size_t at = colon + 1; at < idle_skip.size();) {
+-                        const auto comma = idle_skip.find(',', at);
+-                        callers.push_back(static_cast<std::uint32_t>(
+-                            std::strtoul(idle_skip.substr(at, comma - at).c_str(), nullptr, 0)));
+-                        at = comma == std::string::npos ? idle_skip.size() : comma + 1;
+-                    }
++                    if (!dream::sh4::parse_idle_callers(idle_skip.substr(colon + 1), callers))
++                        callers.clear();
+                 }
+                 if (function && !callers.empty() &&
+                     dream::sh4::enable_idle_skip(sys.memory, function, callers, error))
+@@ -3820,7 +3817,8 @@ int main(int argc, char** argv) {
+                                 function, callers.size());
+                 else
+                     std::printf("idle skip: not enabled (%s)\n",
+-                                error.empty() ? "expected FUNCTION:CALLER[,CALLER...]"
++                                error.empty() ? "expected FUNCTION:CALLER[,CALLER...], each "
++                                                "PR or PR@OFFSET=SAVED_PR"
+                                               : error.c_str());
+             }
+             dream::sh4::run_guest(sys.ctx, sys.memory, cfg.entry);
+diff --git a/runtime/include/dream/runtime/sh4/idle_skip.h b/runtime/include/dream/runtime/sh4/idle_skip.h
+index 768ccbd..5a4c535 100644
+--- a/runtime/include/dream/runtime/sh4/idle_skip.h
++++ b/runtime/include/dream/runtime/sh4/idle_skip.h
+@@ -25,11 +25,24 @@ struct IdleSkipStats {
+     std::uint64_t cycles = 0;   // guest cycles skipped
+ };
+ 
++// One wait loop's call of the empty function: its return address (PR). DreamBase-NX
++// (SpidermanDC-nx): when the empty function is reached through a shared dispatcher, PR is the
++// dispatcher's and other callers share it, so `deep` also asks that the word at R15 + `offset`
++// (the dispatcher's saved PR on the guest stack) is `saved_pr`, the wait loop's own return address.
++struct IdleCaller {
++    std::uint32_t pr = 0;
++    bool deep = false;
++    std::uint32_t offset = 0;
++    std::uint32_t saved_pr = 0;
++};
++
+ // `function` must be an empty function in guest memory (rts; nop): checked here, and refused
+-// with a reason in `error` otherwise. `callers` are the return addresses (PR) of its calls inside
+-// wait loops. One function at a time; a second call replaces the first.
++// with a reason in `error` otherwise. `callers` are its calls inside wait loops. One function at
++// a time; a second call replaces the first.
+ bool enable_idle_skip(::dream::Memory& m, std::uint32_t function,
+-                      const std::vector<std::uint32_t>& callers, std::string& error);
++                      const std::vector<IdleCaller>& callers, std::string& error);
++// Parses CALLER[,CALLER...], each "PR" or "PR@OFFSET=SAVED_PR" (numbers in C notation).
++bool parse_idle_callers(const std::string& text, std::vector<IdleCaller>& out);
+ const IdleSkipStats& idle_skip_stats() noexcept;
+ 
+ }  // namespace dream::sh4
+diff --git a/runtime/src/sh4/abi_bare.cpp b/runtime/src/sh4/abi_bare.cpp
+index f4c130b..a9c8d04 100644
+--- a/runtime/src/sh4/abi_bare.cpp
++++ b/runtime/src/sh4/abi_bare.cpp
+@@ -238,7 +238,7 @@ void set_interpret_functions(const std::vector<std::pair<std::uint32_t, std::uin
+ namespace {
+ // SA-nx: idle_skip.h. The empty function's address (0: none) and the wait loops' return addresses.
+ std::uint32_t g_idle_fn = 0;
+-std::vector<std::uint32_t> g_idle_callers;
++std::vector<IdleCaller> g_idle_callers;
+ IdleSkipStats g_idle_stats;
+ 
+ void idle_empty_fn(Ctx& c, ::dream::Memory& m) {
+@@ -251,8 +251,10 @@ void idle_empty_fn(Ctx& c, ::dream::Memory& m) {
+     c.cycles += 2;
+     ++g_idle_stats.calls;
+     const std::uint32_t back = c.pr & 0x1FFFFFFFu;
+-    for (std::uint32_t caller : g_idle_callers)
+-        if (back == caller) {
++    for (const IdleCaller& caller : g_idle_callers)
++        if (back == caller.pr &&
++            (!caller.deep ||
++             (m.read32(c.r[15] + caller.offset) & 0x1FFFFFFFu) == caller.saved_pr)) {
+             if (c.next_event > c.cycles) {
+                 ++g_idle_stats.skips;
+                 g_idle_stats.cycles += c.next_event - c.cycles;
+@@ -266,19 +268,53 @@ void idle_empty_fn(Ctx& c, ::dream::Memory& m) {
+ }  // namespace
+ 
+ bool enable_idle_skip(::dream::Memory& m, std::uint32_t function,
+-                      const std::vector<std::uint32_t>& callers, std::string& error) {
++                      const std::vector<IdleCaller>& callers, std::string& error) {
+     if (m.read16(function) != 0x000Bu || m.read16(function + 2) != 0x0009u) {
+         error = "not an empty function (rts; nop) at " + hex(function);
+         return false;
+     }
+     g_idle_fn = function & 0x1FFFFFFFu;
+     g_idle_callers.clear();
+-    for (std::uint32_t a : callers)
+-        g_idle_callers.push_back(a & 0x1FFFFFFFu);
++    for (IdleCaller a : callers) {
++        a.pr &= 0x1FFFFFFFu;
++        a.saved_pr &= 0x1FFFFFFFu;
++        g_idle_callers.push_back(a);
++    }
+     flush_fn_cache();
+     return true;
+ }
+ 
++bool parse_idle_callers(const std::string& text, std::vector<IdleCaller>& out) {
++    out.clear();
++    for (std::size_t at = 0; at < text.size();) {
++        auto comma = text.find(',', at);
++        if (comma == std::string::npos)
++            comma = text.size();
++        const std::string item = text.substr(at, comma - at);
++        at = comma + 1;
++        IdleCaller c;
++        char* end = nullptr;
++        c.pr = static_cast<std::uint32_t>(std::strtoul(item.c_str(), &end, 0));
++        if (end == item.c_str())
++            return false;
++        if (*end == '@') {
++            const char* p = end + 1;
++            c.offset = static_cast<std::uint32_t>(std::strtoul(p, &end, 0));
++            if (end == p || *end != '=')
++                return false;
++            p = end + 1;
++            c.saved_pr = static_cast<std::uint32_t>(std::strtoul(p, &end, 0));
++            if (end == p)
++                return false;
++            c.deep = true;
++        }
++        if (*end != '\0')
++            return false;
++        out.push_back(c);
++    }
++    return !out.empty();
++}
++
+ const IdleSkipStats& idle_skip_stats() noexcept {
+     return g_idle_stats;
+ }
+diff --git a/runtime/tests/CMakeLists.txt b/runtime/tests/CMakeLists.txt
+index b1c4992..9f3d8d8 100644
+--- a/runtime/tests/CMakeLists.txt
++++ b/runtime/tests/CMakeLists.txt
+@@ -9,6 +9,7 @@ add_executable(dream_runtime_tests
+   test_maple.cpp
+   test_memcard.cpp
+   test_pvr.cpp
++  test_idle_skip.cpp
+   test_arm7.cpp
+   test_mixer.cpp
+   test_g2dma.cpp
+diff --git a/runtime/tests/test_idle_skip.cpp b/runtime/tests/test_idle_skip.cpp
+new file mode 100644
+index 0000000..57330f7
+--- /dev/null
++++ b/runtime/tests/test_idle_skip.cpp
+@@ -0,0 +1,63 @@
++// DreamBase-NX (SpidermanDC-nx): idle skip through a shared dispatcher (PR@OFFSET=SAVED_PR).
++#include "dream/runtime/sh4/abi.h"
++#include "dream/runtime/sh4/idle_skip.h"
++#include "dream/runtime/system.h"
++
++#include "doctest.h"
++
++using namespace dream;
++
++TEST_CASE("idle skip: caller lists parse, plain and through a dispatcher") {
++    std::vector<sh4::IdleCaller> c;
++    REQUIRE(sh4::parse_idle_callers("0x0C158400,0x0C158440", c));
++    REQUIRE(c.size() == 2);
++    CHECK(c[0].pr == 0x0C158400u);
++    CHECK_FALSE(c[0].deep);
++    REQUIRE(sh4::parse_idle_callers("0x0C01BD3A@8=0x0C016C9E", c));
++    REQUIRE(c.size() == 1);
++    CHECK(c[0].deep);
++    CHECK(c[0].offset == 8);
++    CHECK(c[0].saved_pr == 0x0C016C9Eu);
++    CHECK_FALSE(sh4::parse_idle_callers("", c));
++    CHECK_FALSE(sh4::parse_idle_callers("0x10@8", c));
++    CHECK_FALSE(sh4::parse_idle_callers("0x10@=4", c));
++    CHECK_FALSE(sh4::parse_idle_callers("junk", c));
++}
++
++TEST_CASE("idle skip: through a dispatcher, only the wait loop's call skips") {
++    System sys;
++    sys.install();
++    auto& m = sys.memory;
++    auto& c = sys.ctx;
++    m.write16(0x8C0F1000u, 0x000B);  // rts
++    m.write16(0x8C0F1002u, 0x0009);  // nop
++    std::vector<sh4::IdleCaller> callers;
++    REQUIRE(sh4::parse_idle_callers("0x8C0F2004@8=0x8C0F3008", callers));
++    std::string error;
++    REQUIRE(sh4::enable_idle_skip(m, 0x8C0F1000u, callers, error));
++    c.r[15] = 0x8C0FF000u;
++    c.pr = 0x8C0F2004u;  // the dispatcher's own call
++    c.next_event = 1000000;
++
++    // Another caller of the dispatcher: its saved PR is not the wait loop's. No skip.
++    m.write32(0x8C0FF008u, 0x8C0F4000u);
++    c.cycles = 100;
++    sh4::call_indirect(c, m, 0x8C0F1000u);
++    CHECK(c.cycles == 102);
++
++    // The wait loop: the clock jumps to the next event.
++    m.write32(0x8C0FF008u, 0x8C0F3008u);
++    c.cycles = 100;
++    sh4::call_indirect(c, m, 0x8C0F1000u);
++    CHECK(c.cycles == 1000000);
++
++    // Another return address altogether: no skip, whatever the stack holds.
++    c.pr = 0x8C0F2100u;
++    c.cycles = 100;
++    sh4::call_indirect(c, m, 0x8C0F1000u);
++    CHECK(c.cycles == 102);
++
++    // A refused function leaves it off.
++    m.write16(0x8C0F5000u, 0x0009);
++    CHECK_FALSE(sh4::enable_idle_skip(m, 0x8C0F5000u, callers, error));
++}

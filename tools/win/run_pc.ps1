@@ -72,8 +72,23 @@ Write-Host "run $Name started (pid $($p.Id)), up to $Seconds game seconds"
 $limit = (Get-Date).AddSeconds($Seconds * 3 + 120)
 $killed = $false
 $guarded = $false
+$hung = $false
+# A hung game is stopped here, so the owner never has to (idle1, 2026-12-21: the window froze and
+# the owner killed it). The launcher writes a perf line every 5 game seconds and flushes it:
+# none for 45 s (90 s before the first) means it is stuck.
+$lastPerf = 0
+$lastChange = Get-Date
 while (-not $p.HasExited) {
     if (Test-MemoryGuard) { Stop-OwnTree $p ''; $guarded = $true; $killed = $true; break }
+    $perfNow = 0
+    try { $perfNow = @(Select-String -Path $out -Pattern '^perf:' -ErrorAction Stop).Count } catch {}
+    if ($perfNow -ne $lastPerf) { $lastPerf = $perfNow; $lastChange = Get-Date }
+    $quiet = ((Get-Date) - $lastChange).TotalSeconds
+    if (($lastPerf -gt 0 -and $quiet -gt 45) -or ($lastPerf -eq 0 -and $quiet -gt 90)) {
+        & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null
+        $hung = $true; $killed = $true
+        break
+    }
     if ((Get-Date) -gt $limit) {
         Stop-Process -Id $p.Id -Force
         $killed = $true
@@ -88,7 +103,8 @@ $text = "== run $Name  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  exit $code`r`n
 foreach ($f in @($out, $err)) {
     if (Test-Path $f) { $text += [IO.File]::ReadAllText($f); Remove-Item $f -Force }
 }
-if ($guarded) { $text += "`r`n== stopped by run_pc.ps1's memory guard: under $($script:StopBelowMb) MB available for 15 s`r`n" }
+if ($hung) { $text += "`r`n== stopped by run_pc.ps1: no perf line for $([int]$quiet) s after $lastPerf of them (hung)`r`n" }
+elseif ($guarded) { $text += "`r`n== stopped by run_pc.ps1's memory guard: under $($script:StopBelowMb) MB available for 15 s`r`n" }
 elseif ($killed) { $text += "`r`n== stopped by run_pc.ps1: still running $($Seconds * 3 + 120) real seconds after the start`r`n" }
 [IO.File]::WriteAllText($log, $text, (New-Object Text.UTF8Encoding $false))
 

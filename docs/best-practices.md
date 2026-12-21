@@ -74,7 +74,7 @@ registers (PVR, AICA, Maple, GD-ROM, timers) go through dream-recomp's hardware 
 - Threads: the game on core 1 (256 MB stack), the render thread on core 0, the sound processor and
   disc worker on core 2. Horizon never time-slices between priorities: a polling thread starves a
   lower-priority one on its core forever.
-- Logs: one file per stream (`<id>.log`, `<id>.err.log`), flushed by a thread every two seconds,
+- Logs: all in the app folder's `logs\` (the owner, 2026-12-21); one file per stream (`<id>.log`, `<id>.err.log`), flushed by a thread every two seconds,
   the previous launch's kept as `.prev`. Never write the SD card per frame from the game thread
   (ZombieRev-nx's memory card did, 52% of slow samples).
 - Every perf line carries the real clocks; read them before trusting a speed reading.

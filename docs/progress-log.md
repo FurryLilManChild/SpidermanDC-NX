@@ -4,6 +4,37 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-21 (later): switch-test1 read, idle skip, logs folder (switch-test2)
+
+- **switch-test1, the owner's run** (`switchlogs`, stock clocks the whole run: "clock: CPU 1020
+  MHz, GPU 307 MHz, memory 1331 MHz"): play 0.84 to 0.95x with the game thread 95% busy, the GPU
+  5.4 to 8.4 ms a render with accurate translucency (not the limit); movies 0.28 to 0.37x with
+  the game thread 98% busy and about 2 s of sound stretched every 5 s.
+- Profile (`spiderman_profile.txt`, symbolized with the switch-test1 ELF): slow play 16.1%
+  `fn_0c01bd20`, 14.9% `fn_0c016c60`, 9.6% `call_indirect`, 2.8% `fn_0c019ee0`: the game's
+  wait loop (0x0C016C9A..0x0C016CB4 spins while a word is unchanged, calling the dispatcher
+  0x0C01BD20 with index 7). Movies: about 60% in game code 0x0C02A000..0x0C038000, the game's
+  own MPEG-1 decoder; the wait loop about 5% there.
+- **idle1**: the PC run froze and the owner killed it (exit -805306369, one perf line). Cause
+  not found; the same run with screenshots on (idle2) ran through. `run_pc.ps1` now stops a run
+  itself when no perf line comes for 45 s (90 s before the first) and says so in run.log.
+- **idle2** (`--dump 0x8c33c824:0x80` at the end): the dispatcher's table entry 7 is 0x8C019EE0,
+  `rts; nop`. 13 other places call the dispatcher, and other indices reach the same empty
+  function, so the base's idle skip (one PR check) would have skipped time outside the loop.
+- Patch 0053: `--idle-skip F:PR@OFFSET=SAVED_PR` also asks for the word at R15 + OFFSET (the
+  dispatcher's saved PR) to be the wait loop's return address; the old form unchanged. Runtime
+  tests 92 of 92 (two new). Spider-Man: `0x0C019EE0:0x0C01BD3A@8=0x0C016C9E` in port.cmake.
+- **idle3** (ingame2's inputs replayed): "idle skip: the empty function at 0x0C019EE0, 1 wait
+  loops"; in the level 30 to 49% of guest time skipped; game thread on the PC 13-17% to 8-10%
+  over the last 30 s; untranslated 403 as before; the last screenshot byte-identical to ingame3's.
+- **switch-test2** built (27 s, game code unchanged): `spiderman.nro` 91,799,088 bytes, SHA-256
+  9134c44a9ae69e72d925da4a30f228c23b3dc65296c45e8117ff632c3ae87e32; `vkCreateInstance` linked, no
+  "no renderer" text, the idle-skip argument and the `logs` path in the binary. ELF and NRO in
+  `out\builds\switch-test2`. Waiting for the owner's run at stock clocks.
+- Logs folder (the owner's request, for the base): every Switch log (`<id>.log`, `.err.log`,
+  their `.prev`, the profile, the report, crash reports) now goes in `<app folder>\logs\`, with
+  the app folder as a fallback if `logs` cannot be opened.
+
 ## 2026-12-21: picture, in game, accurate translucency, first Switch build
 
 - **boot2** (the 65 seeds, 120 s, no presses): untranslated calls 120,315 to 5,930, game thread

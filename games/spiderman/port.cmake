@@ -48,8 +48,13 @@ set(PORT_STICK_SQUARE ON)
 # The game's own launcher arguments, appended after the common ones. Typical:
 #   --idle-skip <empty fn>:<return>,<return>   the game's wait loop (docs/optimization-guide.md)
 #   --whole-game          the port menu's resolution on every screen (any game but SA1)
-# Leave --idle-skip out until the first Switch profile names the loop.
-set(PORT_LAUNCH_ARGS --whole-game)
+# The wait loop (SpidermanDC-nx, 2026-12-21): switch-test1's profile at stock had 31% of slow
+# play in 0x0C016C60 and the dispatcher 0x0C01BD20. The loop 0x0C016C9A..0x0C016CB4 spins while a
+# word is unchanged (at most 0x100000 times), calling the dispatcher with index 7; table entry 7
+# (0x8C33C824 + 7 * 8, read at the end of PC run idle2) is the empty 0x8C019EE0 (rts; nop). Other
+# indices from 13 other callers reach the same empty function through the same jsr, so the skip
+# also asks for the dispatcher's saved PR (R15 + 8) to be the loop's own return, 0x0C016C9E.
+set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E)
 
 # Translated units at -O2 -fno-strict-aliasing (ON). Measure it: CTDC-nx gained about 15%,
 # SA-nx nothing.

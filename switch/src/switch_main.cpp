@@ -7,11 +7,14 @@
 //   <dir>/1ST_READ.BIN        the game's main program, from the disc
 //   <dir>/disc/               the GDI and its tracks
 //   <dir>/save/vmu_A1.bin     the memory card (created on first run)
-//   <dir>/<id>.log        stdout, <id>.err.log stderr (fresh each launch;
-//                                             the previous launch's as <id>.prev.log)
 //   <dir>/<id>_args.txt   optional extra launcher arguments, one per line
-//   <dir>/crash_XXXXXXXX.txt  written by a crash
-//   <dir>/<id>_profile.txt where the game thread spends its time (below)
+//   <dir>/logs/           every log, so one folder is copied off for a test (the owner,
+//                         SpidermanDC-nx 2026-12-21; they were loose in <dir> before):
+//     <id>.log, <id>.err.log   stdout and stderr, fresh each launch (the previous launch's as
+//                              <id>.prev.log and <id>.prev.err.log)
+//     <id>_profile.txt         where the game thread spends its time (below), and .prev.txt
+//     <id>_report.txt          the end-of-run report
+//     crash_XXXXXXXX.txt       written by a crash
 //
 // The clock and crash-report approach follows CoD-nx's src/switch_nx.c (MIT, burnout3-sw's base).
 #include <switch.h>
@@ -84,20 +87,26 @@ void flusher(void*) {
     }
 }
 
+#define DREAM_PORT_LOG_DIR DREAM_PORT_SD_DIR "/logs"
+
 void open_logs() {
     mkdir(kDir, 0777);
+    mkdir(DREAM_PORT_LOG_DIR, 0777);
     // The previous launch's logs are kept beside the new ones (a relaunch used to wipe a run).
     // The SD card's FAT refuses a rename onto an existing file: delete, then rename.
-    std::remove(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID ".prev.log");
-    std::rename(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID ".log", DREAM_PORT_SD_DIR "/" DREAM_PORT_ID ".prev.log");
-    std::remove(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID ".prev.err.log");
-    std::rename(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID ".err.log",
-                DREAM_PORT_SD_DIR "/" DREAM_PORT_ID ".prev.err.log");
-    std::remove(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID "_profile.prev.txt");
-    std::rename(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID "_profile.txt",
-                DREAM_PORT_SD_DIR "/" DREAM_PORT_ID "_profile.prev.txt");
-    std::freopen(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID ".log", "w", stdout);
-    std::freopen(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID ".err.log", "w", stderr);
+    std::remove(DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID ".prev.log");
+    std::rename(DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID ".log", DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID ".prev.log");
+    std::remove(DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID ".prev.err.log");
+    std::rename(DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID ".err.log",
+                DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID ".prev.err.log");
+    std::remove(DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID "_profile.prev.txt");
+    std::rename(DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID "_profile.txt",
+                DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID "_profile.prev.txt");
+    // If logs/ cannot be opened, the app folder as before, so a run is never without its logs.
+    if (!std::freopen(DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID ".log", "w", stdout))
+        std::freopen(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID ".log", "w", stdout);
+    if (!std::freopen(DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID ".err.log", "w", stderr))
+        std::freopen(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID ".err.log", "w", stderr);
     static char out_buf[64 * 1024], err_buf[16 * 1024];
     std::setvbuf(stdout, out_buf, _IOFBF, sizeof out_buf);
     std::setvbuf(stderr, err_buf, _IOFBF, sizeof err_buf);
@@ -114,7 +123,7 @@ void crash_write(const char* text) {
     if (!fs)
         return;
     char path[96];
-    std::snprintf(path, sizeof path, DREAM_PORT_FS_DIR "/crash_%08X.txt",
+    std::snprintf(path, sizeof path, DREAM_PORT_FS_DIR "/logs/crash_%08X.txt",
                   static_cast<unsigned>(armGetSystemTick() & 0xFFFFFFFFu));
     const std::size_t len = std::strlen(text);
     fsFsCreateFile(fs, path, len, 0);
@@ -514,7 +523,7 @@ std::uint64_t mod(std::uint64_t a) {
 }
 
 void prof_write(const Profile& p) {
-    FILE* f = std::fopen(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID "_profile.tmp", "w");
+    FILE* f = std::fopen(DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID "_profile.tmp", "w");
     if (!f)
         return;
     std::fprintf(f,
@@ -562,9 +571,9 @@ void prof_write(const Profile& p) {
     std::fprintf(f, "== end\n");
     std::fclose(f);
     // The SD card's FAT refuses a rename onto an existing file: delete, then rename.
-    std::remove(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID "_profile.txt");
-    std::rename(DREAM_PORT_SD_DIR "/" DREAM_PORT_ID "_profile.tmp",
-                DREAM_PORT_SD_DIR "/" DREAM_PORT_ID "_profile.txt");
+    std::remove(DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID "_profile.txt");
+    std::rename(DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID "_profile.tmp",
+                DREAM_PORT_LOG_DIR "/" DREAM_PORT_ID "_profile.txt");
 }
 
 void profiler(void*) {
@@ -741,7 +750,7 @@ int main(int argc, char** argv) {
     // testing reads (untranslated calls, unmapped accesses, memory card).
     // Appended, never inserted at a fixed index: switch-test1 inserted it between --vmu and its
     // file name, and the launcher stopped at once on the "unknown option".
-    g_args.insert(g_args.end(), {"--report", DREAM_PORT_ID "_report.txt"});
+    g_args.insert(g_args.end(), {"--report", "logs/" DREAM_PORT_ID "_report.txt"});
 #else
     g_args.push_back("--quick-exit");
 #endif
@@ -787,7 +796,7 @@ int main(int argc, char** argv) {
 #endif
     if (profiling) {
         threadStart(&g_prof);
-        std::printf("[profile] sampling the game thread, written to " DREAM_PORT_ID "_profile.txt\n");
+        std::printf("[profile] sampling the game thread, written to logs/" DREAM_PORT_ID "_profile.txt\n");
     }
     threadWaitForExit(&game);
     if (profiling) {
