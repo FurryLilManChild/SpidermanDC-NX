@@ -27,8 +27,10 @@ and the PC run names (`out\pc_runs\<name>\`). The base's own history is in Dream
 - **idle3** (ingame2's inputs replayed): "idle skip: the empty function at 0x0C019EE0, 1 wait
   loops"; in the level 30 to 49% of guest time skipped; game thread on the PC 13-17% to 8-10%
   over the last 30 s; untranslated 403 as before; the last screenshot byte-identical to ingame3's.
-- **switch-test2** built (27 s, game code unchanged): `spiderman.nro` 91,799,088 bytes, SHA-256
-  9134c44a9ae69e72d925da4a30f228c23b3dc65296c45e8117ff632c3ae87e32; `vkCreateInstance` linked, no
+- **switch-test2** built (27 s, game code unchanged), then again with the owner's icon
+  (`assets\spiderman.png` made into `games\spiderman\icon.jpg` by `build_switch.ps1`, both out of
+  git; the icon pulled back out of the NRO matched): `spiderman.nro` 91,824,217 bytes, SHA-256
+  6b80e07a05c6a8483d3ab95e457671c5891168c3113c9a5482dae0278391fe74; `vkCreateInstance` linked, no
   "no renderer" text, the idle-skip argument and the `logs` path in the binary. ELF and NRO in
   `out\builds\switch-test2`. Waiting for the owner's run at stock clocks.
 - Logs folder (the owner's request, for the base): every Switch log (`<id>.log`, `.err.log`,

@@ -45,6 +45,30 @@ if (-not (Test-Path (Join-Path $Nvk 'lib\libvulkan.a'))) {
     if ($LASTEXITCODE -ne 0) { throw 'Fetching NVK failed. Tell Claude.' }
 }
 
+# The homebrew menu icon from the owner's art: assets\<id>.png (any size) becomes
+# games\<id>\icon.jpg, 256x256 JPEG, which DreamBasePort.cmake uses over switch\icon.jpg. Box
+# art is not ours to publish: both files stay out of git (.gitignore).
+$iconPng = Join-Path $Root "assets\$GameId.png"
+$iconJpg = Join-Path $Root "games\$GameId\icon.jpg"
+if ((Test-Path $iconPng) -and (-not (Test-Path $iconJpg) -or
+        (Get-Item $iconPng).LastWriteTime -gt (Get-Item $iconJpg).LastWriteTime)) {
+    Add-Type -AssemblyName System.Drawing
+    $src = [Drawing.Image]::FromFile($iconPng)
+    try {
+        $bmp = New-Object Drawing.Bitmap 256, 256
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.DrawImage($src, 0, 0, 256, 256)
+        $g.Dispose()
+        $codec = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
+        $ep = New-Object Drawing.Imaging.EncoderParameters 1
+        $ep.Param[0] = New-Object Drawing.Imaging.EncoderParameter ([Drawing.Imaging.Encoder]::Quality), 92L
+        $bmp.Save($iconJpg, $codec, $ep)
+        $bmp.Dispose()
+    } finally { $src.Dispose() }
+    Write-Host "Icon: $iconPng made into $iconJpg (256x256)"
+}
+
 Enter-DevShell
 Apply-Patches
 $Cmake = Find-WinTool 'cmake'

@@ -55,3 +55,5 @@ games/*/media/
 *.AFS
 *.str
 *.STR
+# The homebrew menu icon made from the owner's box art (tools\win\build_switch.ps1)
+games/*/icon.jpg
