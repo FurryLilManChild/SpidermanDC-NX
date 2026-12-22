@@ -1,0 +1,1082 @@
+diff --git a/render/include/dream/render/vk/offscreen.h b/render/include/dream/render/vk/offscreen.h
+index 6c1943d..1fe10ff 100644
+--- a/render/include/dream/render/vk/offscreen.h
++++ b/render/include/dream/render/vk/offscreen.h
+@@ -52,7 +52,19 @@ public:
+     // command buffer and the readback buffer are never reused while the GPU reads them.
+     bool render(Renderer& renderer, const Frame& frame, const FrameGeometry& geometry);
+ 
+-    // Waits for the render in flight, if any. Call it before changing anything the GPU may still
++    // SpidermanDC-nx: how many renders may be with the GPU at once. 1 (the default): a render waits
++    // for the one before it, so recording and drawing take turns. 2: the next frame is recorded
++    // while the GPU draws the last. The images and the translucency buffers are still one set,
++    // since the GPU draws the frames one after the other (a barrier at the start of each); what the
++    // CPU writes or reads is kept per frame. Finishes everything first when the number changes.
++    static constexpr std::uint32_t kMaxInFlight = 2;
++    bool set_in_flight(std::uint32_t n);
++    std::uint32_t in_flight() const noexcept { return in_flight_; }
++    std::uint32_t newest_slot() const noexcept { return slot_; }
++    // Waits only for the frame whose slot the next render() takes (every frame with 1 in flight).
++    bool finish_next() { return finish_slot(next_slot()); }
++
++    // Waits for every render in flight, if any. Call it before changing anything the GPU may still
+     // be reading for that render (cached textures, for one). False if the GPU did not finish.
+     bool finish();
+ 
+@@ -142,7 +154,6 @@ public:
+     } stats;
+ 
+ private:
+-    int pending_variant_ = 0;  // SpidermanDC-nx: the oit_variant of the render in flight
+     Frame letterbox_frame_;  // SpidermanDC-nx: the frame with the bottom bar extended
+     Frame guard_frame_;  // CT2-nx: the frame with its far-reaching strips cut, when any were
+     Context* ctx_ = nullptr;
+@@ -151,19 +162,28 @@ private:
+     VkRenderPass render_pass_ = VK_NULL_HANDLE;
+     VkFramebuffer framebuffer_ = VK_NULL_HANDLE;
+     VkCommandPool pool_ = VK_NULL_HANDLE;
+-    VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+-    VkFence fence_ = VK_NULL_HANDLE;
++    static constexpr std::uint32_t kStamps = 5;
++    // SpidermanDC-nx: what one submitted frame needs until the GPU is done with it.
++    struct Slot {
++        VkCommandBuffer cmd = VK_NULL_HANDLE;
++        VkFence fence = VK_NULL_HANDLE;
++        VkQueryPool queries = VK_NULL_HANDLE;
++        HostBuffer oit_count_out;
++        bool pending = false;  // submitted, its fence not waited on yet
++        bool timed = false;    // it wrote the timestamps
++        bool counted = false;  // and copied out the fragment count
++        int variant = 0;       // the oit_variant it was drawn with
++    };
++    Slot slots_[kMaxInFlight];
++    std::uint32_t in_flight_ = 1;
++    std::uint32_t slot_ = 0;  // the slot of the newest render
++    std::uint32_t next_slot() const noexcept { return (slot_ + 1) % in_flight_; }
++    bool finish_slot(std::uint32_t index);
+     HostBuffer readback_;
+     bool have_pixels_ = false;
+-    bool pending_ = false;      // a submitted render whose fence has not been waited on
+     bool pixels_current_ = false;  // the readback buffer holds the last render
+-    static constexpr std::uint32_t kStamps = 5;
+-    VkQueryPool queries_ = VK_NULL_HANDLE;
+     float timestamp_period_ = 0.0f;  // nanoseconds per tick
+-    bool timed_ = false;             // the submission being waited for wrote the timestamps
+-    bool counted_ = false;           // and copied out the fragment count
+     static constexpr std::uint64_t kSlowResolveNs = 30'000'000;  // 30 ms: two frames' budget
+-    HostBuffer oit_count_out_;
+     bool full_oit_ = false;     // DREAM_OIT_FULL: the translucency pass over the whole target
+     void record_readback(VkCommandBuffer cmd);
+     // The target-pixel rectangle the frame's translucent polygons fall in; false when there are
+diff --git a/render/include/dream/render/vk/renderer.h b/render/include/dream/render/vk/renderer.h
+index d4b0f9d..951c227 100644
+--- a/render/include/dream/render/vk/renderer.h
++++ b/render/include/dream/render/vk/renderer.h
+@@ -78,6 +78,13 @@ public:
+     // resolve every pixel by the general walk (no direct path for one or two fragments).
+     int oit_variant = 0;
+     std::uint32_t subgroup_size() const { return subgroup_size_; }
++    // SpidermanDC-nx: starts recording a frame in `slot`, whose last use the GPU has finished,
++    // with at most `in_flight` frames at the GPU at once (this one included): the vertices and fog
++    // go into that slot's buffers, and textures dropped long enough ago are freed.
++    void begin_frame(std::uint32_t slot, std::uint32_t in_flight) {
++        slot_ = slot < kSlots ? slot : 0;
++        textures_.begin_frame(in_flight);
++    }
+     // Decodes and uploads every texture the frame needs. Call outside the render pass.
+     void prepare(VkCommandBuffer upload, const Frame& frame);
+     // Bring-up aid: draw every list with blending off, to see the geometry a frame contains
+@@ -182,9 +189,11 @@ private:
+     // vertices.
+     VkDescriptorSetLayout fog_layout_ = VK_NULL_HANDLE;
+     VkDescriptorPool fog_pool_ = VK_NULL_HANDLE;
+-    VkDescriptorSet fog_set_ = VK_NULL_HANDLE;
+-    HostBuffer fog_buffer_;
+-    HostBuffer vertices_;
++    static constexpr std::uint32_t kSlots = 2;  // SpidermanDC-nx: Offscreen::kMaxInFlight
++    std::uint32_t slot_ = 0;
++    VkDescriptorSet fog_set_[kSlots] = {};
++    HostBuffer fog_buffer_[kSlots];
++    HostBuffer vertices_[kSlots];
+     std::vector<float> staging_;  // vertex data in the shader's layout
+     std::string error_;
+ };
+diff --git a/render/include/dream/render/vk/texture_cache.h b/render/include/dream/render/vk/texture_cache.h
+index 06e0316..1d651b8 100644
+--- a/render/include/dream/render/vk/texture_cache.h
++++ b/render/include/dream/render/vk/texture_cache.h
+@@ -34,6 +34,10 @@ public:
+     // Points the cache at the guest's video and palette memory. Both are borrowed, not copied.
+     void set_memory(const std::uint8_t* vram, std::size_t vram_size,
+                     const std::uint32_t* palette_ram, PaletteFormat palette_format);
++    // SpidermanDC-nx: a frame is about to be recorded, with at most `in_flight` at the GPU at once.
++    // A dropped texture stays alive until every frame that may have sampled it is done, and is
++    // freed here; before, each drop waited for the whole device to go idle.
++    void begin_frame(std::uint32_t in_flight);
+     // Drops everything, for instance after the guest rewrites palette memory.
+     void invalidate();
+     // Re-reads palette memory and drops everything only if it actually changed. A title rewrites
+@@ -92,6 +96,15 @@ private:
+     };
+ 
+     void free_entry(Entry& e);
++    void retire(Entry&& e);       // free it once the frames recorded so far are done
++    void free_retired_now();      // waits for the device, then frees every dropped texture
++    bool allocate_set(VkDescriptorSet& set);
++    struct Retired {
++        std::uint64_t frame = 0;  // the last frame that may have used it
++        Entry entry;
++    };
++    std::vector<Retired> retired_;
++    std::uint64_t frame_ = 0;     // frames begun
+     VkSampler sampler_for(std::uint32_t tsp, bool tiled);
+     bool upload(VkCommandBuffer cmd, Entry& entry, const std::vector<std::uint32_t>& pixels);
+ 
+diff --git a/render/src/vk/offscreen.cpp b/render/src/vk/offscreen.cpp
+index be718f0..30e0363 100644
+--- a/render/src/vk/offscreen.cpp
++++ b/render/src/vk/offscreen.cpp
+@@ -141,15 +141,17 @@ bool Offscreen::create(Context& ctx, std::uint32_t width, std::uint32_t height)
+     cbai.commandPool = pool_;
+     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+     cbai.commandBufferCount = 1;
+-    if (vkAllocateCommandBuffers(ctx.device(), &cbai, &cmd_) != VK_SUCCESS) {
+-        error_ = "vkAllocateCommandBuffers failed for the offscreen target";
+-        return false;
+-    }
+-    VkFenceCreateInfo fci{};
+-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+-    if (vkCreateFence(ctx.device(), &fci, nullptr, &fence_) != VK_SUCCESS) {
+-        error_ = "vkCreateFence failed for the offscreen target";
+-        return false;
++    for (Slot& sl : slots_) {
++        if (vkAllocateCommandBuffers(ctx.device(), &cbai, &sl.cmd) != VK_SUCCESS) {
++            error_ = "vkAllocateCommandBuffers failed for the offscreen target";
++            return false;
++        }
++        VkFenceCreateInfo fci{};
++        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++        if (vkCreateFence(ctx.device(), &fci, nullptr, &sl.fence) != VK_SUCCESS) {
++            error_ = "vkCreateFence failed for the offscreen target";
++            return false;
++        }
+     }
+     if (!readback_.ensure(ctx, static_cast<VkDeviceSize>(width) * height * 4,
+                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, /*read_back=*/true)) {
+@@ -167,8 +169,9 @@ bool Offscreen::create(Context& ctx, std::uint32_t width, std::uint32_t height)
+             q.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+             q.queryType = VK_QUERY_TYPE_TIMESTAMP;
+             q.queryCount = kStamps;
+-            if (vkCreateQueryPool(ctx.device(), &q, nullptr, &queries_) != VK_SUCCESS)
+-                queries_ = VK_NULL_HANDLE;
++            for (Slot& sl : slots_)
++                if (vkCreateQueryPool(ctx.device(), &q, nullptr, &sl.queries) != VK_SUCCESS)
++                    sl.queries = VK_NULL_HANDLE;
+         }
+     }
+     const char* no_oit = std::getenv("DREAM_NO_OIT");
+@@ -194,8 +197,10 @@ bool Offscreen::create_oit() {
+         !oit_nodes_.create(ctx, static_cast<VkDeviceSize>(oit_capacity_) * 16, usage))
+         return false;
+     // SA-nx: the fragment counter is copied out after each per-pixel pass, for the timing log.
+-    if (!oit_count_out_.ensure(ctx, 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, /*read_back=*/true))
+-        return false;
++    for (Slot& sl : slots_)
++        if (!sl.oit_count_out.ensure(ctx, 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++                                     /*read_back=*/true))
++            return false;
+     if (!opaque_copy_.create(ctx, VK_FORMAT_R8G8B8A8_UNORM, extent_,
+                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                              VK_IMAGE_ASPECT_COLOR_BIT))
+@@ -350,7 +355,7 @@ void Offscreen::destroy_oit() {
+     oit_pass_ = VK_NULL_HANDLE;
+     oit_sampler_ = VK_NULL_HANDLE;
+     oit_counter_.destroy();
+-    oit_count_out_.destroy();
++    for (Slot& sl : slots_) sl.oit_count_out.destroy();
+     oit_heads_.destroy();
+     oit_nodes_.destroy();
+     opaque_copy_.destroy();
+@@ -364,25 +369,30 @@ void Offscreen::destroy() {
+             std::lock_guard<std::mutex> qlock(ctx_->queue_mutex());  // CTDC-nx
+             vkDeviceWaitIdle(ctx_->device());
+         }
+-    pending_ = false;
++    for (Slot& sl : slots_) sl.pending = sl.timed = sl.counted = false;
++    slot_ = 0;
+     destroy_oit();
+     if (ctx_ && ctx_->device()) {
+         VkDevice dev = ctx_->device();
+-        if (fence_)
+-            vkDestroyFence(dev, fence_, nullptr);
+-        if (queries_)
+-            vkDestroyQueryPool(dev, queries_, nullptr);
+-        queries_ = VK_NULL_HANDLE;
++        for (Slot& sl : slots_) {
++            if (sl.fence)
++                vkDestroyFence(dev, sl.fence, nullptr);
++            if (sl.queries)
++                vkDestroyQueryPool(dev, sl.queries, nullptr);
++        }
+         if (pool_)
+-            vkDestroyCommandPool(dev, pool_, nullptr);  // frees cmd_ with it
++            vkDestroyCommandPool(dev, pool_, nullptr);  // frees the command buffers with it
+         if (framebuffer_)
+             vkDestroyFramebuffer(dev, framebuffer_, nullptr);
+         if (render_pass_)
+             vkDestroyRenderPass(dev, render_pass_, nullptr);
+     }
+-    fence_ = VK_NULL_HANDLE;
++    for (Slot& sl : slots_) {
++        sl.fence = VK_NULL_HANDLE;
++        sl.queries = VK_NULL_HANDLE;
++        sl.cmd = VK_NULL_HANDLE;
++    }
+     pool_ = VK_NULL_HANDLE;
+-    cmd_ = VK_NULL_HANDLE;
+     framebuffer_ = VK_NULL_HANDLE;
+     render_pass_ = VK_NULL_HANDLE;
+     readback_.destroy();
+@@ -392,14 +402,34 @@ void Offscreen::destroy() {
+     ctx_ = nullptr;
+ }
+ 
++bool Offscreen::set_in_flight(std::uint32_t n) {
++    n = std::clamp(n, 1u, kMaxInFlight);
++    if (n == in_flight_)
++        return true;
++    const bool ok = finish();
++    in_flight_ = n;
++    if (slot_ >= n)
++        slot_ = 0;
++    return ok;
++}
++
+ bool Offscreen::finish() {
+-    if (!pending_)
++    // Oldest first, so the newest frame's counts are the last ones read.
++    bool ok = true;
++    for (std::uint32_t k = 1; k <= in_flight_; ++k)
++        ok = finish_slot((slot_ + k) % in_flight_) && ok;
++    return ok;
++}
++
++bool Offscreen::finish_slot(std::uint32_t index) {
++    Slot& sl = slots_[index];
++    if (!sl.pending)
+         return true;
+-    pending_ = false;
++    sl.pending = false;
+     // One second is far longer than any frame takes; waiting for ever would turn a lost device
+     // into a hung launcher with nothing on screen to say so.
+     const auto wait_from = std::chrono::steady_clock::now();
+-    const VkResult waited = vkWaitForFences(ctx_->device(), 1, &fence_, VK_TRUE, finish_timeout_ns);
++    const VkResult waited = vkWaitForFences(ctx_->device(), 1, &sl.fence, VK_TRUE, finish_timeout_ns);
+     wait_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now() - wait_from)
+                                               .count());
+@@ -410,12 +440,12 @@ bool Offscreen::finish() {
+     readback_.invalidate();
+     have_pixels_ = true;
+     bool counted_now = false;
+-    if (counted_) {
+-        counted_ = false;
++    if (sl.counted) {
++        sl.counted = false;
+         counted_now = true;
+-        oit_count_out_.invalidate();
++        sl.oit_count_out.invalidate();
+         std::uint32_t words[4]{};
+-        std::memcpy(words, oit_count_out_.mapped(), sizeof words);
++        std::memcpy(words, sl.oit_count_out.mapped(), sizeof words);
+         const std::uint32_t n = words[0];
+         last_fragments_ = n;
+         counted_last_ = true;
+@@ -428,10 +458,10 @@ bool Offscreen::finish() {
+             stats.overflow_frames += 1;
+         stats.capacity = oit_capacity_;
+     }
+-    if (timed_) {
+-        timed_ = false;
++    if (sl.timed) {
++        sl.timed = false;
+         std::uint64_t t[kStamps]{};
+-        if (vkGetQueryPoolResults(ctx_->device(), queries_, 0, kStamps, sizeof t, t,
++        if (vkGetQueryPoolResults(ctx_->device(), sl.queries, 0, kStamps, sizeof t, t,
+                                   sizeof(std::uint64_t),
+                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+             const auto ns = [this](std::uint64_t a, std::uint64_t b) {
+@@ -445,7 +475,7 @@ bool Offscreen::finish() {
+             gpu.gather_ns += ns(t[1], t[2]);
+             gpu.resolve_ns += ns(t[2], t[3]);
+             if (counted_now) {
+-                OitAb& ab = oit_ab[pending_variant_ & 3];
++                OitAb& ab = oit_ab[sl.variant & 3];
+                 ab.renders += 1;
+                 ab.gather_ns += ns(t[1], t[2]);
+                 ab.resolve_ns += ns(t[2], t[3]);
+@@ -459,12 +489,20 @@ bool Offscreen::finish() {
+ }
+ 
+ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeometry& geometry) {
+-    if (!ctx_ || !cmd_)
++    if (!ctx_ || !slots_[0].cmd)
+         return false;
+-    if (!finish())
++    // Waits for the frame that used this slot last: the previous one with 1 in flight, the one
++    // before it with 2. The slot moves on even if this render fails, so the renderer's count of
++    // frames (what it may free) and the slots stay in step.
++    const std::uint32_t index = next_slot();
++    if (!finish_slot(index))
+         return false;
++    slot_ = index;
++    Slot& sl = slots_[index];
++    const VkCommandBuffer cmd = sl.cmd;
++    renderer.begin_frame(index, in_flight_);
+     // CT2-nx: strips with corners far off screen, cut to a band around it (guard_band.h). After
+-    // finish(), so the copy the last render drew from is no longer needed.
++    // the wait; the copy is only read while recording.
+     last_cut = 0;
+     GuardBand band;
+     band.left = geometry.left;
+@@ -472,7 +510,7 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+     band.right = geometry.left + geometry.width;
+     band.bottom = geometry.top + geometry.height;
+     const auto cut_from = std::chrono::steady_clock::now();
+-    pending_variant_ = renderer.oit_variant;
++    sl.variant = renderer.oit_variant;
+     const Frame* source = &frame_in;
+     if (letterbox_fill) {
+         // A strip in the opaque list, every vertex on the left or right edge, its lowest at
+@@ -512,20 +550,36 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+     cut_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - cut_from)
+                                              .count());
+-    vkResetCommandBuffer(cmd_, 0);
++    vkResetCommandBuffer(cmd, 0);
+     VkCommandBufferBeginInfo bi{};
+     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+-    if (vkBeginCommandBuffer(cmd_, &bi) != VK_SUCCESS) {
++    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+         error_ = "vkBeginCommandBuffer failed";
+         return false;
+     }
+ 
+-    if (queries_) {
+-        vkCmdResetQueryPool(cmd_, queries_, 0, kStamps);
+-        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries_, 0);
++    if (in_flight_ > 1) {
++        // The last frame may still be drawing into the same images and lists, and its picture may
++        // still be being copied to the window: all of that comes first.
++        VkMemoryBarrier all{};
++        all.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
++        all.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++        all.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &all, 0, nullptr, 0,
++                             nullptr);
++    }
++    if (sl.queries) {
++        vkCmdResetQueryPool(cmd, sl.queries, 0, kStamps);
++        // Bottom of pipe with frames overlapping: the clock starts when the last frame is done,
++        // or its time would be counted in this one's too.
++        vkCmdWriteTimestamp(cmd,
++                            in_flight_ > 1 ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
++                                           : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                            sl.queries, 0);
+     }
+-    renderer.prepare(cmd_, frame);  // texture uploads happen outside the render pass
++    renderer.prepare(cmd, frame);  // texture uploads happen outside the render pass
+     // SA-nx: the per-pixel translucency work covers only the rectangle the translucent polygons
+     // fall in. Outside it the resolve would write back the opaque colour that is already there,
+     // so limiting the copy and the resolve to it changes no pixel and saves the GPU most of a
+@@ -555,13 +609,13 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+     stats.target_pixels = static_cast<std::uint64_t>(extent_.width) * extent_.height;
+     if (oit) {
+         // Empty lists: no fragments, every head at the end marker.
+-        vkCmdFillBuffer(cmd_, oit_counter_.handle(), 0, VK_WHOLE_SIZE, 0);
+-        vkCmdFillBuffer(cmd_, oit_heads_.handle(), 0, VK_WHOLE_SIZE, 0xFFFFFFFFu);
++        vkCmdFillBuffer(cmd, oit_counter_.handle(), 0, VK_WHOLE_SIZE, 0);
++        vkCmdFillBuffer(cmd, oit_heads_.handle(), 0, VK_WHOLE_SIZE, 0xFFFFFFFFu);
+         VkMemoryBarrier mb{};
+         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+         mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+-        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT,
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
+                              nullptr);
+     }
+@@ -576,18 +630,18 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+     rpbi.renderArea.extent = extent_;
+     rpbi.clearValueCount = 2;
+     rpbi.pClearValues = clears;
+-    vkCmdBeginRenderPass(cmd_, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
++    vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+     const VkViewport viewport{
+         0.0f, 0.0f, static_cast<float>(extent_.width), static_cast<float>(extent_.height),
+         0.0f, 1.0f};
+     const VkRect2D scissor{{0, 0}, extent_};
+-    vkCmdSetViewport(cmd_, 0, 1, &viewport);
+-    vkCmdSetScissor(cmd_, 0, 1, &scissor);
+-    renderer.draw(cmd_, frame, geometry, extent_,
++    vkCmdSetViewport(cmd, 0, 1, &viewport);
++    vkCmdSetScissor(cmd, 0, 1, &scissor);
++    renderer.draw(cmd, frame, geometry, extent_,
+                   oit ? Renderer::Lists::Opaque : Renderer::Lists::All);
+-    vkCmdEndRenderPass(cmd_);
+-    if (queries_)
+-        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries_, 1);
++    vkCmdEndRenderPass(cmd);
++    if (sl.queries)
++        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.queries, 1);
+ 
+     if (oit) {
+         // The resolve reads the opaque image while writing the colour attachment, so it reads a
+@@ -602,21 +656,21 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+         to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+         to_dst.srcAccessMask = 0;
+         to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+-        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+         VkImageCopy ic{};
+         ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+         ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+         // SA-nx: the whole image, because the resolve covers the whole target (below).
+         ic.extent = {extent_.width, extent_.height, 1};
+-        vkCmdCopyImage(cmd_, colour_.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++        vkCmdCopyImage(cmd, colour_.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        opaque_copy_.image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+         VkImageMemoryBarrier to_read = to_dst;
+         to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+         to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+         to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+         to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+-        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT,
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                              &to_read);
+ 
+@@ -625,37 +679,37 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+         obi.renderPass = oit_pass_;
+         obi.framebuffer = oit_framebuffer_;
+         obi.renderArea.extent = extent_;
+-        vkCmdBeginRenderPass(cmd_, &obi, VK_SUBPASS_CONTENTS_INLINE);
+-        vkCmdSetViewport(cmd_, 0, 1, &viewport);
+-        vkCmdSetScissor(cmd_, 0, 1, &tbox);
++        vkCmdBeginRenderPass(cmd, &obi, VK_SUBPASS_CONTENTS_INLINE);
++        vkCmdSetViewport(cmd, 0, 1, &viewport);
++        vkCmdSetScissor(cmd, 0, 1, &tbox);
+         if (!experiment.skip_gather)
+-            renderer.draw(cmd_, frame, geometry, extent_, Renderer::Lists::TranslucentGather);
++            renderer.draw(cmd, frame, geometry, extent_, Renderer::Lists::TranslucentGather);
+         if (experiment.split) {
+             // The gather's instance ends with its resolve subpass empty; a second instance of
+             // the same pass (so the same pipelines) skips the gather subpass and resolves.
+-            vkCmdNextSubpass(cmd_, VK_SUBPASS_CONTENTS_INLINE);
+-            vkCmdEndRenderPass(cmd_);
+-            if (queries_)
+-                vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries_, 2);
++            vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
++            vkCmdEndRenderPass(cmd);
++            if (sl.queries)
++                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.queries, 2);
+             VkMemoryBarrier lb{};
+             lb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+             lb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+             lb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+-            vkCmdPipelineBarrier(cmd_,
++            vkCmdPipelineBarrier(cmd,
+                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                  0, 1, &lb, 0, nullptr, 0, nullptr);
+-            vkCmdBeginRenderPass(cmd_, &obi, VK_SUBPASS_CONTENTS_INLINE);
+-            vkCmdSetViewport(cmd_, 0, 1, &viewport);
+-            vkCmdNextSubpass(cmd_, VK_SUBPASS_CONTENTS_INLINE);
++            vkCmdBeginRenderPass(cmd, &obi, VK_SUBPASS_CONTENTS_INLINE);
++            vkCmdSetViewport(cmd, 0, 1, &viewport);
++            vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
+         } else {
+-            if (queries_ && !experiment.no_mid_stamps)
+-                vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries_, 2);
+-            vkCmdNextSubpass(cmd_, VK_SUBPASS_CONTENTS_INLINE);
++            if (sl.queries && !experiment.no_mid_stamps)
++                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.queries, 2);
++            vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
+         }
+         // SA-nx: the resolve's full-screen triangle is drawn over the whole target. Scissored to
+         // the translucent box, NVK on the Switch took 450 to 1,700 ms per resolve even with every
+@@ -663,33 +717,33 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+         // Coast was only fast because its box is the whole screen. Pixels outside the box have no
+         // fragments and write back the opaque colour, so the picture is the same.
+         const VkRect2D whole{{0, 0}, extent_};
+-        vkCmdSetScissor(cmd_, 0, 1, experiment.box_scissor ? &tbox : &whole);
++        vkCmdSetScissor(cmd, 0, 1, experiment.box_scissor ? &tbox : &whole);
+         if (!experiment.skip_resolve)
+-            renderer.draw_resolve(cmd_, lean_oit);
+-        vkCmdEndRenderPass(cmd_);
+-        if (queries_ && experiment.no_mid_stamps && !experiment.split)
+-            vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries_, 2);
+-        if (queries_)
+-            vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries_, 3);
++            renderer.draw_resolve(cmd, lean_oit);
++        vkCmdEndRenderPass(cmd);
++        if (sl.queries && experiment.no_mid_stamps && !experiment.split)
++            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.queries, 2);
++        if (sl.queries)
++            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.queries, 3);
+         // How many fragments the gather appended (past the capacity, how many it had to drop).
+         VkMemoryBarrier mb{};
+         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;  // the gather's count, the resolve's flags
+         mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+-        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+         const VkBufferCopy bc{0, 0, 16};
+-        vkCmdCopyBuffer(cmd_, oit_counter_.handle(), oit_count_out_.handle(), 1, &bc);
++        vkCmdCopyBuffer(cmd, oit_counter_.handle(), sl.oit_count_out.handle(), 1, &bc);
+         VkMemoryBarrier hb{};
+         hb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+         hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+         hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+-        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                              &hb, 0, nullptr, 0, nullptr);
+-        counted_ = true;
+-    } else if (queries_) {
+-        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries_, 2);
+-        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries_, 3);
++        sl.counted = true;
++    } else if (sl.queries) {
++        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.queries, 2);
++        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.queries, 3);
+     }
+ 
+     // SA-nx: the readback is only recorded when asked for (the guest reads its framebuffer back);
+@@ -697,26 +751,26 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+     // colour image (colour_image()).
+     pixels_current_ = readback;
+     if (readback)
+-        record_readback(cmd_);
+-    if (queries_) {
+-        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries_, 4);
+-        timed_ = true;
++        record_readback(cmd);
++    if (sl.queries) {
++        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.queries, 4);
++        sl.timed = true;
+     }
+-    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) {
++    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+         error_ = "vkEndCommandBuffer failed";
+         return false;
+     }
+ 
+-    vkResetFences(ctx_->device(), 1, &fence_);
++    vkResetFences(ctx_->device(), 1, &sl.fence);
+     VkSubmitInfo si{};
+     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+     si.commandBufferCount = 1;
+-    si.pCommandBuffers = &cmd_;
+-    if ([&] { std::lock_guard<std::mutex> qlock(ctx_->queue_mutex()); return vkQueueSubmit(ctx_->queue(), 1, &si, fence_); }() != VK_SUCCESS) {
++    si.pCommandBuffers = &cmd;
++    if ([&] { std::lock_guard<std::mutex> qlock(ctx_->queue_mutex()); return vkQueueSubmit(ctx_->queue(), 1, &si, sl.fence); }() != VK_SUCCESS) {
+         error_ = "vkQueueSubmit failed";
+         return false;
+     }
+-    pending_ = true;
++    sl.pending = true;
+     ++frames;
+     if (sync_)
+         return finish();
+@@ -813,24 +867,26 @@ const std::uint32_t* Offscreen::pixels() {
+     if (!finish() || !have_pixels_)
+         return nullptr;
+     if (!pixels_current_) {
++        Slot& sl = slots_[slot_];
++        const VkCommandBuffer cmd = sl.cmd;
+         // The last render skipped the readback: copy the colour image now, and wait for it.
+-        vkResetCommandBuffer(cmd_, 0);
++        vkResetCommandBuffer(cmd, 0);
+         VkCommandBufferBeginInfo bi{};
+         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+-        if (vkBeginCommandBuffer(cmd_, &bi) != VK_SUCCESS)
++        if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS)
+             return nullptr;
+-        record_readback(cmd_);
+-        if (vkEndCommandBuffer(cmd_) != VK_SUCCESS)
++        record_readback(cmd);
++        if (vkEndCommandBuffer(cmd) != VK_SUCCESS)
+             return nullptr;
+-        vkResetFences(ctx_->device(), 1, &fence_);
++        vkResetFences(ctx_->device(), 1, &sl.fence);
+         VkSubmitInfo si{};
+         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+         si.commandBufferCount = 1;
+-        si.pCommandBuffers = &cmd_;
+-        if ([&] { std::lock_guard<std::mutex> qlock(ctx_->queue_mutex()); return vkQueueSubmit(ctx_->queue(), 1, &si, fence_); }() != VK_SUCCESS)
++        si.pCommandBuffers = &cmd;
++        if ([&] { std::lock_guard<std::mutex> qlock(ctx_->queue_mutex()); return vkQueueSubmit(ctx_->queue(), 1, &si, sl.fence); }() != VK_SUCCESS)
+             return nullptr;
+-        pending_ = true;
++        sl.pending = true;
+         if (!finish())
+             return nullptr;
+         pixels_current_ = true;
+@@ -848,34 +904,36 @@ bool Offscreen::read_oit(std::vector<std::uint32_t>& heads, std::vector<std::uin
+     if (!out.ensure(*ctx_, head_bytes + node_bytes + 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     /*read_back=*/true))
+         return false;
+-    vkResetCommandBuffer(cmd_, 0);
++    Slot& sl = slots_[slot_];
++    const VkCommandBuffer cmd = sl.cmd;
++    vkResetCommandBuffer(cmd, 0);
+     VkCommandBufferBeginInfo bi{};
+     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+-    if (vkBeginCommandBuffer(cmd_, &bi) != VK_SUCCESS)
++    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS)
+         return false;
+     const VkBufferCopy hc{0, 0, head_bytes};
+-    vkCmdCopyBuffer(cmd_, oit_heads_.handle(), out.handle(), 1, &hc);
++    vkCmdCopyBuffer(cmd, oit_heads_.handle(), out.handle(), 1, &hc);
+     if (node_bytes) {
+         const VkBufferCopy nc{0, head_bytes, node_bytes};
+-        vkCmdCopyBuffer(cmd_, oit_nodes_.handle(), out.handle(), 1, &nc);
++        vkCmdCopyBuffer(cmd, oit_nodes_.handle(), out.handle(), 1, &nc);
+     }
+     VkMemoryBarrier hb{};
+     hb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+     hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+     hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+-    vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb,
++    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb,
+                          0, nullptr, 0, nullptr);
+-    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS)
++    if (vkEndCommandBuffer(cmd) != VK_SUCCESS)
+         return false;
+-    vkResetFences(ctx_->device(), 1, &fence_);
++    vkResetFences(ctx_->device(), 1, &sl.fence);
+     VkSubmitInfo si{};
+     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+     si.commandBufferCount = 1;
+-    si.pCommandBuffers = &cmd_;
+-    if ([&] { std::lock_guard<std::mutex> qlock(ctx_->queue_mutex()); return vkQueueSubmit(ctx_->queue(), 1, &si, fence_); }() != VK_SUCCESS)
++    si.pCommandBuffers = &cmd;
++    if ([&] { std::lock_guard<std::mutex> qlock(ctx_->queue_mutex()); return vkQueueSubmit(ctx_->queue(), 1, &si, sl.fence); }() != VK_SUCCESS)
+         return false;
+-    pending_ = true;
++    sl.pending = true;
+     if (!finish())
+         return false;
+     out.invalidate();
+diff --git a/render/src/vk/renderer.cpp b/render/src/vk/renderer.cpp
+index 9b7235b..13b6f29 100644
+--- a/render/src/vk/renderer.cpp
++++ b/render/src/vk/renderer.cpp
+@@ -270,10 +270,10 @@ bool Renderer::create(Context& ctx, VkRenderPass render_pass) {
+         error_ = "vkCreateDescriptorSetLayout (fog) failed";
+         return false;
+     }
+-    VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
++    VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSlots};
+     VkDescriptorPoolCreateInfo dpci{};
+     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+-    dpci.maxSets = 1;
++    dpci.maxSets = kSlots;
+     dpci.poolSizeCount = 1;
+     dpci.pPoolSizes = &pool_size;
+     if (vkCreateDescriptorPool(ctx.device(), &dpci, nullptr, &fog_pool_) != VK_SUCCESS) {
+@@ -285,22 +285,24 @@ bool Renderer::create(Context& ctx, VkRenderPass render_pass) {
+     dsai.descriptorPool = fog_pool_;
+     dsai.descriptorSetCount = 1;
+     dsai.pSetLayouts = &fog_layout_;
+-    // Sized once here: the descriptor points at this buffer, so it must never be reallocated.
+-    if (vkAllocateDescriptorSets(ctx.device(), &dsai, &fog_set_) != VK_SUCCESS ||
+-        !fog_buffer_.ensure(ctx, sizeof(FogUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
+-        error_ = "cannot set up the fog uniform buffer";
+-        return false;
+-    }
++    // Sized once here: each descriptor points at its buffer, so it must never be reallocated.
+     const FogUniform none = fog_uniform(FogSettings{});
+-    fog_buffer_.write(&none, sizeof none);
+-    VkDescriptorBufferInfo dbi{fog_buffer_.handle(), 0, sizeof(FogUniform)};
+-    VkWriteDescriptorSet wds{};
+-    wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-    wds.dstSet = fog_set_;
+-    wds.descriptorCount = 1;
+-    wds.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+-    wds.pBufferInfo = &dbi;
+-    vkUpdateDescriptorSets(ctx.device(), 1, &wds, 0, nullptr);
++    for (std::uint32_t n = 0; n < kSlots; ++n) {
++        if (vkAllocateDescriptorSets(ctx.device(), &dsai, &fog_set_[n]) != VK_SUCCESS ||
++            !fog_buffer_[n].ensure(ctx, sizeof(FogUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
++            error_ = "cannot set up the fog uniform buffer";
++            return false;
++        }
++        fog_buffer_[n].write(&none, sizeof none);
++        VkDescriptorBufferInfo dbi{fog_buffer_[n].handle(), 0, sizeof(FogUniform)};
++        VkWriteDescriptorSet wds{};
++        wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++        wds.dstSet = fog_set_[n];
++        wds.descriptorCount = 1;
++        wds.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++        wds.pBufferInfo = &dbi;
++        vkUpdateDescriptorSets(ctx.device(), 1, &wds, 0, nullptr);
++    }
+     // Set 1: the per-pixel translucency buffers and the opaque pass's depth and colour (SA-nx).
+     // Created whether or not the caller uses it, so there is one pipeline layout for everything.
+     VkDescriptorSetLayoutBinding oit[5]{};
+@@ -713,9 +715,9 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
+     // buffer is written when the commands are recorded, so writing it a second time would be
+     // harmless but is a frame's worth of copying for nothing.
+     if (!gather) {
+-        if (!vertices_.ensure(*ctx_, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT))
++        if (!vertices_[slot_].ensure(*ctx_, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT))
+             return;
+-        vertices_.write(staging_.data(), static_cast<std::size_t>(bytes));
++        vertices_[slot_].write(staging_.data(), static_cast<std::size_t>(bytes));
+     }
+ 
+     // The guest draws to its own framebuffer size; the window may be any size, and the viewport
+@@ -728,11 +730,11 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
+     (void)target;
+ 
+     const VkDeviceSize zero = 0;
+-    VkBuffer buffer = vertices_.handle();
++    VkBuffer buffer = vertices_[slot_].handle();
+     vkCmdBindVertexBuffers(cmd, 0, 1, &buffer, &zero);
+     const FogUniform fog = fog_uniform(geometry.fog);
+-    fog_buffer_.write(&fog, sizeof fog);
+-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &fog_set_, 0,
++    fog_buffer_[slot_].write(&fog, sizeof fog);
++    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &fog_set_[slot_], 0,
+                             nullptr);
+ 
+     // Opaque geometry only in this step. Punch-through and translucent lists need the alpha test
+@@ -928,12 +930,12 @@ void Renderer::destroy() {
+         vkDestroyDescriptorSetLayout(ctx_->device(), set_layout_, nullptr);
+         set_layout_ = VK_NULL_HANDLE;
+     }
+-    vertices_.destroy();
+-    fog_buffer_.destroy();
++    for (HostBuffer& b : vertices_) b.destroy();
++    for (HostBuffer& b : fog_buffer_) b.destroy();
+     if (fog_pool_) {
+         vkDestroyDescriptorPool(ctx_->device(), fog_pool_, nullptr);  // frees fog_set_
+         fog_pool_ = VK_NULL_HANDLE;
+-        fog_set_ = VK_NULL_HANDLE;
++        for (VkDescriptorSet& set : fog_set_) set = VK_NULL_HANDLE;
+     }
+     if (fog_layout_) {
+         vkDestroyDescriptorSetLayout(ctx_->device(), fog_layout_, nullptr);
+diff --git a/render/src/vk/texture_cache.cpp b/render/src/vk/texture_cache.cpp
+index 398fb4e..4555c86 100644
+--- a/render/src/vk/texture_cache.cpp
++++ b/render/src/vk/texture_cache.cpp
+@@ -58,12 +58,58 @@ void TextureCache::set_memory(const std::uint8_t* vram, std::size_t vram_size,
+ void TextureCache::invalidate() {
+     if (!ctx_ || !ctx_->device())
+         return;
++    for (auto& [key, e] : entries_) retire(std::move(e));
++    entries_.clear();
++}
++
++void TextureCache::retire(Entry&& e) {
++    if (e.image || e.set || e.staging.handle())  // a rejected texture holds nothing
++        retired_.push_back({frame_, std::move(e)});
++}
++
++void TextureCache::begin_frame(std::uint32_t in_flight) {
++    ++frame_;
++    // The caller has waited for frame_ - in_flight, and the frames finish in order.
++    std::size_t kept = 0;
++    for (std::size_t i = 0; i < retired_.size(); ++i) {
++        if (retired_[i].frame + in_flight <= frame_)
++            free_entry(retired_[i].entry);
++        else {
++            if (kept != i)
++                retired_[kept] = std::move(retired_[i]);
++            ++kept;
++        }
++    }
++    retired_.erase(retired_.begin() + static_cast<std::ptrdiff_t>(kept), retired_.end());
++}
++
++void TextureCache::free_retired_now() {
+     {
+         std::lock_guard<std::mutex> qlock(ctx_->queue_mutex());  // CTDC-nx
+         vkDeviceWaitIdle(ctx_->device());
+     }
+-    for (auto& [key, e] : entries_) free_entry(e);
+-    entries_.clear();
++    for (Retired& r : retired_) free_entry(r.entry);
++    retired_.clear();
++}
++
++// Dropped textures still hold their sets, so a full pool gets a second try without them. Nothing
++// being recorded can use one: textures are only dropped between frames.
++bool TextureCache::allocate_set(VkDescriptorSet& set) {
++    VkDescriptorSetAllocateInfo dsai{};
++    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
++    dsai.descriptorPool = pool_;
++    dsai.descriptorSetCount = 1;
++    dsai.pSetLayouts = &layout_;
++    if (vkAllocateDescriptorSets(ctx_->device(), &dsai, &set) == VK_SUCCESS)
++        return true;
++    set = VK_NULL_HANDLE;
++    if (retired_.empty())
++        return false;
++    free_retired_now();
++    if (vkAllocateDescriptorSets(ctx_->device(), &dsai, &set) == VK_SUCCESS)
++        return true;
++    set = VK_NULL_HANDLE;
++    return false;
+ }
+ 
+ void TextureCache::free_entry(Entry& e) {
+@@ -106,15 +152,11 @@ std::size_t TextureCache::invalidate_range(std::uint32_t begin, std::uint32_t en
+     }
+     if (doomed.empty())
+         return 0;
+-    {
+-        std::lock_guard<std::mutex> qlock(ctx_->queue_mutex());  // CTDC-nx
+-        vkDeviceWaitIdle(ctx_->device());
+-    }
+     for (std::uint64_t key : doomed) {
+         auto it = entries_.find(key);
+         if (it == entries_.end())
+             continue;
+-        free_entry(it->second);
++        retire(std::move(it->second));
+         entries_.erase(it);
+     }
+     overwritten += static_cast<std::uint32_t>(doomed.size());
+@@ -252,12 +294,7 @@ VkDescriptorSet TextureCache::get(VkCommandBuffer cmd, std::uint32_t tcw, std::u
+     }
+     e.sampler = sampler_for(tsp, tiled);
+ 
+-    VkDescriptorSetAllocateInfo dsai{};
+-    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+-    dsai.descriptorPool = pool_;
+-    dsai.descriptorSetCount = 1;
+-    dsai.pSetLayouts = &layout_;
+-    if (vkAllocateDescriptorSets(ctx_->device(), &dsai, &e.set) != VK_SUCCESS) {
++    if (!allocate_set(e.set)) {
+         ++failed;
+         error_ = "the descriptor pool is exhausted";
+         entries_.emplace(key, std::move(e));
+@@ -291,12 +328,7 @@ VkDescriptorSet TextureCache::fallback(VkCommandBuffer cmd) {
+     if (!upload(cmd, fallback_, white))
+         return VK_NULL_HANDLE;
+     fallback_.sampler = sampler_for(0, false);
+-    VkDescriptorSetAllocateInfo dsai{};
+-    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+-    dsai.descriptorPool = pool_;
+-    dsai.descriptorSetCount = 1;
+-    dsai.pSetLayouts = &layout_;
+-    if (vkAllocateDescriptorSets(ctx_->device(), &dsai, &fallback_.set) != VK_SUCCESS)
++    if (!allocate_set(fallback_.set))
+         return VK_NULL_HANDLE;
+     VkDescriptorImageInfo image{};
+     image.sampler = fallback_.sampler;
+@@ -316,6 +348,7 @@ void TextureCache::destroy() {
+     if (!ctx_ || !ctx_->device())
+         return;
+     invalidate();
++    free_retired_now();
+     if (fallback_.view)
+         vkDestroyImageView(ctx_->device(), fallback_.view, nullptr);
+     if (fallback_.image)
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 32180d6..03a2382 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -531,8 +531,13 @@ struct Live {
+                 ++job_backgrounds_;
+             const auto decoded = std::chrono::steady_clock::now();  // CT2-nx: phase times
+             rt_decode_ns += ns_since(from);
+-            off_->finish();  // before a texture the last render read can be dropped
+-            rt_finish_ns += ns_since(decoded);
++            // SpidermanDC-nx: with --render-overlap only the frame before the last is waited for,
++            // so this one is recorded while the GPU draws the last. Textures dropped below stay
++            // alive until the frames that read them are done (TextureCache::begin_frame).
++            const bool overlap = render_overlap && overlap_ab_off_.load() == 0;
++            const bool waited_ok = off_->set_in_flight(overlap ? 2 : 1) && off_->finish_next();
++            const std::uint64_t waited_ns = ns_since(decoded);
++            rt_finish_ns += waited_ns;
+             const std::uint64_t cut_before = off_->cut_ns;
+             const auto drawing = std::chrono::steady_clock::now();
+             choose_translucency(decoder.frame(), job_in_game_, job_charsel_);
+@@ -545,10 +550,23 @@ struct Live {
+             rt_cut_ns += off_->cut_ns - cut_before;
+             rt_draw_ns += ns_since(drawing) - (off_->cut_ns - cut_before);
+             ++rt_jobs_;
+-            render_thread_ns += ns_since(from);
++            const std::uint64_t job_ns = ns_since(from);
++            render_thread_ns += job_ns;
++            {  // SpidermanDC-nx: the slowest renders, which the averages hide, and the a/b's totals
++                std::lock_guard<std::mutex> lock(render_mu_);
++                rt_worst_ns_ = std::max(rt_worst_ns_, job_ns);
++                if (job_ns > 33'000'000)
++                    ++rt_over_33_;
++                OverlapTotals& t = overlap_totals_[overlap ? 0 : 1];
++                ++t.renders;
++                t.job_ns += job_ns;
++                t.wait_ns += waited_ns;
++                t.worst_ns = std::max(t.worst_ns, job_ns);
++                t.over_33 += job_ns > 33'000'000 ? 1 : 0;
++            }
+             {
+                 std::lock_guard<std::mutex> lock(render_mu_);
+-                job_failed_ = job_failed_ || !ok;
++                job_failed_ = job_failed_ || !ok || !waited_ok;
+                 render_job_ = false;
+             }
+             render_cv_.notify_all();
+@@ -567,7 +585,10 @@ struct Live {
+         const auto from = std::chrono::steady_clock::now();
+         std::unique_lock<std::mutex> lock(render_mu_);
+         render_cv_.wait(lock, [this] { return !render_job_; });
+-        render_wait_ns += ns_since(from);
++        const std::uint64_t game_waited = ns_since(from);
++        render_wait_ns += game_waited;
++        overlap_totals_[render_overlap && overlap_ab_off_.load() == 0 ? 0 : 1].game_wait_ns +=
++            game_waited;
+         vram_invalidated += job_invalidated_;
+         palette_changes += job_palette_changes_;
+         backgrounds += job_backgrounds_;
+@@ -740,6 +761,29 @@ struct Live {
+                         "%.2f ms, draw %.2f ms\n",
+                         per(rt_decode_ns.load(), rt_decode_at_), per(rt_finish_ns.load(), rt_finish_at_),
+                         per(rt_cut_ns.load(), rt_cut_at_), per(rt_draw_ns.load(), rt_draw_at_));
++            std::lock_guard<std::mutex> lock(render_mu_);
++            std::printf("render thread worst: %.1f ms, %u of %.0f renders over 33 ms (%s)\n",
++                        static_cast<double>(rt_worst_ns_) / 1e6, rt_over_33_, n,
++                        !render_overlap          ? "no overlap"
++                        : overlap_ab_off_.load() ? "a/b: no overlap now"
++                                                 : "overlapping the GPU");
++            rt_worst_ns_ = 0;
++            rt_over_33_ = 0;
++            for (int k = 0; k < 2 && overlap_ab_s > 0; ++k) {
++                const OverlapTotals& t = overlap_totals_[k];
++                if (!t.renders)
++                    continue;
++                const double r = static_cast<double>(t.renders) * 1e6;
++                std::printf("overlap a/b totals: %s: %llu renders, render thread %.2f ms each "
++                            "(gpu wait %.2f), worst %.1f ms, %llu over 33 ms, game thread waited "
++                            "%.2f ms each\n",
++                            k == 0 ? "OVERLAP" : "TAKE TURNS",
++                            static_cast<unsigned long long>(t.renders),
++                            static_cast<double>(t.job_ns) / r, static_cast<double>(t.wait_ns) / r,
++                            static_cast<double>(t.worst_ns) / 1e6,
++                            static_cast<unsigned long long>(t.over_33),
++                            static_cast<double>(t.game_wait_ns) / r);
++            }
+         }
+         rt_jobs_at_ = rt_jobs_.load();
+         rt_decode_at_ = rt_decode_ns.load();
+@@ -932,6 +976,16 @@ struct Live {
+                             static_cast<double>(guest_cycles) / 200e6);
+             }
+         }
++        // SpidermanDC-nx: --overlap-ab N turns --render-overlap on and off in turn, N seconds of
++        // game time each, logged, totalled apart and named on the FPS counter.
++        if (render_overlap && overlap_ab_s > 0) {
++            const int off = static_cast<int>(static_cast<double>(guest_cycles) / 200e6 / overlap_ab_s) & 1;
++            if (off != overlap_ab_off_.load()) {
++                overlap_ab_off_.store(off);
++                std::printf("overlap a/b: %s from %.1f s\n", off ? "TAKE TURNS" : "OVERLAP",
++                            static_cast<double>(guest_cycles) / 200e6);
++            }
++        }
+         // SpidermanDC-nx: --oit-ab N cycles Renderer::oit_variant every N seconds of game time (new
+         // gather and resolve, old gather, old resolve, both old), logged; each variant's GPU time
+         // is kept apart (Offscreen::oit_ab) and summed on every perf line.
+@@ -1203,7 +1257,7 @@ struct Live {
+     // since the pixels underneath are not on the CPU to blend with.
+     void draw_counter_tile(std::uint32_t frame_width) {
+         char line[112];
+-        std::snprintf(line, sizeof line, "%.1f FPS  %.2fX%s%s%s%s%s%s", fps_shown, speed_shown,
++        std::snprintf(line, sizeof line, "%.1f FPS  %.2fX%s%s%s%s%s%s%s", fps_shown, speed_shown, overlap_label(),
+                       present_ab_s_ > 0 ? (present_ab_wait_ ? "  WAIT" : "  NO WAIT") : "",
+                       translucency_ab_mode_.load() >= 0 ? "  " : "",
+                       translucency_ab_mode_.load() >= 0 ? translucency_label(translucency_ab_mode_.load()) : "",
+@@ -1694,7 +1748,7 @@ struct Live {
+     // stays the same size relative to the picture however the window is resized.
+     void draw_counter(std::uint32_t* px, std::uint32_t w, std::uint32_t h) {
+         char line[112];
+-        std::snprintf(line, sizeof line, "%.1f FPS  %.2fX%s%s%s%s%s%s", fps_shown, speed_shown,
++        std::snprintf(line, sizeof line, "%.1f FPS  %.2fX%s%s%s%s%s%s%s", fps_shown, speed_shown, overlap_label(),
+                       present_ab_s_ > 0 ? (present_ab_wait_ ? "  WAIT" : "  NO WAIT") : "",
+                       translucency_ab_mode_.load() >= 0 ? "  " : "",
+                       translucency_ab_mode_.load() >= 0 ? translucency_label(translucency_ab_mode_.load()) : "",
+@@ -1879,6 +1933,20 @@ struct Live {
+     std::atomic<int> translucency_ab_mode_{-1};  // CT2-nx: the a/b's mode now (read on the render thread)
+     int depth_ab_s_ = -1;            // CT2-nx: CT2_DEPTH_AB seconds, 0 off, -1 not read yet
+     std::atomic<int> depth_ab_mode_{-1};
++    bool render_overlap = false;         // SpidermanDC-nx: --render-overlap (Offscreen::set_in_flight)
++    int overlap_ab_s = 0;                // SpidermanDC-nx: --overlap-ab seconds, 0 off
++    std::atomic<int> overlap_ab_off_{0}; // SpidermanDC-nx: 1 while the a/b has the overlap off
++    struct OverlapTotals {               // SpidermanDC-nx: since start; [0] overlapping, [1] not
++        std::uint64_t renders = 0, job_ns = 0, wait_ns = 0, worst_ns = 0, over_33 = 0,
++                      game_wait_ns = 0;
++    } overlap_totals_[2];                // under render_mu_, as the next two
++    std::uint64_t rt_worst_ns_ = 0;      // the slowest render job since the last perf line
++    unsigned rt_over_33_ = 0;            // and how many took over 33 ms
++    const char* overlap_label() const {
++        return !render_overlap || overlap_ab_s <= 0 ? ""
++               : overlap_ab_off_.load()             ? "  TAKE TURNS"
++                                                    : "  OVERLAP";
++    }
+     int oit_ab_s = 0;                    // SpidermanDC-nx: --oit-ab seconds, 0 off
+     std::atomic<int> oit_ab_mode_{-1};   // SpidermanDC-nx: Renderer::oit_variant from the a/b  // CT2-nx: Renderer::depth_variant from the a/b
+     int capture_every_s_ = -1;       // CT2-nx: CT2_CAPTURE_EVERY seconds, 0 off, -1 not read yet
+@@ -2476,6 +2544,10 @@ void usage(const char* argv0, std::FILE* out) {
+         "  --sofdec-vtable ADDR   play Sofdec movies natively: ADDR is the guest's mwPly function\n"
+         "                         table (slots 5 to 8, 10, 11: destroy, start, stop, status,\n"
+         "                         pause, volume)\n"
++        "  --render-overlap       record the next frame while the GPU draws the last one (needs\n"
++        "                         the render thread); without it the two take turns\n"
++        "  --overlap-ab SECONDS   with --render-overlap: turn it off and on every SECONDS of\n"
++        "                         game time, totalled apart in the log, shown on the counter\n"
+         "  --oit-ab SECONDS       cycle the per-pixel translucency passes (new, old gather, old\n"
+         "                         resolve, both old) every SECONDS of game time, timed apart\n"
+         "  --letterbox-fill       draw a full-width opaque bar that stops one line above the\n"
+@@ -2956,6 +3028,8 @@ int main(int argc, char** argv) {
+     std::string sofdec_server;        // SpidermanDC-nx: --sofdec-server FUNCTION:CALLER
+     bool letterbox_fill = false;      // SpidermanDC-nx: --letterbox-fill
+     int oit_ab_s = 0;                 // SpidermanDC-nx: --oit-ab SECONDS
++    bool render_overlap = false;      // SpidermanDC-nx: --render-overlap
++    int overlap_ab_s = 0;             // SpidermanDC-nx: --overlap-ab SECONDS
+     bool quick_exit = false;          // SA-nx: --quick-exit, no end-of-run report
+     bool ta_tags = false;             // SA-nx Test 2.3: --ta-tags (TaTagDiag)
+     bool render_thread = true;        // SA-nx: --no-render-thread
+@@ -3111,6 +3185,10 @@ int main(int argc, char** argv) {
+             sofdec_server = argv[++i];
+         else if (!std::strcmp(argv[i], "--letterbox-fill"))
+             letterbox_fill = true;
++        else if (!std::strcmp(argv[i], "--render-overlap"))
++            render_overlap = true;
++        else if (!std::strcmp(argv[i], "--overlap-ab") && i + 1 < argc)
++            overlap_ab_s = std::max(0, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--oit-ab") && i + 1 < argc)
+             oit_ab_s = std::max(0, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--alt-config") && i + 1 < argc)
+@@ -3670,6 +3748,8 @@ int main(int argc, char** argv) {
+         live->capture_at = capture_at;
+         live->letterbox_fill = letterbox_fill;
+         live->oit_ab_s = oit_ab_s;
++        live->render_overlap = render_overlap;
++        live->overlap_ab_s = overlap_ab_s;
+         // The window names the title being run. The config is the only place that name is written
+         // down for a human, and a config without one still gets a window with a name on it.
+         // SA-nx: the port menu's resolution applies in play from the first render (pick_target),

@@ -4,6 +4,30 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-21 (late night): two renders in flight (patch 0057), switch-test6
+
+The owner: "yes, build the overlapping version". Until now the render thread waited for the GPU to
+finish a frame before preparing the next one. With `--render-overlap` it waits only for the frame
+before that. What it gains on the Switch is a guess until switch-test6's log.
+
+PC checks:
+- `rcap` with `RCAP_OVERLAP` (new): two pictures drawn in turn, 1 to 9 frames without waiting, with
+  1 and 2 in flight, plus the frame before the last while the next is being recorded. 56 of 56 equal
+  at 1920x1440 on each of three captures; 36 of 36 with textures dropped before every frame.
+- The test catches breaks: with one shared vertex buffer 20 of 56 runs are wrong. With the barrier
+  removed the pictures still match on this GPU, but synchronization validation reports hazards.
+  The first version of the test missed the shared buffer; it only looked at the last frame.
+- Runs ov1 (`--render-overlap --overlap-ab 5`) and ov2_off (none), 1.5x, validation with
+  synchronization checks: the same messages in both, all from the window or from shutdown (window
+  depth image across presents, present semaphores, objects destroyed while in use), so older than
+  this patch and not fixed here. 22 of 27 screenshots identical; the others are four movie frames
+  and the menu's idle pose. 403 untranslated targets as before, 0 unmapped accesses.
+- Run ov3 (the shipped arguments, built from the patch set): exit 0, 0 error lines, 403 untranslated.
+- No speed measure on the PC: its GPU wait is 0.1 to 1.6 ms a render, so there is little to gain, and
+  the a/b stretches held different scenes.
+
+switch-test6: patch 0057 with `--overlap-ab 10` for this test only.
+
 ## 2026-12-21 (night): switch-test5 read, the new translucency passes kept
 
 switch-test5 (owner's log), clocks CPU 1020, GPU 307, memory 1331 MHz in all 27 lines, 1.5x in
