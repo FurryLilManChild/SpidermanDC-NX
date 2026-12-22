@@ -4,6 +4,47 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-22 (15:09 logs): switch-test12 on the Switch; 60 needs boosted clocks, and the helicopter chase is slow at 30
+
+The owner: 60 "looks GREAT" but needed CPU and GPU clocks; the helicopter chase (L3A1 to L3A5) is slow at 30 at stock. The
+decision: 60 may carry a "use with boosted clocks" note, but busy levels must hold 30 at stock. No build until they approve the plan.
+
+**30 at stock** (`spiderman.log`, 1020/307/1331, five-second readings with 100 or more passes): L3A3 4 of 13 under 0.97x, lowest
+0.84x (25.2 a second); L3A4 3 of 14, lowest 0.90x; L3A5 3 of 16, lowest 0.92x. In the CPU-bound ones the game thread is 81 to 95% busy, drawing
+20 to 29 ms a pass and logic about 8. The GPU at 1.5x (11 to 15 ms) and the render thread (12 to 18 ms) have room. Two of the L3A5 dips
+(log lines 2809 and 2948) are different: the game thread is half idle and "present" is 14 and 23%.
+
+**60**: L3A2 at 1581/768 held 59 or more in 41 of 50 readings. L3A3 did in 0 of 14 at 1581 and 3 of 21 at 1785. A drawing takes 11 to 13 ms
+there (median), up to 21.
+
+**Where the drawing goes** (stacks_slow under the drawing, 3,869 samples; all clocks and some loading are in it, and the profile keeps
+only the 2,500 most common stacks):
+
+| Share | What |
+|---|---|
+| 29% | 0x0C1713E0, the mesh transform: stack reloads 35% of its samples, RAM loads 26%, integer work 27%, float under 1% |
+| 26% | 0x0C18CB20, which copies finished vertices into the store queues |
+| 14% | the store queue behind it: sq_flush, resolve, Ta::feed (part of the last comes from channel 2 DMA) |
+| 8% | the interpreter: 104,772 untranslated calls. 0x0C0BB0A0 29,354 times; 0x0C089D40, 0x0C089AE0, 0x0C0E6A9C, 0x0C089E80 next |
+| 5% | 0x0C16CD8C |
+| 5% | 0x0C1931F0 |
+| 2% | HalfStep::read freeing memory |
+
+Outside the drawing, presenting is about 6% of the game thread at stock: each refresh queues a picture, also when it is the one
+already on screen. Its fence wait is on the game thread too (svcWaitSynchronization under Window::begin_frame).
+
+In the generated code the RAM base and mask are reloaded from the stack at most accesses, the RAM path sits out of line, and T is
+stored to the context at each compare. PGO, a constant mask and T liveness each aim at that.
+
+**Autosave** wrote on the Switch at every new part and checkpoint, 0.12 to 0.23 ms on the game thread, and on the two-minute timer (560 s
+to 680 s, same checkpoint). Loading one back is not in the log. The log ends with a report: the window was closed.
+
+**Chansey's base (ideas only)**: PGO plus LTO took Beautiful Katamari's main thread from 9.81 to 5.18 ms (bolt-switch.md) and gave 9.2% fps
+in Sonic Transformed; hand natives only past a gate the two vertex functions pass; a swap interval that holds a picture for two
+refreshes; a fourth core through a forwarder (not our limit: core 1 is).
+
+**Proposed, waiting for the owner**: seeds, no repeated presents, a native vertex writer; then PGO; then the mesh transform.
+
 ## 2026-12-22 (12:05 logs): switch-test11 on the Switch; the 60 fps pilot goes on with drawing twice (0067)
 
 **switch-test11** (`spiderman.log`; the owner: "the new options I tried all seemed to work"). Clocks stock in every
