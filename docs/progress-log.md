@@ -22,6 +22,10 @@ and off, light and heavy frames (heavy: half a translucent fragment or more per 
   cached memory on this PC (`Presenter::upload`, untouched by this patch). Switching between one and
   two renders in flight while the game runs was covered by runs ov1 and ov3.
 
+switch-test7: NRO 91,943,001 bytes, SHA-256
+faad8c426f8d746b731832f25124c6d25b8ee405c88ab6de2ce1f290c21e4f42, renderer in, ELF kept in
+`out/builds/switch-test7`. Not run on the Switch yet.
+
 ## 2026-12-21 (late night): two renders in flight (patch 0057), switch-test6
 
 The owner: "yes, build the overlapping version". Until now the render thread waited for the GPU to
