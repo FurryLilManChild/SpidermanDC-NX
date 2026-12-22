@@ -269,35 +269,47 @@ index 5a4c535..61ae2b4 100644
 +
  }  // namespace dream::sh4
 diff --git a/runtime/src/sh4/abi_bare.cpp b/runtime/src/sh4/abi_bare.cpp
-index 5bdefc5..b7e8111 100644
+index 5bdefc5..dace5b9 100644
 --- a/runtime/src/sh4/abi_bare.cpp
 +++ b/runtime/src/sh4/abi_bare.cpp
-@@ -329,6 +329,75 @@ bool parse_idle_callers(const std::string& text, std::vector<IdleCaller>& out) {
+@@ -329,6 +329,87 @@ bool parse_idle_callers(const std::string& text, std::vector<IdleCaller>& out) {
      return !out.empty();
  }
  
 +namespace {
 +RefreshWait g_refresh_wait;
++// In R1 while an interrupt is out: the target is in R2. An interrupt's return can come back to
++// this function's start rather than into it, and must not begin the wait again. R1 and R2 are the
++// guest function's own scratch registers, so they come back with the thread that waits.
++constexpr std::uint32_t kWaiting = 0x5EF5E5A1u;
 +
 +void refresh_wait_fn(Ctx& c, ::dream::Memory& m) {
 +    RefreshWait& w = g_refresh_wait;
 +    const std::uint32_t entry_pr = take_entry_pr(c, w.function);
-+    const std::uint32_t target = m.read32(w.counter) + c.r[4];
-+    ++w.stats.calls;
-+    c.cycles += 12;
-+    bool wait = true;
-+    if (w.drop)
-+        for (const std::uint32_t pr : w.droppable)
-+            if ((c.pr & 0x1FFFFFFFu) == pr) {
-+                wait = false;
-+                ++w.dropped;
-+            }
++    std::uint32_t target = c.r[2];
++    if (c.r[1] != kWaiting) {
++        const std::uint32_t now = m.read32(w.counter);
++        target = now + c.r[4];
++        ++w.stats.calls;
++        c.cycles += 12;
++        if (w.drop)
++            for (const std::uint32_t pr : w.droppable)
++                if ((c.pr & 0x1FFFFFFFu) == pr) {
++                    target = now;
++                    ++w.dropped;
++                }
++    }
 +    for (;;) {
 +        if (c.cycles >= c.next_event) {
 +            c.pc = w.function;
++            c.r[1] = kWaiting;
++            c.r[2] = target;
 +            deliver_irq(c, m);
 +        }
-+        if (!wait || m.read32(w.counter) >= target)
++        c.r[1] = m.read32(w.counter);  // as the guest function leaves them
++        c.r[2] = target;
++        c.r[3] = w.counter;
++        if (c.r[1] >= target)
 +            break;
 +        if (c.next_event > c.cycles && c.next_event != ~std::uint64_t{0}) {
 +            ++w.stats.skips;
@@ -349,24 +361,27 @@ index 5bdefc5..b7e8111 100644
      return g_idle_stats;
  }
 diff --git a/runtime/tests/test_idle_skip.cpp b/runtime/tests/test_idle_skip.cpp
-index 57330f7..57cbc58 100644
+index 57330f7..156b6fd 100644
 --- a/runtime/tests/test_idle_skip.cpp
 +++ b/runtime/tests/test_idle_skip.cpp
-@@ -61,3 +61,59 @@ TEST_CASE("idle skip: through a dispatcher, only the wait loop's call skips") {
+@@ -61,3 +61,75 @@ TEST_CASE("idle skip: through a dispatcher, only the wait loop's call skips") {
      m.write16(0x8C0F5000u, 0x0009);
      CHECK_FALSE(sh4::enable_idle_skip(m, 0x8C0F5000u, callers, error));
  }
 +
 +namespace {
 +void spin_stand_in(sh4::Ctx&, Memory&) {}
-+const sh4::FunctionEntry kSpin[] = {{0x0C0F6000u, spin_stand_in}};
++const sh4::FunctionEntry kSpin[] = {{.address = 0x0C0F6000u, .fn = spin_stand_in, .end = 0x0C0F6020u}};
 +
 +// A refresh every 1000 cycles.
 +struct Refresh final : sh4::Hooks {
 +    std::uint32_t counter = 0;
++    bool restart = false;  // return to the interrupted address, as the game's handler does
 +    void on_poll(sh4::Ctx& c, Memory& m) override {
 +        m.write32(counter, m.read32(counter) + 1);
 +        c.next_event += 1000;
++        if (restart)
++            sh4::nonlocal_return(c, m, c.pc);
 +    }
 +    void on_trapa(sh4::Ctx&, Memory&, std::uint32_t) override {}
 +    void on_rte(sh4::Ctx&, Memory&) override {}
@@ -410,5 +425,18 @@ index 57330f7..57cbc58 100644
 +    c.pr = 0x8C0F9000u;  // a menu's wait still waits
 +    sh4::call_indirect(c, m, 0x8C0F6000u);
 +    CHECK(m.read32(w.counter) == 11);
++
++    // An interrupt that restarts the function does not restart the wait.
++    hooks.restart = true;
++    const auto calls = sh4::refresh_wait().stats.calls;
++    c.r[4] = 3;
++    sh4::run_guest(c, m, 0x8C0F6000u);
++    CHECK(m.read32(w.counter) == 14);
++    CHECK(sh4::refresh_wait().stats.calls == calls + 1);
++    c.pr = 0x8C0F8004u;  // dropped, with an interrupt due: counted once, no wait
++    c.cycles = c.next_event;
++    sh4::run_guest(c, m, 0x8C0F6000u);
++    CHECK(m.read32(w.counter) == 15);
++    CHECK(sh4::refresh_wait().dropped == 2);
 +    sh4::set_hooks(before);
 +}

@@ -1,5 +1,24 @@
 # 60 fps: what the game allows, and LSFG
 
+**Measured on 2026-12-22 (PC, same recorded input): a true 60 is not a small change.** The part below this
+section was written before any run, and its "most of the game moves by time" is wrong for the player.
+
+| | 30 (as shipped) | 60 trial | Runs |
+|---|---|---|---|
+| Passes of the loop | one in two refreshes | one a refresh | w_base, w_sixty |
+| Running | 10.0 units a refresh | 20.0 | refreshes 9164 to 9212 |
+| Moving in a jump | 18.8 units a refresh | 37.5 | refresh 9980 |
+| Scripted scenes | 20 fps | GAME OVER: he runs off the first roof | p_base, p_sixty |
+
+- The player's speed is added once a pass, whatever the step at +0x80 says. Enemies, webs and the
+  timer were not measured.
+- The word at the player object +424 is set in scripted scenes. With the wait kept while it is set, the scene matched
+  the original exactly (q_sixty_152: same position, same frame count); play was still twice as fast.
+- **What it would take**: correct every per-pass movement, for the player and each kind of enemy and object. Large, and
+  each one can go wrong on its own. No estimate.
+- **So LSFG is the nearer way to a smoother picture**: it leaves the game at 30 and its logic untouched.
+- Kept from the trial: the clock jump over the loop's spin (always on). Its gain on the Switch is not measured yet.
+
 Read on 2026-12-22 from `1ST_READ.BIN` (disassembly), switch-test7's log and profile (stock clocks) and the
 owner's other ports' notes. Nothing here has been run yet: every "should" is a reading of the code.
 

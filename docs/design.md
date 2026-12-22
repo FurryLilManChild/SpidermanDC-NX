@@ -69,7 +69,7 @@ numbers, marked as such.
 | HUD in 16:9 | Patch 0061, `--hud`: wrappers on the game's two 2D submit functions move the HUD to the edges | **native** wrapper round the game's own HUD code | not measured: a few additions for about 17 strips a frame | Timer and boss bars to be seen in play |
 | Saves | VMU image file (`--vmu`), saved when quiet (patch 0031) | emulated device | ZombieRev-nx's per-block writes were 52% of slow samples before 0031 | keep |
 | Disc | GD-ROM through a CHD worker thread, 256-sector LRU with read-ahead | emulated drive, native reads | SA-nx: disc reads up to 11% of the game thread before the cache | check `SPEECH.STR` and movie streaming in the first Switch profile |
-| Vibration, autosave, cheats | Patches 0062 and 0063 | **emulation** of the pack's protocol, native motors; autosave and cheats write the game's own memory | not measured, not run | not built yet |
+| Vibration, autosave, cheats | Patches 0062 and 0063 | **emulation** of the pack's protocol, native motors; autosave and cheats write the game's own memory | not measured | switch-test11 |
 | Port menu | Minus on the Switch, F1 on the PC, the base's 0049 look; redrawn only on a change (patch 0060) | native | none in play | names and rows from port.cmake |
 
 ## How each piece is planned, and what it borrows
@@ -162,4 +162,4 @@ numbers, marked as such.
    add-on the original needed. Planned here as a base feature: a Maple vibration device in the
    controller's second slot that drives the Switch's HD rumble, with a controls-menu row to turn
    it off. Built after the PC boot loop; it goes to the base if it works.
-   Written in patch 0063, not built or run yet.
+   Written in patch 0063, run on the PC (the pack gets effects), not felt on a controller yet.

@@ -1,0 +1,102 @@
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index e05ac0a..149fcac 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -148,6 +148,53 @@ AutosaveHook g_autosave;
+ // SpidermanDC-nx: --vibration, the pack in the controller's second slot.
+ dream::maple::VibrationPack* g_vibration = nullptr;
+ 
++// SpidermanDC-nx: --watch, guest words written to a file once a refresh, to compare two runs.
++struct Watch {
++    struct Word {
++        std::uint32_t at, offset;
++        bool through;  // at holds a pointer
++    };
++    std::FILE* file = nullptr;
++    dream::Memory* memory = nullptr;
++    std::vector<Word> words;
++    std::uint64_t count = 0;
++    bool open(const std::string& spec, dream::Memory& m) {
++        const auto eq = spec.rfind('=');
++        if (eq == std::string::npos)
++            return false;
++        for (const char* p = spec.c_str() + eq + 1; *p;) {
++            Word w{0, 0, *p == '*'};
++            p += w.through;
++            char* end = nullptr;
++            w.at = static_cast<std::uint32_t>(std::strtoul(p, &end, 0));
++            if (end == p)
++                return false;
++            if (*end == '+')
++                w.offset = static_cast<std::uint32_t>(std::strtoul(end + 1, &end, 0));
++            p = *end == ',' ? end + 1 : end;
++            words.push_back(w);
++            if (*end && *end != ',')
++                return false;
++        }
++        memory = &m;
++        file = std::fopen(spec.substr(0, eq).c_str(), "w");
++        return file != nullptr;
++    }
++    void line() {
++        std::fprintf(file, "%llu", static_cast<unsigned long long>(count++));
++        for (const Word& w : words) {
++            const std::uint32_t base = w.through ? memory->read32(w.at) : w.at;
++            std::fprintf(file, " %d", base ? static_cast<std::int32_t>(memory->read32(base + w.offset)) : 0);
++        }
++        std::fputc('\n', file);
++    }
++    ~Watch() {
++        if (file)
++            std::fclose(file);
++    }
++};
++Watch g_watch;
++
+ // SpidermanDC-nx: --cheats (install_cheats, dream/runtime/cheats.h).
+ struct CheatHook {
+     dream::Cheats cheats;
+@@ -1192,6 +1239,8 @@ struct Live {
+             return false;
+         update_counter(guest_cycles);
+         pump_menu();
++        if (g_watch.file)
++            g_watch.line();
+         if (g_cheats.memory)
+             g_cheats.cheats.step(*g_cheats.memory);
+         if (g_vibration)
+@@ -2795,6 +2844,8 @@ void usage(const char* argv0, std::FILE* out) {
+         "                         function that drops objects outside the view, P the address of\n"
+         "                         its left and right plane normals (3 signed 16-bit words each,\n"
+         "                         4096 to 1.0); translate with --call-by-table F\n"
++        "  --watch FILE=W[,W...]  write guest words to FILE once a refresh; W is ADDR[+OFFSET], or\n"
++        "                         *ADDR+OFFSET through the pointer at ADDR\n"
+         "  --refresh-wait F:C[:PR,PR[:unless=P+O]]  F is a guest function that spins until the refresh counter at\n"
+         "                         C has gone up by R4: jump the clock instead. With PRs (return\n"
+         "                         addresses in the game's loop), a 60 FPS row that drops those waits,\n"
+@@ -3765,6 +3816,7 @@ int main(int argc, char** argv) {
+     int oit_ab_s = 0;                 // SpidermanDC-nx: --oit-ab SECONDS
+     bool render_overlap = false;      // SpidermanDC-nx: --render-overlap
+     std::string stick_camera;         // SpidermanDC-nx: --stick-camera (install_stick_camera)
++    std::string watch;                // SpidermanDC-nx: --watch
+     std::string refresh_wait;         // SpidermanDC-nx: --refresh-wait
+     std::string cheats_arg;           // SpidermanDC-nx: --cheats (install_cheats)
+     bool vibration = false;           // SpidermanDC-nx: --vibration
+@@ -3932,6 +3984,8 @@ int main(int argc, char** argv) {
+             stick_camera = argv[++i];
+         else if (!std::strcmp(argv[i], "--widescreen") && i + 1 < argc)
+             widescreen = argv[++i];
++        else if (!std::strcmp(argv[i], "--watch") && i + 1 < argc)
++            watch = argv[++i];
+         else if (!std::strcmp(argv[i], "--refresh-wait") && i + 1 < argc)
+             refresh_wait = argv[++i];
+         else if (!std::strcmp(argv[i], "--vibration"))
+@@ -4978,6 +5032,8 @@ int main(int argc, char** argv) {
+                 install_hud(sys.memory, hud);
+             if (!autosave.empty())
+                 install_autosave(sys.memory, autosave, card_ptr);
++            if (!watch.empty() && !g_watch.open(watch, sys.memory))
++                std::printf("watch: --watch %s ignored\n", watch.c_str());
+             if (!refresh_wait.empty()) {
+                 dream::sh4::RefreshWait w;
+                 const bool ok = dream::sh4::parse_refresh_wait(refresh_wait, w) &&

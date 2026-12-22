@@ -4,6 +4,47 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-22 (night): autosave, cheats and vibration run on the PC; 60 fps measured; switch-test11
+
+The owner freed the PC. The first run stuck at the first loading screen, and looking at the pictures found that the
+unlocks did nothing. Patches 0064 (corrected), 0065 and 0066.
+
+**The cause behind three faults.** When an interrupt switches threads inside a guest function, the host frames are
+dropped and the guest function finishes from its resume entry. Native code wrapped round such a function
+loses everything after the call.
+
+| Fault | Seen in | Fix |
+|---|---|---|
+| Stuck at the loading screen: the native refresh wait began again at each interrupt | auto11a | the target stays in R1/R2, the guest function's own scratch registers (0064); auto11b plays |
+| Unlocks hidden as soon as the menus waited: Storyboards locked, "????" in the character viewer | gal12 | `scope_function` (0065): the guest function gets a return address of ours. gal13 shows all |
+| The first autosave dropped its log line and one call of the tick function | auto11b | the guest's check and save run as steps, then the tick function starts again: auto14 "made the save file on the card (save 0)" |
+
+The 16:9 HUD hooks (0061) had the same weakness, never seen to go wrong, and use `scope_function` now (c3wide: "17
+strips moved to the edges").
+
+**Checked on the PC** (screens or card file, not only log lines):
+
+- Autosave: made at 122 s, in the level's loading (auto14); loaded from VMU OPTIONS, "LOAD SUCCESSFUL", CONTINUE starts the
+  level (load13); off, no file (off11); a player's save in slot 8, "left alone" and the card the same byte for byte (man12).
+- Unlocks on: the card differs from one made without them in one byte of the file's time (auto13), and the progress in the
+  level holds the real values.
+- Cheats: INVULNERABLE, UNLIMITED WEBBING, PULSATING HEAD words set in play (cheat11), STICK and TOON SPIDEY seen (c2, c3wide).
+- Vibration: the game sends effects ("vibration pack: 3 effects"). Not felt on a controller.
+- **Not seen**: a second autosave after two minutes. time14 stood still for two minutes with nothing new to save, and
+  rightly wrote nothing. J JAMES JEWETT, WHAT IF and LEVEL SELECT were on without errors, their effect not looked for.
+
+**60 fps** (`docs/framerate-study.md`): the loop does run at 60, but the player moves by the pass, not by time: 20.0
+units a refresh against 10.0 (w_sixty, w_base). Scripted scenes run at 20 and break at 60 (p_sixty: off the first roof,
+GAME OVER). The row is left out of the game's arguments; the clock jump over the spin stays, for everyone.
+
+`--watch FILE=W,...` (0066) writes guest words once a refresh, which is what showed it.
+
+switch-test11: patches 0062 to 0066 on top of switch-test10. NRO 92,053,593 bytes, SHA-256
+b8ba8f5b6c0abaa4234e66510bd000a4d471aa325acf21a2a03dcb488127c459, renderer in (`vkCreateInstance`), `--refresh-wait` without the
+60 fps address, ELF kept in `out/builds/switch-test11`. Built in 3 min. Not run on the Switch yet.
+
+The owner: keep piloting true 60 for the build after this one; if it is too much work, LSFG.
+
 ## 2026-12-22 (evening): autosave, cheats and vibration written (0062, 0063); 60 fps and LSFG studied
 
 The owner: cheats and vibration in the next build, 60 fps before other GPU spending, no gyro, no movie

@@ -1,0 +1,632 @@
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 607a1c4..e05ac0a 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -118,8 +118,8 @@ WidescreenHook g_widescreen;
+ // runs, the x of every strip it submits is moved to the side it is on. In the arguments, because
+ // the strips go straight to the Tile Accelerator, where they could not be changed any more.
+ struct HudHook {
+-    dream::sh4::GuestFn draw = nullptr, middle = nullptr, rect = nullptr, quad = nullptr;
+-    bool moving = false;
++    dream::sh4::GuestFn rect = nullptr, quad = nullptr;
++    bool moving = false, middle = false;  // drawing the HUD; a part of it that stays
+     unsigned moved = 0, last = ~0u;  // strips this frame and the last one, for the log
+     int logged = 0;
+ };
+@@ -128,11 +128,14 @@ HudHook g_hud;
+ // SpidermanDC-nx: --autosave (install_autosave). The game's progress goes into one of its own save
+ // slots, in the card image, with no guest code running and the file written by a thread.
+ struct AutosaveHook {
+-    dream::sh4::GuestFn tick = nullptr, done = nullptr, check = nullptr, save = nullptr;
++    dream::sh4::GuestFn tick = nullptr;
+     dream::maple::MemoryCard* card = nullptr;
+     bool on = false;      // from the port menu
+     bool played = false;  // the progress in memory is a player's, not a demo's or a menu's
+     bool gave_up = false;
++    int making = 0;  // the guest is making the file: 1 its check of the card runs, 2 its save
++    dream::sh4::Ctx was;  // before that
++    std::uint32_t tick_at = 0, check_at = 0, save_at = 0;
+     std::uint32_t block = 0, size = 0, key = 0, key_size = 0, name = 0, buffer = 0, slots = 0,
+                   slot = 0;
+     std::uint32_t copy[3]{};  // from, to, bytes: what else a new file needs in the buffer
+@@ -146,11 +149,9 @@ AutosaveHook g_autosave;
+ dream::maple::VibrationPack* g_vibration = nullptr;
+ 
+ // SpidermanDC-nx: --cheats (install_cheats, dream/runtime/cheats.h).
+-constexpr std::size_t kCheatReal = 6;
+ struct CheatHook {
+     dream::Cheats cheats;
+     dream::Memory* memory = nullptr;  // set once it is offered
+-    dream::sh4::GuestFn menus = nullptr, done = nullptr, real[kCheatReal]{};
+ };
+ CheatHook g_cheats;
+ }  // namespace
+@@ -2794,9 +2795,10 @@ void usage(const char* argv0, std::FILE* out) {
+         "                         function that drops objects outside the view, P the address of\n"
+         "                         its left and right plane normals (3 signed 16-bit words each,\n"
+         "                         4096 to 1.0); translate with --call-by-table F\n"
+-        "  --refresh-wait F:C[:PR,PR]  F is a guest function that spins until the refresh counter at\n"
++        "  --refresh-wait F:C[:PR,PR[:unless=P+O]]  F is a guest function that spins until the refresh counter at\n"
+         "                         C has gone up by R4: jump the clock instead. With PRs (return\n"
+-        "                         addresses in the game's loop), a 60 FPS row that drops those waits.\n"
++        "                         addresses in the game's loop), a 60 FPS row that drops those waits,\n"
++        "                         but not while the word at (pointer at P) + O is set.\n"
+         "                         Translate with --call-by-table F\n"
+         "  --vibration            a vibration pack in the controller's second slot, played on the\n"
+         "                         host's pad, with a VIBRATION row in the port menu\n"
+@@ -3332,39 +3334,27 @@ void install_widescreen(dream::Memory& m, const std::string& spec) {
+ 
+ #ifdef DREAM_WITH_RENDERER
+ // Sets HudHook::moving for one call, also when the guest leaves it by a non-local return.
+-struct HudMoving {
+-    bool before = g_hud.moving;
+-    explicit HudMoving(bool on) { g_hud.moving = on; }
+-    ~HudMoving() { g_hud.moving = before; }
+-};
+-
+-void hud_draw(dream::sh4::Ctx& c, dream::Memory& m) {
++void hud_draw_in(dream::sh4::Ctx&, dream::Memory&) {
++    g_hud.moving = g_widescreen.on;
++    g_hud.moved = 0;
++}
++void hud_draw_out(dream::sh4::Ctx&, dream::Memory&) {
+     HudHook& h = g_hud;
+-    if (!g_widescreen.on) {
+-        h.draw(c, m);
+-        return;
+-    }
+-    h.moved = 0;
+-    {
+-        const HudMoving on(true);
+-        h.draw(c, m);
+-    }
+-    if (h.moved != h.last && h.logged < 20) {
++    if (h.moving && h.moved != h.last && h.logged < 20) {
+         ++h.logged;
+         std::printf("hud: %u strips moved to the edges\n", h.moved);
+     }
+-    h.last = h.moved;
+-}
+-
+-void hud_middle(dream::sh4::Ctx& c, dream::Memory& m) {
+-    const HudMoving off(false);
+-    g_hud.middle(c, m);
++    if (h.moving)
++        h.last = h.moved;
++    h.moving = false;
+ }
++void hud_middle_in(dream::sh4::Ctx&, dream::Memory&) { g_hud.middle = true; }
++void hud_middle_out(dream::sh4::Ctx&, dream::Memory&) { g_hud.middle = false; }
+ 
+ // x, y, width and height in FR4 to FR7.
+ void hud_rect(dream::sh4::Ctx& c, dream::Memory& m) {
+     HudHook& h = g_hud;
+-    if (h.moving) {
++    if (h.moving && !h.middle) {
+         ++h.moved;
+         c.fr[4] += dream::render::hud_shift(c.fr[4], c.fr[4] + c.fr[6], 640.0f);
+     }
+@@ -3374,7 +3364,7 @@ void hud_rect(dream::sh4::Ctx& c, dream::Memory& m) {
+ // Four corners of x, y, u, v: FR4 to FR11, then the stack.
+ void hud_quad(dream::sh4::Ctx& c, dream::Memory& m) {
+     HudHook& h = g_hud;
+-    if (h.moving) {
++    if (h.moving && !h.middle) {
+         ++h.moved;
+         const std::uint32_t at[2] = {c.r[15], c.r[15] + 16};
+         const float x2 = std::bit_cast<float>(m.read32(at[0]));
+@@ -3402,20 +3392,18 @@ void install_hud(dream::Memory& m, const std::string& spec) {
+         p = *end == ':' ? end + 1 : "";
+     }
+     const auto find = [&](std::uint32_t a) { return a ? dream::sh4::find_function(a, &m) : nullptr; };
+-    h.draw = find(fn[0]);
+     h.rect = find(fn[1]);
+     h.quad = find(fn[2]);
+-    h.middle = find(fn[3]);
+-    if (!h.draw || !h.rect || !h.quad || (fn[3] && !h.middle)) {
++    if (!find(fn[0]) || !h.rect || !h.quad || (fn[3] && !find(fn[3]))) {
+         std::printf("hud: --hud %s ignored (needs DRAW:RECT:QUAD[:MIDDLE], all translated)\n",
+                     spec.c_str());
+         return;
+     }
+-    dream::sh4::override_function(fn[0], hud_draw);
++    dream::sh4::scope_function(m, fn[0], hud_draw_in, hud_draw_out);
+     dream::sh4::override_function(fn[1], hud_rect);
+     dream::sh4::override_function(fn[2], hud_quad);
+-    if (h.middle)
+-        dream::sh4::override_function(fn[3], hud_middle);
++    if (fn[3])
++        dream::sh4::scope_function(m, fn[3], hud_middle_in, hud_middle_out);
+     std::printf("hud: at the edges in 16:9 (%s)\n", spec.c_str());
+ #else
+     (void)m, (void)spec;
+@@ -3434,22 +3422,38 @@ std::uint32_t autosave_sum(const std::uint8_t* p, std::size_t size) {
+     return n | 1u;
+ }
+ 
+-// A call of the guest's own code from between two of its instructions: every register as it was.
+-std::uint32_t autosave_call(dream::sh4::GuestFn fn, dream::sh4::Ctx& c, dream::Memory& m) {
+-    const dream::sh4::Ctx was = c;
+-    fn(c, m);
++// Making the save file, once a card: the guest's own check and save routines, which read the icon
++// from the disc and wait for the card, run from the start of the tick function. When the last of
++// them returns, every register goes back and the tick function starts again.
++void autosave_step(dream::sh4::Ctx& c, dream::Memory& m) {
++    AutosaveHook& h = g_autosave;
++    if (!h.making)
++        return;  // the player's own save screen
+     const std::uint32_t result = c.r[0];
+-    std::copy(std::begin(was.r), std::end(was.r), std::begin(c.r));
+-    std::copy(std::begin(was.fr), std::end(was.fr), std::begin(c.fr));
+-    c.pr = was.pr, c.mach = was.mach, c.macl = was.macl, c.fpul = was.fpul, c.t = was.t;
+-    return result;
++    c = [&] {
++        dream::sh4::Ctx was = h.was;
++        was.cycles = c.cycles, was.next_event = c.next_event;
++        return was;
++    }();
++    if (h.making == 1 && result == 1) {
++        h.making = 2;
++        dream::sh4::nonlocal_return(c, m, h.save_at);
++    }
++    h.gave_up = h.making == 1 || result != 0;
++    std::printf("autosave: %s the save file on the card (%s %d)\n",
++                h.gave_up ? "could not make" : "made", h.making == 1 ? "check" : "save",
++                static_cast<std::int32_t>(result));
++    h.making = 0;
++    dream::sh4::nonlocal_return(c, m, h.tick_at);
+ }
++void autosave_begin(dream::sh4::Ctx&, dream::Memory&) {}
+ 
+-void autosave_now(dream::sh4::Ctx& c, dream::Memory& m) {
++// True when the card has no save file yet, and the guest's buffer is ready to make it (`make`).
++bool autosave_now(dream::sh4::Ctx& c, dream::Memory& m, bool make) {
+     static constexpr char kName[9] = "AUTOSAVE";
+     AutosaveHook& h = g_autosave;
+     if (!h.on || h.gave_up || h.card->busy())
+-        return;
++        return false;
+     std::vector<std::uint8_t> now(h.size);
+     for (std::uint32_t i = 0; i < h.size; i += 4) {
+         const std::uint32_t w = m.read32(h.block + i);
+@@ -3457,7 +3461,7 @@ void autosave_now(dream::sh4::Ctx& c, dream::Memory& m) {
+     }
+     const double at = static_cast<double>(c.cycles) / 200e6;
+     if (!h.clock.due(now.data(), now.size(), h.key, h.key_size, at))
+-        return;
++        return false;
+     h.clock.done(now.data(), now.size(), at);
+     const auto level = [&](const std::uint8_t* p) {
+         const char* s = reinterpret_cast<const char*>(p + h.key);
+@@ -3475,9 +3479,11 @@ void autosave_now(dream::sh4::Ctx& c, dream::Memory& m) {
+     if (found == VmsFile::Found::Bad || (found == VmsFile::Found::Ok && f.size < to - f.data + h.size)) {
+         h.gave_up = true;
+         std::printf("autosave: the card's %s is not as expected, left alone\n", h.file.c_str());
+-        return;
++        return false;
+     }
+     if (found == VmsFile::Found::None) {
++        if (!make)
++            return false;
+         // The first save on this card: the guest makes the file, with its icon and directory
+         // entry, from a buffer holding this slot and nothing else.
+         for (std::uint32_t i = 0; i < h.slot * h.size; i += 4) m.write32(h.buffer + h.slots + i, 0);
+@@ -3487,13 +3493,9 @@ void autosave_now(dream::sh4::Ctx& c, dream::Memory& m) {
+             m.write32(h.buffer + h.slots + h.slot * h.size + i, w);
+         }
+         for (std::uint32_t i = 0; i < h.copy[2]; ++i) m.write8(h.copy[1] + i, m.read8(h.copy[0] + i));
+-        const std::uint32_t card = autosave_call(h.check, c, m);
+-        const std::uint32_t failed = card == 1 ? autosave_call(h.save, c, m) : 1;
+-        h.gave_up = failed != 0;
+-        std::printf("autosave: %s the save file on the card (%s, slot %u; card %d)\n",
+-                    failed ? "could not make" : "made", level(now.data()).c_str(), h.slot + 1,
+-                    static_cast<std::int32_t>(card));
+-        return;
++        std::printf("autosave: %.0f s, making the save file, slot %u, level %s\n", at, h.slot + 1,
++                    level(now.data()).c_str());
++        return true;
+     }
+     const std::uint8_t* const old = f.bytes.data() + to;
+     std::uint32_t head;
+@@ -3502,14 +3504,14 @@ void autosave_now(dream::sh4::Ctx& c, dream::Memory& m) {
+         if (std::memcmp(old + h.name, kName, sizeof kName) != 0) {
+             h.gave_up = true;
+             std::printf("autosave: slot %u holds a save of the player's, left alone\n", h.slot + 1);
+-            return;
++            return false;
+         }
+         // A new game does not take the place of an old one before its first level is done.
+         if (level(now.data()) == h.first && level(old) != h.first)
+-            return;
++            return false;
+     }
+     if (std::equal(now.begin(), now.end(), old))
+-        return;
++        return false;
+     std::copy(now.begin(), now.end(), f.bytes.begin() + static_cast<std::ptrdiff_t>(to));
+     f.seal();
+     for (std::size_t i = 0; i < f.blocks.size(); ++i)
+@@ -3521,24 +3523,29 @@ void autosave_now(dream::sh4::Ctx& c, dream::Memory& m) {
+                 level(now.data()).c_str(), *point ? point : "none",
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                     .count());
++    return false;
+ }
+ 
+ // Once a frame in play. The demo and the like run the same loop: `skip` tells them apart.
+ void autosave_tick(dream::sh4::Ctx& c, dream::Memory& m) {
+     AutosaveHook& h = g_autosave;
++    if (g_cheats.memory)
++        g_cheats.cheats.enter_menus(m, false);  // in play, whichever way the menus were left
+     h.played = std::all_of(h.skip.begin(), h.skip.end(),
+                            [&](std::uint32_t a) { return m.read32(a) == 0; });
+-    if (h.played)
+-        autosave_now(c, m);
++    if (h.played && autosave_now(c, m, true)) {
++        h.making = 1;
++        h.was = c;
++        dream::sh4::nonlocal_return(c, m, h.check_at);
++    }
+     h.tick(c, m);
+ }
+ 
+ // The end of a level and the way back to the menus, where the last level's result is taken.
+ void autosave_done(dream::sh4::Ctx& c, dream::Memory& m) {
+     AutosaveHook& h = g_autosave;
+-    h.done(c, m);
+     if (h.played)
+-        autosave_now(c, m);
++        autosave_now(c, m, false);
+     h.played = false;
+ }
+ 
+@@ -3591,8 +3598,8 @@ void install_autosave(dream::Memory& m, const std::string& spec, dream::maple::M
+     }
+     const auto find = [&](std::uint32_t a) { return a ? dream::sh4::find_function(a, &m) : nullptr; };
+     const dream::sh4::GuestFn tick = find(fn[0]);
+-    h.done = find(fn[1]), h.check = find(fn[2]), h.save = find(fn[3]);
+-    if (!card || !tick || !h.done || !h.check || !h.save || !h.block || !h.buffer || h.size < 8 ||
++    h.tick_at = fn[0], h.check_at = fn[2], h.save_at = fn[3];
++    if (!card || !tick || !find(fn[1]) || !find(fn[2]) || !find(fn[3]) || !h.block || !h.buffer || h.size < 8 ||
+         h.size % 4 || h.key + h.key_size > h.size || h.key_size < 10 || h.name + 9 > h.size ||
+         h.file.empty()) {
+         std::printf("autosave: not offered (%s)\n", card ? "--autosave is incomplete" : "no memory card");
+@@ -3600,60 +3607,35 @@ void install_autosave(dream::Memory& m, const std::string& spec, dream::maple::M
+     }
+     h.card = card;
+     dream::sh4::override_function(fn[0], autosave_tick);
+-    dream::sh4::override_function(fn[1], autosave_done);
++    dream::sh4::scope_function(m, fn[1], autosave_begin, autosave_done);
++    dream::sh4::scope_function(m, fn[2], autosave_begin, autosave_step);
++    dream::sh4::scope_function(m, fn[3], autosave_begin, autosave_step);
+     h.tick = tick;
+     std::printf("autosave: offered (%s, slot %u)\n", h.file.c_str(), h.slot + 1);
+ }
+ 
+-// SpidermanDC-nx: the unlocks out of sight while a guest function runs, however it is left.
+-struct CheatsHidden {
+-    dream::Memory& m;
+-    explicit CheatsHidden(dream::Memory& mem) : m(mem) { g_cheats.cheats.hide_unlocks(m, true); }
+-    ~CheatsHidden() { g_cheats.cheats.hide_unlocks(m, false); }
+-};
+-void cheats_menus(dream::sh4::Ctx& c, dream::Memory& m) {
+-    struct Menus {
+-        dream::Memory& m;
+-        ~Menus() { g_cheats.cheats.enter_menus(m, false); }
+-    } menus{m};
+-    g_cheats.cheats.enter_menus(m, true);
+-    g_cheats.menus(c, m);
+-}
+-void cheats_done(dream::sh4::Ctx& c, dream::Memory& m) {
+-    const CheatsHidden hidden(m);
+-    g_cheats.done(c, m);
+-}
+-template <std::size_t I>
+-void cheats_real(dream::sh4::Ctx& c, dream::Memory& m) {
+-    const CheatsHidden hidden(m);
+-    g_cheats.real[I](c, m);
+-}
++// SpidermanDC-nx: the unlocks show between these two, and are out of sight between the next two.
++void cheats_menus_in(dream::sh4::Ctx&, dream::Memory& m) { g_cheats.cheats.enter_menus(m, true); }
++void cheats_menus_out(dream::sh4::Ctx&, dream::Memory& m) { g_cheats.cheats.enter_menus(m, false); }
++void cheats_hide(dream::sh4::Ctx&, dream::Memory& m) { g_cheats.cheats.hide_unlocks(m, true); }
++void cheats_unhide(dream::sh4::Ctx&, dream::Memory& m) { g_cheats.cheats.hide_unlocks(m, false); }
+ 
+ // After install_autosave: the two share `done`, and the autosave must run inside this one.
+ void install_cheats(dream::Memory& m, const std::string& spec) {
+     CheatHook& h = g_cheats;
+-    static constexpr dream::sh4::GuestFn kReal[kCheatReal] = {
+-        cheats_real<0>, cheats_real<1>, cheats_real<2>,
+-        cheats_real<3>, cheats_real<4>, cheats_real<5>};
+-    bool ok = h.cheats.parse(spec) && h.cheats.real.size() <= kCheatReal;
+-    const auto find = [&](std::uint32_t a) {
+-        const dream::sh4::GuestFn f = a ? dream::sh4::find_function(a, &m) : nullptr;
+-        ok = ok && f;
+-        return f;
+-    };
+-    if (ok) {
+-        h.menus = find(h.cheats.menus);
+-        h.done = find(h.cheats.done);
+-        for (std::size_t i = 0; i < h.cheats.real.size(); ++i) h.real[i] = find(h.cheats.real[i]);
+-    }
++    bool ok = h.cheats.parse(spec);
++    const auto there = [&](std::uint32_t a) { return a && dream::sh4::find_function(a, &m); };
++    ok = ok && there(h.cheats.menus) && there(h.cheats.done);
++    for (const std::uint32_t a : h.cheats.real) ok = ok && there(a);
++    using dream::sh4::scope_function;
++    ok = ok && scope_function(m, h.cheats.menus, cheats_menus_in, cheats_menus_out) &&
++         scope_function(m, h.cheats.done, cheats_hide, cheats_unhide);
++    for (const std::uint32_t a : h.cheats.real)
++        ok = ok && scope_function(m, a, cheats_hide, cheats_unhide);
+     if (!ok) {
+         std::printf("cheats: not offered (--cheats is incomplete)\n");
+         return;
+     }
+-    dream::sh4::override_function(h.cheats.menus, cheats_menus);
+-    dream::sh4::override_function(h.cheats.done, cheats_done);
+-    for (std::size_t i = 0; i < h.cheats.real.size(); ++i)
+-        dream::sh4::override_function(h.cheats.real[i], kReal[i]);
+     h.memory = &m;
+     std::printf("cheats: %zu offered\n", h.cheats.items.size());
+ }
+diff --git a/runtime/include/dream/runtime/sh4/idle_skip.h b/runtime/include/dream/runtime/sh4/idle_skip.h
+index 61ae2b4..dcff72a 100644
+--- a/runtime/include/dream/runtime/sh4/idle_skip.h
++++ b/runtime/include/dream/runtime/sh4/idle_skip.h
+@@ -53,11 +53,14 @@ const IdleSkipStats& idle_skip_stats() noexcept;
+ struct RefreshWait {
+     std::uint32_t function = 0, counter = 0;
+     std::vector<std::uint32_t> droppable;
++    // Waits are kept while the word at (the pointer at `unless`) + `unless_offset` is not 0, or the
++    // pointer is: a game's scripted scenes may count passes of its loop.
++    std::uint32_t unless = 0, unless_offset = 0;
+     bool drop = false;
+     IdleSkipStats stats;       // skips and cycles: clock jumps
+     std::uint64_t dropped = 0;
+ };
+-// FUNCTION:COUNTER[:PR,PR,...] in C notation.
++// FUNCTION:COUNTER[:PR,PR,...[:unless=POINTER+OFFSET]] in C notation.
+ bool parse_refresh_wait(const std::string& text, RefreshWait& out);
+ // False when the function has no translation. The one in force is refresh_wait().
+ bool enable_refresh_wait(::dream::Memory& m, const RefreshWait& w);
+diff --git a/runtime/include/dream/runtime/sh4/native_override.h b/runtime/include/dream/runtime/sh4/native_override.h
+index f3d5cdd..e351247 100644
+--- a/runtime/include/dream/runtime/sh4/native_override.h
++++ b/runtime/include/dream/runtime/sh4/native_override.h
+@@ -17,6 +17,13 @@ void register_native_override(std::uint32_t address, GuestFn fn) noexcept;
+ // SpidermanDC-nx: the same, after the tables are registered (from the launcher, for an address
+ // read from guest memory). Returns the replaced function, or null when nothing is at `address`.
+ GuestFn override_function(std::uint32_t address, GuestFn fn) noexcept;
++// SpidermanDC-nx: native code before and after a guest function that may wait. A wrapper that calls
++// the original and then does more is not enough: when an interrupt switches threads inside it, the
++// host frames are dropped and the guest function finishes without them. Here the function gets a
++// return address of ours, so `leave` runs when it really returns. One left without returning (a
++// longjmp) counts as left when a scoped function is next entered above it on the same stack.
++// False when nothing is translated at `address`.
++bool scope_function(::dream::Memory& m, std::uint32_t address, GuestFn enter, GuestFn leave);
+ // How many table entries the overrides replaced (for the log).
+ std::size_t native_overrides_applied() noexcept;
+ 
+diff --git a/runtime/src/sh4/abi_bare.cpp b/runtime/src/sh4/abi_bare.cpp
+index dace5b9..fa83e83 100644
+--- a/runtime/src/sh4/abi_bare.cpp
++++ b/runtime/src/sh4/abi_bare.cpp
+@@ -1,10 +1,12 @@
+ // Harness implementation of the emitted-code ABI: a function table, direct calls, and hard
+ // failures for anything that needs the real runtime (exceptions, interrupts, untranslated code).
++#include <array>
+ #include <map>
+ #include <algorithm>
+ #include <csetjmp>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <stdexcept>
+ #include <string>
+ #include <utility>
+@@ -345,7 +347,8 @@ void refresh_wait_fn(Ctx& c, ::dream::Memory& m) {
+         target = now + c.r[4];
+         ++w.stats.calls;
+         c.cycles += 12;
+-        if (w.drop)
++        const std::uint32_t object = w.drop && w.unless ? m.read32(w.unless) : 0;
++        if (w.drop && (!w.unless || (object && m.read32(object + w.unless_offset) == 0)))
+             for (const std::uint32_t pr : w.droppable)
+                 if ((c.pr & 0x1FFFFFFFu) == pr) {
+                     target = now;
+@@ -390,6 +393,10 @@ bool parse_refresh_wait(const std::string& text, RefreshWait& out) {
+     if (!number(out.function) || *at++ != ':' || !number(out.counter))
+         return false;
+     for (char next = ':'; *at; next = ',') {
++        if (next == ',' && !std::strncmp(at, ":unless=", 8)) {
++            at += 8;
++            return number(out.unless) && *at++ == '+' && number(out.unless_offset) && !*at;
++        }
+         std::uint32_t pr = 0;
+         if (*at++ != next || !number(pr))
+             return false;
+@@ -406,6 +413,80 @@ bool enable_refresh_wait(::dream::Memory& m, const RefreshWait& w) {
+     return true;
+ }
+ 
++namespace {
++// In the page of the BIOS hooks (hle/bios.h), where no guest code is.
++constexpr std::uint32_t kScopeReturn = 0x8C001010u;
++constexpr std::size_t kScopes = 16;
++struct Scope {
++    std::uint32_t address = 0;
++    GuestFn original = nullptr, enter = nullptr, leave = nullptr;
++};
++struct ScopeFrame {
++    std::size_t scope;
++    std::uint32_t sp, pr;
++};
++Scope g_scopes[kScopes];
++std::size_t g_scope_count = 0;
++std::vector<ScopeFrame> g_scope_frames;
++
++// The function whose stack pointer is back where it began: `leave`, and PR as its caller set it.
++void scope_return(Ctx& c, ::dream::Memory& m) {
++    for (std::size_t i = g_scope_frames.size(); i-- > 0;)
++        if (g_scope_frames[i].sp == c.r[15]) {
++            const ScopeFrame f = g_scope_frames[i];
++            g_scope_frames.erase(g_scope_frames.begin() + static_cast<std::ptrdiff_t>(i));
++            c.pr = f.pr;
++            g_scopes[f.scope].leave(c, m);
++            return;
++        }
++    throw std::runtime_error("scope_function: a return with no matching entry, r15 " + hex(c.r[15]));
++}
++
++void scope_enter(Ctx& c, ::dream::Memory& m, std::size_t n) {
++    const Scope& s = g_scopes[n];
++    const std::uint32_t entry_pr = take_entry_pr(c, s.address);
++    const std::uint32_t sp = c.r[15];
++    for (std::size_t i = g_scope_frames.size(); i-- > 0;) {
++        const ScopeFrame f = g_scope_frames[i];
++        const bool below = f.sp < sp || (f.sp == sp && c.pr != kScopeReturn);
++        if (below && sp - f.sp < 0x4000u) {
++            g_scope_frames.erase(g_scope_frames.begin() + static_cast<std::ptrdiff_t>(i));
++            g_scopes[f.scope].leave(c, m);
++        }
++    }
++    g_scope_frames.push_back({n, sp, c.pr});
++    s.enter(c, m);
++    c.pr = kScopeReturn;
++    s.original(c, m);
++    scope_return(c, m);
++    if (c.pr != entry_pr)
++        nonlocal_return(c, m, c.pr);
++}
++
++template <std::size_t N>
++void scope_fn(Ctx& c, ::dream::Memory& m) {
++    scope_enter(c, m, N);
++}
++template <std::size_t... N>
++constexpr std::array<GuestFn, sizeof...(N)> scope_fns(std::index_sequence<N...>) {
++    return {scope_fn<N>...};
++}
++}  // namespace
++
++bool scope_function(::dream::Memory& m, std::uint32_t address, GuestFn enter, GuestFn leave) {
++    static constexpr auto fns = scope_fns(std::make_index_sequence<kScopes>{});
++    const GuestFn original = find_function(address, &m);
++    if (!original || g_scope_count == kScopes)
++        return false;
++    if (g_scope_count == 0) {
++        const FunctionEntry hook{kScopeReturn, scope_return, nullptr, 0, kScopeReturn + 2, nullptr};
++        register_functions(&hook, 1);
++    }
++    g_scopes[g_scope_count] = {address & 0x1FFFFFFFu, original, enter, leave};
++    override_function(address, fns[g_scope_count++]);
++    return true;
++}
++
+ RefreshWait& refresh_wait() noexcept {
+     return g_refresh_wait;
+ }
+diff --git a/runtime/tests/test_idle_skip.cpp b/runtime/tests/test_idle_skip.cpp
+index 156b6fd..18e8d36 100644
+--- a/runtime/tests/test_idle_skip.cpp
++++ b/runtime/tests/test_idle_skip.cpp
+@@ -1,6 +1,7 @@
+ // DreamBase-NX (SpidermanDC-nx): idle skip through a shared dispatcher (PR@OFFSET=SAVED_PR).
+ #include "dream/runtime/sh4/abi.h"
+ #include "dream/runtime/sh4/idle_skip.h"
++#include "dream/runtime/sh4/native_override.h"
+ #include "dream/runtime/system.h"
+ 
+ #include "doctest.h"
+@@ -119,6 +120,27 @@ TEST_CASE("refresh wait: the clock jumps, and only the loop's calls can be dropp
+     sh4::call_indirect(c, m, 0x8C0F6000u);
+     CHECK(m.read32(w.counter) == 11);
+ 
++    // Kept while the object's word is set, and with no object.
++    auto& live = sh4::refresh_wait();
++    REQUIRE(sh4::parse_refresh_wait("0x0C0F6000:0x8C0F7000:0x0C0F8004:unless=0x8C0F7010+8", w));
++    CHECK(w.droppable.size() == 1);
++    CHECK_FALSE(sh4::parse_refresh_wait("0x0C0F6000:0x8C0F7000:0x0C0F8004:unless=0x8C0F7010", w));
++    live.unless = 0x8C0F7010u, live.unless_offset = 8;
++    c.pr = 0x8C0F8004u;
++    c.r[4] = 1;
++    sh4::call_indirect(c, m, 0x8C0F6000u);
++    CHECK(live.dropped == 1);
++    m.write32(0x8C0F7010u, 0x8C0F7020u);
++    m.write32(0x8C0F7028u, 1);
++    sh4::call_indirect(c, m, 0x8C0F6000u);
++    CHECK(live.dropped == 1);
++    m.write32(0x8C0F7028u, 0);
++    sh4::call_indirect(c, m, 0x8C0F6000u);
++    CHECK(live.dropped == 2);
++    live.unless = 0, live.dropped = 1;
++    m.write32(w.counter, 11);
++    c.pr = 0x8C0F9000u;
++
+     // An interrupt that restarts the function does not restart the wait.
+     hooks.restart = true;
+     const auto calls = sh4::refresh_wait().stats.calls;
+@@ -133,3 +155,63 @@ TEST_CASE("refresh wait: the clock jumps, and only the loop's calls can be dropp
+     CHECK(sh4::refresh_wait().dropped == 2);
+     sh4::set_hooks(before);
+ }
++
++// Native code round a guest function that switches threads half way: its host frames go, and it
++// finishes from its resume entry.
++namespace {
++int g_in = 0, g_out = 0;
++bool g_switch = false, g_jump_out = false;
++void waits_end(sh4::Ctx& c, Memory& m, std::uint32_t) {
++    c.r[0] = 42;
++    c.r[15] += 4;
++    c.pr = m.read32(c.r[15] - 4);
++}
++void waits(sh4::Ctx& c, Memory& m) {
++    c.r[15] -= 4;
++    m.write32(c.r[15], c.pr);
++    CHECK(g_in == g_out + 1);
++    if (g_jump_out) {
++        c.r[15] += 4;
++        sh4::nonlocal_return(c, m, 0x8C0F5100u);
++    }
++    if (g_switch)
++        sh4::nonlocal_return(c, m, 0x8C0F5008u);
++    waits_end(c, m, 0);
++}
++void after(sh4::Ctx& c, Memory&) { c.r[5] = 7; c.pr = 0x8C0F9000u; }
++const sh4::FunctionEntry kWaits[] = {
++    {.address = 0x0C0F5000u, .fn = waits, .end = 0x0C0F5020u, .resume = waits_end},
++    {.address = 0x0C0F5100u, .fn = after, .end = 0x0C0F5120u}};
++}  // namespace
++
++TEST_CASE("scoped function: leaving is seen when the function returns, not when its frames go") {
++    sh4::register_functions(kWaits, 2);
++    BareMemory m;
++    REQUIRE(sh4::scope_function(m, 0x8C0F5000u, [](sh4::Ctx&, Memory&) { ++g_in; },
++                                [](sh4::Ctx&, Memory&) { ++g_out; }));
++    CHECK_FALSE(sh4::scope_function(m, 0x8C0F5200u, nullptr, nullptr));
++    sh4::Ctx c{};
++    c.r[15] = 0x8C0FF000u;
++    for (const bool sw : {false, true}) {
++        g_switch = sw;
++        c.r[0] = 0;
++        c.pr = 0x8C0F9000u;
++        sh4::run_guest(c, m, 0x8C0F5000u);
++        CHECK(c.r[0] == 42);
++        CHECK(c.pr == 0x8C0F9000u);
++        CHECK(c.r[15] == 0x8C0FF000u);
++        CHECK(g_in == (sw ? 2 : 1));
++        CHECK(g_out == g_in);
++    }
++    // Left by a jump out: noticed at the next entry.
++    g_jump_out = true;
++    c.pr = 0x8C0F9000u;
++    sh4::run_guest(c, m, 0x8C0F5000u);
++    CHECK(c.r[5] == 7);
++    CHECK(g_out == g_in - 1);
++    g_jump_out = g_switch = false;
++    c.pr = 0x8C0F9000u;
++    sh4::run_guest(c, m, 0x8C0F5000u);
++    CHECK(g_in == 4);
++    CHECK(g_out == 4);
++}
