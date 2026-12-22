@@ -4,6 +4,24 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-21 (late night): RENDER AHEAD menu row (patch 0057 recut), switch-test7
+
+The owner: the spider-sense effect lasts a few seconds, so switch-test6's automatic 10 s turns could
+not measure it ("give me a port menu setting to toggle the mode on or off"). switch-test6 was not
+tested. `--overlap-ab` is gone; the port menu has RENDER AHEAD, on by default and saved. The log
+now has one entry per second, since 5 s averages hide the effect, and `render ahead totals` for on
+and off, light and heavy frames (heavy: half a translucent fragment or more per pixel).
+
+- Menu tests: 7 of 7 cases pass, one new for the row. Runs ra_off and ra_on (the setting taken from
+  the options file): exit 0, 403 untranslated, 0 error lines, 26 of 27 screenshots identical. The
+  other, 010 (the menu's idle pose), has two versions that do not follow the setting: ov1 and
+  ra_off share one, ov2_off and ra_on the other.
+- Not checked: the row changed by hand in a running game. Run ra_menu sent key presses to the window,
+  but the open menu presented at about 2 fps, presses were missed and the menu stayed open until the
+  time limit. Probable cause, not measured: the menu blends in the staging buffer, which is not
+  cached memory on this PC (`Presenter::upload`, untouched by this patch). Switching between one and
+  two renders in flight while the game runs was covered by runs ov1 and ov3.
+
 ## 2026-12-21 (late night): two renders in flight (patch 0057), switch-test6
 
 The owner: "yes, build the overlapping version". Until now the render thread waited for the GPU to

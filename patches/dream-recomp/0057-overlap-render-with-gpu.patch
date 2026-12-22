@@ -1,8 +1,56 @@
+diff --git a/render/include/dream/render/port_menu.h b/render/include/dream/render/port_menu.h
+index c6062e4..328e833 100644
+--- a/render/include/dream/render/port_menu.h
++++ b/render/include/dream/render/port_menu.h
+@@ -49,13 +49,17 @@ struct PortOptions {
+     // draw, so smooth is not offered and an options file cannot turn it back on (FurryLilManChild, 2026-11-04).
+     // DreamBase-NX: DREAM_PORT_PACING_CHOICE 1 offers smooth again (a 30 fps game's choice).
+     int pacing = 1;
++    // SpidermanDC-nx: prepare the next frame while the GPU draws the last one. Counts only where
++    // the launcher offers it (--render-overlap, which also shows the row).
++    bool render_ahead = true;
+ 
+     std::string to_text() const;
+     static PortOptions from_text(std::string_view text);
+     bool operator==(const PortOptions& o) const noexcept {
+         return show_fps == o.show_fps && screen == o.screen && volume == o.volume &&
+                cpu_mhz == o.cpu_mhz && gpu_mhz == o.gpu_mhz && mem_mhz == o.mem_mhz &&
+-               translucency == o.translucency && scale == o.scale && pacing == o.pacing;
++               translucency == o.translucency && scale == o.scale && pacing == o.pacing &&
++               render_ahead == o.render_ahead;
+     }
+ };
+ 
+@@ -74,6 +78,7 @@ public:
+     // where the game keeps which screen it is on. Shown only when set; the count is drawn on it.
+     bool show_snapshot = false;
+     int snapshots = 0;
++    bool show_render_ahead = false;  // SpidermanDC-nx: the RENDER AHEAD row
+ 
+     // `can_set_clock`: whether to show the CPU row.
+     void open(const PortOptions& o, bool can_set_clock);
+@@ -109,6 +114,7 @@ private:
+         kTranslucency,
+         kScale,
+         kPacing,
++        kRenderAhead,
+         kCpu,
+         kGpu,
+         kMem,
+@@ -128,6 +134,8 @@ private:
+     bool visible(int row) const {
+         if (row == kSnapshot)
+             return show_snapshot;
++        if (row == kRenderAhead)
++            return show_render_ahead;
+         if (row == kPacing)
+             return DREAM_PORT_PACING_CHOICE != 0;  // CTDC-nx: none for 60 fps games
+         if (row == kTranslucency)
 diff --git a/render/include/dream/render/vk/offscreen.h b/render/include/dream/render/vk/offscreen.h
-index 6c1943d..1fe10ff 100644
+index 6c1943d..f8dbb95 100644
 --- a/render/include/dream/render/vk/offscreen.h
 +++ b/render/include/dream/render/vk/offscreen.h
-@@ -52,7 +52,19 @@ public:
+@@ -52,7 +52,21 @@ public:
      // command buffer and the readback buffer are never reused while the GPU reads them.
      bool render(Renderer& renderer, const Frame& frame, const FrameGeometry& geometry);
  
@@ -15,6 +63,8 @@ index 6c1943d..1fe10ff 100644
 +    static constexpr std::uint32_t kMaxInFlight = 2;
 +    bool set_in_flight(std::uint32_t n);
 +    std::uint32_t in_flight() const noexcept { return in_flight_; }
++    // Per-pixel fragments of the last finished frame, 0 if it had none.
++    std::uint32_t last_fragments() const noexcept { return finished_fragments_; }
 +    std::uint32_t newest_slot() const noexcept { return slot_; }
 +    // Waits only for the frame whose slot the next render() takes (every frame with 1 in flight).
 +    bool finish_next() { return finish_slot(next_slot()); }
@@ -23,7 +73,7 @@ index 6c1943d..1fe10ff 100644
      // be reading for that render (cached textures, for one). False if the GPU did not finish.
      bool finish();
  
-@@ -142,7 +154,6 @@ public:
+@@ -142,7 +156,6 @@ public:
      } stats;
  
  private:
@@ -31,7 +81,7 @@ index 6c1943d..1fe10ff 100644
      Frame letterbox_frame_;  // SpidermanDC-nx: the frame with the bottom bar extended
      Frame guard_frame_;  // CT2-nx: the frame with its far-reaching strips cut, when any were
      Context* ctx_ = nullptr;
-@@ -151,19 +162,28 @@ private:
+@@ -151,19 +164,28 @@ private:
      VkRenderPass render_pass_ = VK_NULL_HANDLE;
      VkFramebuffer framebuffer_ = VK_NULL_HANDLE;
      VkCommandPool pool_ = VK_NULL_HANDLE;
@@ -68,6 +118,14 @@ index 6c1943d..1fe10ff 100644
      bool full_oit_ = false;     // DREAM_OIT_FULL: the translucency pass over the whole target
      void record_readback(VkCommandBuffer cmd);
      // The target-pixel rectangle the frame's translucent polygons fall in; false when there are
+@@ -181,6 +203,7 @@ private:
+     const Renderer* oit_bound_ = nullptr;
+     std::uint32_t oit_capacity_ = 0;
+     std::uint32_t last_fragments_ = 0;  // SA-nx: the last per-pixel pass's count (read_oit)
++    std::uint32_t finished_fragments_ = 0;
+     bool counted_last_ = false;
+     DeviceBuffer oit_counter_, oit_heads_, oit_nodes_;
+     AttachmentImage opaque_copy_;
 diff --git a/render/include/dream/render/vk/renderer.h b/render/include/dream/render/vk/renderer.h
 index d4b0f9d..951c227 100644
 --- a/render/include/dream/render/vk/renderer.h
@@ -132,8 +190,58 @@ index 06e0316..1d651b8 100644
      VkSampler sampler_for(std::uint32_t tsp, bool tiled);
      bool upload(VkCommandBuffer cmd, Entry& entry, const std::vector<std::uint32_t>& pixels);
  
+diff --git a/render/src/port_menu.cpp b/render/src/port_menu.cpp
+index 0ca3b74..dabe3ce 100644
+--- a/render/src/port_menu.cpp
++++ b/render/src/port_menu.cpp
+@@ -61,6 +61,7 @@ std::string PortOptions::to_text() const {
+     s += "MEM_MHZ=" + std::to_string(mem_mhz) + "\n";
+     s += "SCALE=" + std::string(scale == 200 ? "2" : scale == 150 ? "1.5" : "1") + "\n";
+     s += "PACING=" + std::string(pacing == 1 ? "latency" : "smooth") + "\n";
++    s += "RENDER_AHEAD=" + std::string(render_ahead ? "1" : "0") + "\n";
+     s += "TRANSLUCENCY=" +
+          std::string(translucency == 1   ? "fast"
+                      : translucency == 3 ? "triangle"
+@@ -84,6 +85,8 @@ PortOptions PortOptions::from_text(std::string_view text) {
+         int v = 0;
+         if (key == "SHOW_FPS" && to_int(value, v))
+             o.show_fps = v != 0;
++        else if (key == "RENDER_AHEAD" && to_int(value, v))
++            o.render_ahead = v != 0;
+         else if (key == "SCREEN")
+             o.screen = value == "stretch" ? 1 : 0;
+         else if (key == "VOLUME" && to_int(value, v))
+@@ -117,6 +120,7 @@ void PortMenu::open(const PortOptions& o, bool can_set_clock) {
+ const PortMenu::Item PortMenu::kLayout[] = {
+     {-1, "GAME"},      {kResume, nullptr},       {kControls, nullptr}, {-1, "DISPLAY"},
+     {kFps, nullptr},   {kScreen, nullptr},       {kScale, nullptr},    {kTranslucency, nullptr},
++    {kRenderAhead, nullptr},
+     {kPacing, nullptr}, {-1, "SOUND"},           {kVolume, nullptr},   {-1, "SYSTEM"},
+     {kCpu, nullptr},   {kGpu, nullptr},          {kMem, nullptr},      {kSnapshot, nullptr},
+     {-2, nullptr},     {kQuit, nullptr},
+@@ -148,6 +152,9 @@ void PortMenu::adjust(int delta) {
+         case kFps:
+             options_.show_fps = !options_.show_fps;
+             break;
++        case kRenderAhead:
++            options_.render_ahead = !options_.render_ahead;
++            break;
+         case kScreen:
+             options_.screen = options_.screen == 1 ? 0 : 1;
+             break;
+@@ -335,6 +342,10 @@ void PortMenu::draw(std::uint32_t* rgba, unsigned pitch, unsigned width, unsigne
+                                      : options_.translucency == 3 ? "TRIANGLE"
+                                                                   : "ACCURATE");
+                     break;
++                case kRenderAhead:
++                    ui::row(f, m, p, y, sel, "RENDER AHEAD");
++                    ui::value_toggle(f, m, p, y, sel, options_.render_ahead);
++                    break;
+                 case kPacing:
+                     ui::row(f, m, p, y, sel, "FRAME PACING");
+                     ui::value_choice(f, m, p, y, sel,
 diff --git a/render/src/vk/offscreen.cpp b/render/src/vk/offscreen.cpp
-index be718f0..30e0363 100644
+index be718f0..3db7741 100644
 --- a/render/src/vk/offscreen.cpp
 +++ b/render/src/vk/offscreen.cpp
 @@ -141,15 +141,17 @@ bool Offscreen::create(Context& ctx, std::uint32_t width, std::uint32_t height)
@@ -275,12 +383,13 @@ index be718f0..30e0363 100644
      wait_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                std::chrono::steady_clock::now() - wait_from)
                                                .count());
-@@ -410,12 +440,12 @@ bool Offscreen::finish() {
+@@ -410,14 +440,15 @@ bool Offscreen::finish() {
      readback_.invalidate();
      have_pixels_ = true;
      bool counted_now = false;
 -    if (counted_) {
 -        counted_ = false;
++    finished_fragments_ = 0;
 +    if (sl.counted) {
 +        sl.counted = false;
          counted_now = true;
@@ -290,9 +399,12 @@ index be718f0..30e0363 100644
 -        std::memcpy(words, oit_count_out_.mapped(), sizeof words);
 +        std::memcpy(words, sl.oit_count_out.mapped(), sizeof words);
          const std::uint32_t n = words[0];
-         last_fragments_ = n;
+-        last_fragments_ = n;
++        last_fragments_ = finished_fragments_ = n;
          counted_last_ = true;
-@@ -428,10 +458,10 @@ bool Offscreen::finish() {
+         stats.long_lists += words[1];
+         stats.unterminated += words[2];
+@@ -428,10 +459,10 @@ bool Offscreen::finish() {
              stats.overflow_frames += 1;
          stats.capacity = oit_capacity_;
      }
@@ -306,7 +418,7 @@ index be718f0..30e0363 100644
                                    sizeof(std::uint64_t),
                                    VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
              const auto ns = [this](std::uint64_t a, std::uint64_t b) {
-@@ -445,7 +475,7 @@ bool Offscreen::finish() {
+@@ -445,7 +476,7 @@ bool Offscreen::finish() {
              gpu.gather_ns += ns(t[1], t[2]);
              gpu.resolve_ns += ns(t[2], t[3]);
              if (counted_now) {
@@ -315,7 +427,7 @@ index be718f0..30e0363 100644
                  ab.renders += 1;
                  ab.gather_ns += ns(t[1], t[2]);
                  ab.resolve_ns += ns(t[2], t[3]);
-@@ -459,12 +489,20 @@ bool Offscreen::finish() {
+@@ -459,12 +490,20 @@ bool Offscreen::finish() {
  }
  
  bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeometry& geometry) {
@@ -339,7 +451,7 @@ index be718f0..30e0363 100644
      last_cut = 0;
      GuardBand band;
      band.left = geometry.left;
-@@ -472,7 +510,7 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+@@ -472,7 +511,7 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
      band.right = geometry.left + geometry.width;
      band.bottom = geometry.top + geometry.height;
      const auto cut_from = std::chrono::steady_clock::now();
@@ -348,7 +460,7 @@ index be718f0..30e0363 100644
      const Frame* source = &frame_in;
      if (letterbox_fill) {
          // A strip in the opaque list, every vertex on the left or right edge, its lowest at
-@@ -512,20 +550,36 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+@@ -512,20 +551,36 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
      cut_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                               std::chrono::steady_clock::now() - cut_from)
                                               .count());
@@ -391,7 +503,7 @@ index be718f0..30e0363 100644
      // SA-nx: the per-pixel translucency work covers only the rectangle the translucent polygons
      // fall in. Outside it the resolve would write back the opaque colour that is already there,
      // so limiting the copy and the resolve to it changes no pixel and saves the GPU most of a
-@@ -555,13 +609,13 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+@@ -555,13 +610,13 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
      stats.target_pixels = static_cast<std::uint64_t>(extent_.width) * extent_.height;
      if (oit) {
          // Empty lists: no fragments, every head at the end marker.
@@ -408,7 +520,7 @@ index be718f0..30e0363 100644
                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
                               nullptr);
      }
-@@ -576,18 +630,18 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+@@ -576,18 +631,18 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
      rpbi.renderArea.extent = extent_;
      rpbi.clearValueCount = 2;
      rpbi.pClearValues = clears;
@@ -434,7 +546,7 @@ index be718f0..30e0363 100644
  
      if (oit) {
          // The resolve reads the opaque image while writing the colour attachment, so it reads a
-@@ -602,21 +656,21 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+@@ -602,21 +657,21 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
          to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
          to_dst.srcAccessMask = 0;
          to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -459,7 +571,7 @@ index be718f0..30e0363 100644
                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                               &to_read);
  
-@@ -625,37 +679,37 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+@@ -625,37 +680,37 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
          obi.renderPass = oit_pass_;
          obi.framebuffer = oit_framebuffer_;
          obi.renderArea.extent = extent_;
@@ -512,7 +624,7 @@ index be718f0..30e0363 100644
          }
          // SA-nx: the resolve's full-screen triangle is drawn over the whole target. Scissored to
          // the translucent box, NVK on the Switch took 450 to 1,700 ms per resolve even with every
-@@ -663,33 +717,33 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+@@ -663,33 +718,33 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
          // Coast was only fast because its box is the whole screen. Pixels outside the box have no
          // fragments and write back the opaque colour, so the picture is the same.
          const VkRect2D whole{{0, 0}, extent_};
@@ -560,7 +672,7 @@ index be718f0..30e0363 100644
      }
  
      // SA-nx: the readback is only recorded when asked for (the guest reads its framebuffer back);
-@@ -697,26 +751,26 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+@@ -697,26 +752,26 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
      // colour image (colour_image()).
      pixels_current_ = readback;
      if (readback)
@@ -596,7 +708,7 @@ index be718f0..30e0363 100644
      ++frames;
      if (sync_)
          return finish();
-@@ -813,24 +867,26 @@ const std::uint32_t* Offscreen::pixels() {
+@@ -813,24 +868,26 @@ const std::uint32_t* Offscreen::pixels() {
      if (!finish() || !have_pixels_)
          return nullptr;
      if (!pixels_current_) {
@@ -631,7 +743,7 @@ index be718f0..30e0363 100644
          if (!finish())
              return nullptr;
          pixels_current_ = true;
-@@ -848,34 +904,36 @@ bool Offscreen::read_oit(std::vector<std::uint32_t>& heads, std::vector<std::uin
+@@ -848,34 +905,36 @@ bool Offscreen::read_oit(std::vector<std::uint32_t>& heads, std::vector<std::uin
      if (!out.ensure(*ctx_, head_bytes + node_bytes + 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                      /*read_back=*/true))
          return false;
@@ -896,8 +1008,46 @@ index 398fb4e..4555c86 100644
      if (fallback_.view)
          vkDestroyImageView(ctx_->device(), fallback_.view, nullptr);
      if (fallback_.image)
+diff --git a/render/tests/test_port_menu.cpp b/render/tests/test_port_menu.cpp
+index 5e15dd7..4e162f6 100644
+--- a/render/tests/test_port_menu.cpp
++++ b/render/tests/test_port_menu.cpp
+@@ -18,6 +18,7 @@ TEST_CASE("port menu: options round-trip through their text") {
+     o.gpu_mhz = 768;
+     o.mem_mhz = 1600;
+     o.translucency = 1;
++    o.render_ahead = false;
+     const PortOptions back = PortOptions::from_text(o.to_text());
+     CHECK(back == o);
+ }
+@@ -101,6 +102,25 @@ TEST_CASE("port menu: moving, changing and closing") {
+     CHECK_FALSE(m.is_open());
+ }
+ 
++// SpidermanDC-nx: the RENDER AHEAD row appears only when the launcher offers it, on by default.
++TEST_CASE("port menu: the render ahead row") {
++    CHECK(PortOptions::from_text("").render_ahead);
++    CHECK_FALSE(PortOptions::from_text("RENDER_AHEAD=0\n").render_ahead);
++    for (const bool offered : {false, true}) {
++        PortMenu m;
++        m.show_render_ahead = offered;
++        m.open(PortOptions{}, false);
++        bool changed = false;
++        for (int i = 0; i < 20; ++i) {  // every row steps once or more
++            m.move(1);
++            const bool before = m.options().render_ahead;
++            m.adjust(1);
++            changed = changed || m.options().render_ahead != before;
++        }
++        CHECK(changed == offered);
++    }
++}
++
+ TEST_CASE("port menu: draws inside the frame") {
+     PortMenu m;
+     m.open(PortOptions{}, true);
 diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
-index 32180d6..03a2382 100644
+index 32180d6..3fd00cc 100644
 --- a/runtime/boot/boot_main.cpp
 +++ b/runtime/boot/boot_main.cpp
 @@ -531,8 +531,13 @@ struct Live {
@@ -909,14 +1059,14 @@ index 32180d6..03a2382 100644
 +            // SpidermanDC-nx: with --render-overlap only the frame before the last is waited for,
 +            // so this one is recorded while the GPU draws the last. Textures dropped below stay
 +            // alive until the frames that read them are done (TextureCache::begin_frame).
-+            const bool overlap = render_overlap && overlap_ab_off_.load() == 0;
++            const bool overlap = render_overlap && render_ahead_on_.load();
 +            const bool waited_ok = off_->set_in_flight(overlap ? 2 : 1) && off_->finish_next();
 +            const std::uint64_t waited_ns = ns_since(decoded);
 +            rt_finish_ns += waited_ns;
              const std::uint64_t cut_before = off_->cut_ns;
              const auto drawing = std::chrono::steady_clock::now();
              choose_translucency(decoder.frame(), job_in_game_, job_charsel_);
-@@ -545,10 +550,23 @@ struct Live {
+@@ -545,10 +550,27 @@ struct Live {
              rt_cut_ns += off_->cut_ns - cut_before;
              rt_draw_ns += ns_since(drawing) - (off_->cut_ns - cut_before);
              ++rt_jobs_;
@@ -928,7 +1078,11 @@ index 32180d6..03a2382 100644
 +                rt_worst_ns_ = std::max(rt_worst_ns_, job_ns);
 +                if (job_ns > 33'000'000)
 +                    ++rt_over_33_;
-+                OverlapTotals& t = overlap_totals_[overlap ? 0 : 1];
++                // Heavy: half a translucent fragment or more per pixel in the last frame counted.
++                const std::uint32_t frags = off_->last_fragments();
++                last_heavy_ = frags * 2ull >= std::uint64_t{off_->width()} * off_->height();
++                note_second(from, overlap, frags);
++                OverlapTotals& t = overlap_totals_[overlap ? 0 : 1][last_heavy_ ? 1 : 0];
 +                ++t.renders;
 +                t.job_ns += job_ns;
 +                t.wait_ns += waited_ns;
@@ -942,39 +1096,47 @@ index 32180d6..03a2382 100644
                  render_job_ = false;
              }
              render_cv_.notify_all();
-@@ -567,7 +585,10 @@ struct Live {
+@@ -567,7 +589,10 @@ struct Live {
          const auto from = std::chrono::steady_clock::now();
          std::unique_lock<std::mutex> lock(render_mu_);
          render_cv_.wait(lock, [this] { return !render_job_; });
 -        render_wait_ns += ns_since(from);
 +        const std::uint64_t game_waited = ns_since(from);
 +        render_wait_ns += game_waited;
-+        overlap_totals_[render_overlap && overlap_ab_off_.load() == 0 ? 0 : 1].game_wait_ns +=
-+            game_waited;
++        overlap_totals_[render_overlap && render_ahead_on_.load() ? 0 : 1][last_heavy_ ? 1 : 0]
++            .game_wait_ns += game_waited;
          vram_invalidated += job_invalidated_;
          palette_changes += job_palette_changes_;
          backgrounds += job_backgrounds_;
-@@ -740,6 +761,29 @@ struct Live {
+@@ -740,6 +765,37 @@ struct Live {
                          "%.2f ms, draw %.2f ms\n",
                          per(rt_decode_ns.load(), rt_decode_at_), per(rt_finish_ns.load(), rt_finish_at_),
                          per(rt_cut_ns.load(), rt_cut_at_), per(rt_draw_ns.load(), rt_draw_at_));
 +            std::lock_guard<std::mutex> lock(render_mu_);
-+            std::printf("render thread worst: %.1f ms, %u of %.0f renders over 33 ms (%s)\n",
++            std::printf("render thread worst: %.1f ms, %u of %.0f renders over 33 ms (render ahead %s)\n",
 +                        static_cast<double>(rt_worst_ns_) / 1e6, rt_over_33_, n,
-+                        !render_overlap          ? "no overlap"
-+                        : overlap_ab_off_.load() ? "a/b: no overlap now"
-+                                                 : "overlapping the GPU");
++                        render_overlap && render_ahead_on_.load() ? "on" : "off");
 +            rt_worst_ns_ = 0;
 +            rt_over_33_ = 0;
-+            for (int k = 0; k < 2 && overlap_ab_s > 0; ++k) {
-+                const OverlapTotals& t = overlap_totals_[k];
++            if (render_overlap) {
++                // A 5 s average hides an effect that lasts two or three: one entry per second.
++                std::printf("each second (renders, longest gap between two, fragments):");
++                for (const Second& x : seconds_)
++                    std::printf(" [%s %.0f/s %.0fms %uk]", x.ahead ? "ahead" : "turns",
++                                x.length_s > 0 ? x.renders / x.length_s : 0.0, x.gap_ms,
++                                x.fragments / 1000);
++                std::printf("\n");
++                seconds_.clear();
++            }
++            for (int k = 0; k < 4 && render_overlap; ++k) {
++                const OverlapTotals& t = overlap_totals_[k / 2][k % 2];
 +                if (!t.renders)
 +                    continue;
 +                const double r = static_cast<double>(t.renders) * 1e6;
-+                std::printf("overlap a/b totals: %s: %llu renders, render thread %.2f ms each "
++                std::printf("render ahead totals: %s, %s: %llu renders, render thread %.2f ms each "
 +                            "(gpu wait %.2f), worst %.1f ms, %llu over 33 ms, game thread waited "
 +                            "%.2f ms each\n",
-+                            k == 0 ? "OVERLAP" : "TAKE TURNS",
++                            k / 2 == 0 ? "ON" : "OFF", k % 2 ? "heavy" : "light",
 +                            static_cast<unsigned long long>(t.renders),
 +                            static_cast<double>(t.job_ns) / r, static_cast<double>(t.wait_ns) / r,
 +                            static_cast<double>(t.worst_ns) / 1e6,
@@ -984,99 +1146,106 @@ index 32180d6..03a2382 100644
          }
          rt_jobs_at_ = rt_jobs_.load();
          rt_decode_at_ = rt_decode_ns.load();
-@@ -932,6 +976,16 @@ struct Live {
-                             static_cast<double>(guest_cycles) / 200e6);
-             }
+@@ -1292,6 +1348,11 @@ struct Live {
+             applied_mem_mhz = options.mem_mhz;
+             dream_port_set_mem_mhz(options.mem_mhz);
          }
-+        // SpidermanDC-nx: --overlap-ab N turns --render-overlap on and off in turn, N seconds of
-+        // game time each, logged, totalled apart and named on the FPS counter.
-+        if (render_overlap && overlap_ab_s > 0) {
-+            const int off = static_cast<int>(static_cast<double>(guest_cycles) / 200e6 / overlap_ab_s) & 1;
-+            if (off != overlap_ab_off_.load()) {
-+                overlap_ab_off_.store(off);
-+                std::printf("overlap a/b: %s from %.1f s\n", off ? "TAKE TURNS" : "OVERLAP",
-+                            static_cast<double>(guest_cycles) / 200e6);
-+            }
++        if (render_overlap && (options.render_ahead ? 1 : 0) != logged_render_ahead_) {
++            render_ahead_on_.store(options.render_ahead);  // the render thread takes it up next frame
++            logged_render_ahead_ = options.render_ahead ? 1 : 0;
++            std::printf("render ahead: %s (port menu)\n", options.render_ahead ? "on" : "off");
 +        }
-         // SpidermanDC-nx: --oit-ab N cycles Renderer::oit_variant every N seconds of game time (new
-         // gather and resolve, old gather, old resolve, both old), logged; each variant's GPU time
-         // is kept apart (Offscreen::oit_ab) and summed on every perf line.
-@@ -1203,7 +1257,7 @@ struct Live {
-     // since the pixels underneath are not on the CPU to blend with.
-     void draw_counter_tile(std::uint32_t frame_width) {
-         char line[112];
--        std::snprintf(line, sizeof line, "%.1f FPS  %.2fX%s%s%s%s%s%s", fps_shown, speed_shown,
-+        std::snprintf(line, sizeof line, "%.1f FPS  %.2fX%s%s%s%s%s%s%s", fps_shown, speed_shown, overlap_label(),
-                       present_ab_s_ > 0 ? (present_ab_wait_ ? "  WAIT" : "  NO WAIT") : "",
-                       translucency_ab_mode_.load() >= 0 ? "  " : "",
-                       translucency_ab_mode_.load() >= 0 ? translucency_label(translucency_ab_mode_.load()) : "",
-@@ -1694,7 +1748,7 @@ struct Live {
-     // stays the same size relative to the picture however the window is resized.
-     void draw_counter(std::uint32_t* px, std::uint32_t w, std::uint32_t h) {
-         char line[112];
--        std::snprintf(line, sizeof line, "%.1f FPS  %.2fX%s%s%s%s%s%s", fps_shown, speed_shown,
-+        std::snprintf(line, sizeof line, "%.1f FPS  %.2fX%s%s%s%s%s%s%s", fps_shown, speed_shown, overlap_label(),
-                       present_ab_s_ > 0 ? (present_ab_wait_ ? "  WAIT" : "  NO WAIT") : "",
-                       translucency_ab_mode_.load() >= 0 ? "  " : "",
-                       translucency_ab_mode_.load() >= 0 ? translucency_label(translucency_ab_mode_.load()) : "",
-@@ -1879,6 +1933,20 @@ struct Live {
+         if (options.translucency != logged_translucency_) {
+             logged_translucency_ = options.translucency;
+             std::printf("translucency: %s\n", options.translucency == 1   ? "per strip"
+@@ -1447,6 +1508,7 @@ struct Live {
+     }
+ 
+     void open_port() {
++        port.show_render_ahead = render_overlap;
+         port.open(options, dream_port_set_cpu_mhz != nullptr);
+         port.show_snapshot = false;  // switch-test26's RAM snapshots (save_ram_snapshot): done
+ #ifdef __SWITCH__
+@@ -1879,6 +1941,47 @@ struct Live {
      std::atomic<int> translucency_ab_mode_{-1};  // CT2-nx: the a/b's mode now (read on the render thread)
      int depth_ab_s_ = -1;            // CT2-nx: CT2_DEPTH_AB seconds, 0 off, -1 not read yet
      std::atomic<int> depth_ab_mode_{-1};
 +    bool render_overlap = false;         // SpidermanDC-nx: --render-overlap (Offscreen::set_in_flight)
-+    int overlap_ab_s = 0;                // SpidermanDC-nx: --overlap-ab seconds, 0 off
-+    std::atomic<int> overlap_ab_off_{0}; // SpidermanDC-nx: 1 while the a/b has the overlap off
-+    struct OverlapTotals {               // SpidermanDC-nx: since start; [0] overlapping, [1] not
++    std::atomic<bool> render_ahead_on_{true};  // SpidermanDC-nx: the RENDER AHEAD row
++    int logged_render_ahead_ = -1;
++    struct OverlapTotals {               // SpidermanDC-nx: since start
 +        std::uint64_t renders = 0, job_ns = 0, wait_ns = 0, worst_ns = 0, over_33 = 0,
 +                      game_wait_ns = 0;
-+    } overlap_totals_[2];                // under render_mu_, as the next two
++    } overlap_totals_[2][2];             // [0 ahead, 1 not][light, heavy]; under render_mu_, as below
++    bool last_heavy_ = false;
 +    std::uint64_t rt_worst_ns_ = 0;      // the slowest render job since the last perf line
 +    unsigned rt_over_33_ = 0;            // and how many took over 33 ms
-+    const char* overlap_label() const {
-+        return !render_overlap || overlap_ab_s <= 0 ? ""
-+               : overlap_ab_off_.load()             ? "  TAKE TURNS"
-+                                                    : "  OVERLAP";
++    struct Second {
++        bool ahead = false;
++        double renders = 0, length_s = 0, gap_ms = 0;
++        std::uint32_t fragments = 0;     // the most in one frame
++    };
++    std::vector<Second> seconds_;        // since the last perf line
++    Second second_;                      // the one being filled
++    std::chrono::steady_clock::time_point last_render_at_{};
++    void note_second(std::chrono::steady_clock::time_point at, bool ahead, std::uint32_t frags) {
++        const double gap = std::chrono::duration<double>(at - last_render_at_).count();
++        const bool broken = gap > 0.5;   // the start, a load or the menu: not a frame's time
++        last_render_at_ = at;
++        if (broken || ahead != second_.ahead) {
++            if (second_.renders > 0 && seconds_.size() < 64)
++                seconds_.push_back(second_);
++            second_ = {};
++            second_.ahead = ahead;
++            if (broken)
++                return;
++        }
++        second_.renders += 1;
++        second_.length_s += gap;
++        second_.gap_ms = std::max(second_.gap_ms, gap * 1e3);
++        second_.fragments = std::max(second_.fragments, frags);
++        if (second_.length_s >= 1.0) {
++            if (seconds_.size() < 64)
++                seconds_.push_back(second_);
++            second_ = {};
++            second_.ahead = ahead;
++        }
 +    }
      int oit_ab_s = 0;                    // SpidermanDC-nx: --oit-ab seconds, 0 off
      std::atomic<int> oit_ab_mode_{-1};   // SpidermanDC-nx: Renderer::oit_variant from the a/b  // CT2-nx: Renderer::depth_variant from the a/b
      int capture_every_s_ = -1;       // CT2-nx: CT2_CAPTURE_EVERY seconds, 0 off, -1 not read yet
-@@ -2476,6 +2544,10 @@ void usage(const char* argv0, std::FILE* out) {
+@@ -2476,6 +2579,9 @@ void usage(const char* argv0, std::FILE* out) {
          "  --sofdec-vtable ADDR   play Sofdec movies natively: ADDR is the guest's mwPly function\n"
          "                         table (slots 5 to 8, 10, 11: destroy, start, stop, status,\n"
          "                         pause, volume)\n"
 +        "  --render-overlap       record the next frame while the GPU draws the last one (needs\n"
-+        "                         the render thread); without it the two take turns\n"
-+        "  --overlap-ab SECONDS   with --render-overlap: turn it off and on every SECONDS of\n"
-+        "                         game time, totalled apart in the log, shown on the counter\n"
++        "                         the render thread), with a RENDER AHEAD row in the port menu to\n"
++        "                         turn it off; without it the two take turns\n"
          "  --oit-ab SECONDS       cycle the per-pixel translucency passes (new, old gather, old\n"
          "                         resolve, both old) every SECONDS of game time, timed apart\n"
          "  --letterbox-fill       draw a full-width opaque bar that stops one line above the\n"
-@@ -2956,6 +3028,8 @@ int main(int argc, char** argv) {
+@@ -2956,6 +3062,7 @@ int main(int argc, char** argv) {
      std::string sofdec_server;        // SpidermanDC-nx: --sofdec-server FUNCTION:CALLER
      bool letterbox_fill = false;      // SpidermanDC-nx: --letterbox-fill
      int oit_ab_s = 0;                 // SpidermanDC-nx: --oit-ab SECONDS
 +    bool render_overlap = false;      // SpidermanDC-nx: --render-overlap
-+    int overlap_ab_s = 0;             // SpidermanDC-nx: --overlap-ab SECONDS
      bool quick_exit = false;          // SA-nx: --quick-exit, no end-of-run report
      bool ta_tags = false;             // SA-nx Test 2.3: --ta-tags (TaTagDiag)
      bool render_thread = true;        // SA-nx: --no-render-thread
-@@ -3111,6 +3185,10 @@ int main(int argc, char** argv) {
+@@ -3111,6 +3218,8 @@ int main(int argc, char** argv) {
              sofdec_server = argv[++i];
          else if (!std::strcmp(argv[i], "--letterbox-fill"))
              letterbox_fill = true;
 +        else if (!std::strcmp(argv[i], "--render-overlap"))
 +            render_overlap = true;
-+        else if (!std::strcmp(argv[i], "--overlap-ab") && i + 1 < argc)
-+            overlap_ab_s = std::max(0, std::atoi(argv[++i]));
          else if (!std::strcmp(argv[i], "--oit-ab") && i + 1 < argc)
              oit_ab_s = std::max(0, std::atoi(argv[++i]));
          else if (!std::strcmp(argv[i], "--alt-config") && i + 1 < argc)
-@@ -3670,6 +3748,8 @@ int main(int argc, char** argv) {
+@@ -3670,6 +3779,7 @@ int main(int argc, char** argv) {
          live->capture_at = capture_at;
          live->letterbox_fill = letterbox_fill;
          live->oit_ab_s = oit_ab_s;
 +        live->render_overlap = render_overlap;
-+        live->overlap_ab_s = overlap_ab_s;
          // The window names the title being run. The config is the only place that name is written
          // down for a human, and a config without one still gets a window with a name on it.
          // SA-nx: the port menu's resolution applies in play from the first render (pick_target),

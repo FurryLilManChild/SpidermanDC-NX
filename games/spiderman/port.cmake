@@ -68,11 +68,10 @@ set(PORT_STICK_SQUARE ON)
 # The cutscene letterbox (PC run movie5, capture-000): the game's own bars are y 0 to 60 and 419 to
 # 479 of 480, so the last line shows the scene (hidden by a TV's edge on the Dreamcast). The owner
 # chose to cover it (2026-12-21).
-# --render-overlap: two renders in flight (patch 0057). --overlap-ab 10 is for switch-test6 only: it
-# turns the overlap off and on every 10 s of game time and totals each apart in the log.
+# --render-overlap: two renders in flight (patch 0057), with the RENDER AHEAD row in the port menu.
 set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E
     --sofdec-vtable 0x8C059338 --sofdec-server 0x8C02ABEC:0x0C03CFB0 --letterbox-fill
-    --render-overlap --overlap-ab 10)
+    --render-overlap)
 
 # Translated units at -O2 -fno-strict-aliasing (ON). Measure it: CTDC-nx gained about 15%,
 # SA-nx nothing.
