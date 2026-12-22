@@ -181,9 +181,13 @@ function Apply-Patches {
 # rather than the build stopped when memory runs short. Every number here is in MB.
 $script:DefaultJobs  = 3      # the owner may pass -Jobs N for more
 $script:StartMinMb   = 1536   # a build or run does not start with less available than this
+# For one session only, on the owner's word (2026-12-22): DREAM_START_MIN_MB in the environment.
+if ($env:DREAM_START_MIN_MB) { $script:StartMinMb = [int]$env:DREAM_START_MIN_MB }
 $script:PauseBelowMb = 1024   # under this, the newest compiler is paused (one is always left running)
 $script:ResumeAboveMb = 1536  # over this, the oldest paused compiler goes on
 $script:StopBelowMb  = 512    # under this for 15 s with one compiler left: stop our own process tree
+# The same, for a build the owner said may go on whatever the memory: DREAM_STOP_BELOW_MB, 0 for never.
+if ($env:DREAM_STOP_BELOW_MB) { $script:StopBelowMb = [int]$env:DREAM_STOP_BELOW_MB }
 
 function Get-AvailableMb {
     return [int](Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).AvailableMBytes
@@ -285,7 +289,9 @@ function Invoke-MemoryGuard($Proc, [string]$LogName) {
             $script:Paused.Add([int]$q.ProcessId)
             & $note ("{0:N0} MB available: paused {1} ({2} paused, {3} running)" -f $avail, $q.Name, $script:Paused.Count, ($running.Count - 1))
         }
-    } elseif ($avail -gt $script:ResumeAboveMb -and $script:Paused.Count) {
+    } elseif ($script:Paused.Count -and ($avail -gt $script:ResumeAboveMb -or -not $running.Count)) {
+        # Also when none is left running, whatever the memory: a build stood still for good on 2026-12-22
+        # (the running compiler finished, and 0.9 GB available never became 1.5).
         $id = $script:Paused[0]
         if (Set-Paused $id $false) { & $note ("{0:N0} MB available: resumed process {1}" -f $avail, $id) }
         [void]$script:Paused.RemoveAt(0)

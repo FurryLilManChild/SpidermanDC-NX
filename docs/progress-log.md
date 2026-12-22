@@ -4,6 +4,28 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-22 (17:20): switch-test13 on the PC: the writer had left out most of its work
+
+- **Unit tests**: runtime 16 cases, 18,481 checks; menu 20 cases, 231. All pass.
+- **t13_check** (`check=1`): about 48,000 calls compared with the translation, 0 wrong. But a third of all calls went to the
+  translation, so the reasons are now logged. **t13_why**: "19544 left: interrupt" of 60,536. They were the big meshes.
+- **Fix, in 0069 (`loop=0x0C18CC82`)**: an interrupt due inside a call is taken where the guest takes it, between two quads
+  with the guest's registers, and the native code goes on after it. Vertices sent natively in the last reading of the same
+  replay: 1.2 million before, 6.6 million after (t13_nd1); about 1% of calls are left ("machine state": due at the entry).
+- **t13_nd1 against t13_nd0** (NATIVE DRAWING on and off, one replay, 200 s): the same last cycle (40002254255) and pc, the same
+  watched words at all 11,990 refreshes, 12 of 13 screenshots byte for byte. The other is in the opening movie, where the
+  writer has no calls; three more runs with it off (t13_mv1 to 3) gave the picture of the runs with it on.
+- **Drawing on this PC**: 2.26 to 1.94 ms a pass in the level, one run each: a hint, not a measurement. The Switch decides.
+- **0070, t13_real** (real speed): 1.00x, 29.9 renders/s, 150 refreshes in 5 s with nothing new to show: half of them.
+- **t13_w60** (60 FPS, 16:9): no errors. **Seeds**: 0 untranslated targets in every run; the PC only reaches the first level.
+- **The memory guard stood still for good**: with one compiler paused and the running one finished, nothing resumed the paused
+  one under 1.5 GB. Now one is resumed when none runs. `DREAM_START_MIN_MB` and `DREAM_STOP_BELOW_MB` lift the limits for one
+  session: the owner lifted them for this build (1.3 GB available; Windows' own pools held 3.7 GB).
+
+- **switch-test13 built** (17:44, 23 min with one compiler): NRO 96,010,329 bytes, sha256 e16c3234...f264, `vkCreateInstance`
+  and the new rows' text in it, version 0.1.0, no build errors; ELF and toml kept in `out/builds/switch-test13`. Waiting for
+  the owner's test: the helicopter chase at stock with NATIVE DRAWING on and off.
+
 ## 2026-12-22 (evening): switch-test13 written, nothing compiled or run yet
 
 The owner approved the plan; the PC is not free, so this is code only.

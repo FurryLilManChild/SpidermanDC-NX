@@ -45,7 +45,7 @@ index bb04ff1..35a4905 100644
              return show_sixty;
          if (row == kAutosave)
 diff --git a/render/src/port_menu.cpp b/render/src/port_menu.cpp
-index 516f587..059c37d 100644
+index 516f587..0a36b69 100644
 --- a/render/src/port_menu.cpp
 +++ b/render/src/port_menu.cpp
 @@ -67,6 +67,7 @@ std::string PortOptions::to_text() const {
@@ -154,7 +154,7 @@ index da2141e..5820329 100644
          MenuCanvas canvas;
          unsigned rng = 1;
 diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
-index 7c7aa1c..7c275b5 100644
+index 7c7aa1c..50308bb 100644
 --- a/runtime/boot/boot_main.cpp
 +++ b/runtime/boot/boot_main.cpp
 @@ -71,6 +71,7 @@ void (*dream_port_on_thread)(const char* name) = nullptr;
@@ -182,7 +182,7 @@ index 7c7aa1c..7c275b5 100644
  // SpidermanDC-nx: --cheats (install_cheats, dream/runtime/cheats.h).
  struct CheatHook {
      dream::Cheats cheats;
-@@ -1074,6 +1085,19 @@ struct Live {
+@@ -1074,6 +1085,26 @@ struct Live {
              g_half.logic_ms = g_half.draw_ms = 0;
              g_half.draws = 0;
          }
@@ -192,17 +192,24 @@ index 7c7aa1c..7c275b5 100644
 +                        static_cast<unsigned long long>(a.calls - b.calls),
 +                        static_cast<unsigned long long>(a.native - b.native),
 +                        static_cast<unsigned long long>(a.vertices - b.vertices));
++            if (a.interrupted != b.interrupted)
++                std::printf(" (%llu with an interrupt inside)",
++                            static_cast<unsigned long long>(a.interrupted - b.interrupted));
 +            if (a.checked != b.checked)
 +                std::printf("; %llu compared with the translation, %llu wrong",
 +                            static_cast<unsigned long long>(a.checked - b.checked),
 +                            static_cast<unsigned long long>(a.wrong - b.wrong));
++            for (std::size_t i = 1; i < a.left.size(); ++i)
++                if (a.left[i] != b.left[i])
++                    std::printf("; %llu left: %s", static_cast<unsigned long long>(a.left[i] - b.left[i]),
++                                dream::QuadWriter::kWhy[i]);
 +            std::printf("\n");
 +            g_quads.logged = a;
 +        }
          // CTDC-nx: refreshes that showed the frame before the one still being rendered.
          if (presents_unwaited != perf_unwaited_at) {
              std::printf("pacing: %llu refreshes did not wait for the render in flight\n",
-@@ -1582,6 +1606,10 @@ struct Live {
+@@ -1582,6 +1613,10 @@ struct Live {
              logged_render_ahead_ = options.render_ahead ? 1 : 0;
              std::printf("render ahead: %s (port menu)\n", options.render_ahead ? "on" : "off");
          }
@@ -213,7 +220,7 @@ index 7c7aa1c..7c275b5 100644
          const dream::input::StickCameraSettings cam{options.camera_stick, options.camera_speed,
                                                      options.camera_invert_x, options.camera_invert_y};
          g_stick_camera.settings = cam;
-@@ -1795,6 +1823,7 @@ struct Live {
+@@ -1795,6 +1830,7 @@ struct Live {
  
      void open_port() {
          port.show_render_ahead = render_overlap;
@@ -221,7 +228,7 @@ index 7c7aa1c..7c275b5 100644
          port.show_camera = g_stick_camera.hooked;
          port.show_sixty = !dream::sh4::refresh_wait().droppable.empty();
          port.show_autosave = g_autosave.tick != nullptr;
-@@ -2905,6 +2934,10 @@ void usage(const char* argv0, std::FILE* out) {
+@@ -2905,6 +2941,10 @@ void usage(const char* argv0, std::FILE* out) {
          "                         Translate with --call-by-table F\n"
          "  --vibration            a vibration pack in the controller's second slot, played on the\n"
          "                         host's pad, with a VIBRATION row in the port menu\n"
@@ -232,7 +239,7 @@ index 7c7aa1c..7c275b5 100644
          "  --half-step K=V,...    the 60 FPS row draws twice for each pass of the guest's logic, half way\n"
          "                         and in place (the keys: dream/runtime/half_step.h)\n"
          "  --cheats K=V,...       the guest's own cheats as a page of the port menu (the keys:\n"
-@@ -3782,6 +3815,23 @@ void install_half_step(dream::Memory& m, const std::string& spec) {
+@@ -3782,6 +3822,23 @@ void install_half_step(dream::Memory& m, const std::string& spec) {
      std::printf("60 fps: offered, two pictures for each pass of the logic (0x%08X)\n", h.step.tick);
  }
  
@@ -256,7 +263,7 @@ index 7c7aa1c..7c275b5 100644
  // SpidermanDC-nx: the unlocks show between these two, and are out of sight between the next two.
  void cheats_menus_in(dream::sh4::Ctx&, dream::Memory& m) { g_cheats.cheats.enter_menus(m, true); }
  void cheats_menus_out(dream::sh4::Ctx&, dream::Memory& m) { g_cheats.cheats.enter_menus(m, false); }
-@@ -3937,6 +3987,7 @@ int main(int argc, char** argv) {
+@@ -3937,6 +3994,7 @@ int main(int argc, char** argv) {
      std::string refresh_wait;         // SpidermanDC-nx: --refresh-wait
      std::string cheats_arg;           // SpidermanDC-nx: --cheats (install_cheats)
      std::string half_step;            // SpidermanDC-nx: --half-step (install_half_step)
@@ -264,7 +271,7 @@ index 7c7aa1c..7c275b5 100644
      bool vibration = false;           // SpidermanDC-nx: --vibration
      std::string autosave;             // SpidermanDC-nx: --autosave (install_autosave)
      std::string widescreen;           // SpidermanDC-nx: --widescreen (install_widescreen)
-@@ -4110,6 +4161,8 @@ int main(int argc, char** argv) {
+@@ -4110,6 +4168,8 @@ int main(int argc, char** argv) {
              vibration = true;
          else if (!std::strcmp(argv[i], "--half-step") && i + 1 < argc)
              half_step = argv[++i];
@@ -273,7 +280,7 @@ index 7c7aa1c..7c275b5 100644
          else if (!std::strcmp(argv[i], "--cheats") && i + 1 < argc)
              cheats_arg = argv[++i];
          else if (!std::strcmp(argv[i], "--autosave") && i + 1 < argc)
-@@ -5173,6 +5226,8 @@ int main(int argc, char** argv) {
+@@ -5173,6 +5233,8 @@ int main(int argc, char** argv) {
                  install_cheats(sys.memory, cheats_arg);
              if (!half_step.empty())
                  install_half_step(sys.memory, half_step);
@@ -324,10 +331,10 @@ index 9072b27..725f3aa 100644
      // The whole register block, for callers that need several registers as a unit: describing the
 diff --git a/runtime/include/dream/runtime/quad_writer.h b/runtime/include/dream/runtime/quad_writer.h
 new file mode 100644
-index 0000000..644b082
+index 0000000..6359ed5
 --- /dev/null
 +++ b/runtime/include/dream/runtime/quad_writer.h
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,399 @@
 +// SpidermanDC-nx: a native stand-in for a guest function that sends indexed quads to the graphics
 +// hardware (--quad-writer, boot_main.cpp).
 +//
@@ -340,9 +347,11 @@ index 0000000..644b082
 +// way to the device again; here it is one copy.
 +//
 +// Nothing the guest can see differs: registers, the stack below the frame, the store queues, QACR,
-+// the clock. Whatever this does not cover (an interrupt due inside the call, a list elsewhere, the
++// the clock. An interrupt due inside the call is taken between the same two quads as in the guest,
++// with the guest's registers as they are there, so the guest's own code can go on from that point
++// (it does when the handler switches threads). Whatever this does not cover (a list elsewhere, the
 +// function's other way of drawing, stores being watched) goes to the translation, and `check`
-+// runs both on the guest's own calls and compares them.
++// runs both on the guest's own calls and compares them (not those with an interrupt inside).
 +#pragma once
 +
 +#include <algorithm>
@@ -365,12 +374,20 @@ index 0000000..644b082
 +    // fn: the guest function. lists: three words, the table of write pointers, one not used here,
 +    // and the address of the current list's number. plain: a word that is 0 when the function
 +    // draws as above. check: compare every Nth call with the translation (0: never).
-+    std::uint32_t fn = 0, lists = 0, plain = 0, check = 0;
++    // loop: where the guest function starts a quad, its place to take an interrupt. Without it a
++    // call with one due inside goes to the translation.
++    std::uint32_t fn = 0, lists = 0, plain = 0, check = 0, loop = 0;
 +    bool on = true;
 +
 +    struct Stats {
 +        std::uint64_t calls = 0, native = 0, vertices = 0, checked = 0, wrong = 0;
++        std::uint64_t interrupted = 0;  // native, with an interrupt taken inside
++        // Why calls went to the translation (kWhy).
++        std::array<std::uint64_t, 8> left{};
 +    } stats;
++
++    static constexpr const char* kWhy[8] = {"",         "tail jump", "machine state", "outlines",
++                                            "addresses", "list",      "interrupt",     "TA state"};
 +
 +    bool parse(const std::string& spec) {
 +        std::size_t at = 0;
@@ -392,6 +409,8 @@ index 0000000..644b082
 +                lists = v;
 +            else if (key == "plain")
 +                plain = v;
++            else if (key == "loop")
++                loop = v;
 +            else if (key == "check")
 +                check = v;
 +            else
@@ -407,13 +426,20 @@ index 0000000..644b082
 +        const std::uint32_t entry_pr = sh4::take_entry_pr(c, fn);
 +        if (entry_pr != c.pr) {
 +            sh4::set_tail_entry_pr(entry_pr, fn);
++            ++stats.left[1];
 +            translated(c, m);
 +            return;
 +        }
 +        const Memory::FastView f = m.fast_view();
 +        Job j;
-+        if (!on || !plan(c, m, f, j)) {
++        const unsigned why = on ? plan(c, m, f, j) : 0u;
++        if (!on || why) {
++            ++stats.left[why];
 +            translated(c, m);
++            return;
++        }
++        if (const std::uint32_t first = quads_to_poll(c, j.quads, kBefore); first < j.quads) {
++            in_pieces(c, m, core, f, j, first, entry_pr, translated);
 +            return;
 +        }
 +        if (check && stats.calls % check == 0) {
@@ -423,6 +449,7 @@ index 0000000..644b082
 +        std::uint32_t* out = j.ta ? core.append_vertices(j.dest, 4 * j.quads)
 +                                  : reinterpret_cast<std::uint32_t*>(f.ram + (j.dest & f.mask));
 +        if (!out) {
++            ++stats.left[7];
 +            translated(c, m);
 +            return;
 +        }
@@ -451,11 +478,11 @@ index 0000000..644b082
 +        bool ta = false;
 +    };
 +
-+    // False when the translation has to do this call.
-+    bool plan(const sh4::Ctx& c, const mem::DcMemory& m, const Memory::FastView& f, Job& j) const {
++    // 0, or why the translation has to do this call (kWhy).
++    unsigned plan(const sh4::Ctx& c, const mem::DcMemory& m, const Memory::FastView& f, Job& j) const {
 +        if (!f.store_ok || !f.sq || !m.plain_bursts() ||
 +            (c.fpscr & (sh4::FPSCR_SZ | sh4::FPSCR_PR)) || c.cycles >= c.next_event)
-+            return false;
++            return 2;
 +        // [a, a + bytes) in main RAM without running over its end.
 +        const auto in_ram = [&](std::uint32_t a, std::uint32_t bytes, std::uint32_t align) {
 +            return sh4::fast_area(a) && (a & (align - 1)) == 0 &&
@@ -466,15 +493,16 @@ index 0000000..644b082
 +            std::memcpy(&v, f.ram + (a & f.mask), 4);
 +            return v;
 +        };
-+        if (!in_ram(plain, 4, 4) || !in_ram(lists, 12, 4) || word(plain) != 0 ||
-+            !in_ram(c.r[15] - kFrame, kFrame, 4))
-+            return false;
++        if (!in_ram(plain, 4, 4) || !in_ram(lists, 12, 4) || !in_ram(c.r[15] - kFrame, kFrame, 4))
++            return 4;
++        if (word(plain) != 0)
++            return 3;
 +        const std::uint32_t current = word(lists + 8);
 +        if (!in_ram(current, 4, 4))
-+            return false;
++            return 5;
 +        j.slot = word(lists) + (word(current) << 2);
 +        if (!in_ram(j.slot, 4, 4) || c.r[7] > 0x40000u)
-+            return false;
++            return 5;
 +        j.pointer = word(j.slot);
 +        j.table = c.r[4];
 +        j.indices = c.r[6];
@@ -484,16 +512,16 @@ index 0000000..644b082
 +        if (!in_ram(j.indices, 12 * j.quads, 2) || !sh4::fast_area(j.table) || (j.table & 3u) ||
 +            !sh4::fast_area(j.table + 0x1FFFFFu) || (j.pointer & 31u) ||
 +            (j.pointer & 0x03FFFFFFu) + bytes > 0x04000000u)
-+            return false;
++            return 4;
 +        // The guest looks for an interrupt before each quad after the first.
-+        if (j.quads > 1 && c.cycles + kBefore + (kQuad + kBack) * (j.quads - 1) >= c.next_event)
-+            return false;
++        if (!loop && quads_to_poll(c, j.quads, kBefore) < j.quads)
++            return 6;
 +        j.last = entry_of(j, f, j.quads - 1, 3);
 +        j.dest = j.pointer & 0x1FFFFFE0u;
 +        j.ta = (j.dest >> 26) == 4;
 +        if (j.ta)
-+            return j.dest + bytes <= pvr::Core::kYuvBase;
-+        return (j.dest >> 26) == 3 && (j.dest & f.mask) + bytes <= f.mask + 1;
++            return j.dest + bytes <= pvr::Core::kYuvBase ? 0 : 5;
++        return (j.dest >> 26) == 3 && (j.dest & f.mask) + bytes <= f.mask + 1 ? 0 : 5;
 +    }
 +
 +    static std::uint32_t entry_of(const Job& j, const Memory::FastView& f, unsigned quad,
@@ -544,6 +572,129 @@ index 0000000..644b082
 +        c.r[7] = kVertex;
 +        c.t = 1;
 +        c.cycles += kBefore + kQuad * j.quads + kBack * (j.quads - 1) + kAfter;
++    }
++
++    // How many of `quads` the guest sends before it finds an interrupt due, `before` cycles from
++    // now to the first. It looks after each but the last.
++    static std::uint32_t quads_to_poll(const sh4::Ctx& c, std::uint32_t quads,
++                                       std::uint64_t before) {
++        const std::uint64_t start = c.cycles + before;
++        if (start + (kQuad + kBack) * (quads - 1) < c.next_event)
++            return quads;
++        const std::uint64_t room = c.next_event > start ? c.next_event - start : 0;
++        const std::uint64_t n = (room + kQuad + kBack - 1) / (kQuad + kBack);
++        return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(n, 1, quads));
++    }
++
++    // Sends quads [done, done + n): the vertices, and what they leave in registers and queues.
++    bool send(sh4::Ctx& c, pvr::Core& core, const Memory::FastView& f, const Job& j,
++              std::uint32_t done, std::uint32_t n) const {
++        Job part = j;
++        part.indices += 12 * done;
++        part.quads = n;
++        const std::uint32_t dest = j.dest + 128 * done;
++        std::uint32_t* out = j.ta ? core.append_vertices(dest, 4 * n)
++                                  : reinterpret_cast<std::uint32_t*>(f.ram + (dest & f.mask));
++        if (!out)
++            return false;
++        copy(part, f, out);
++        for (unsigned v = 4 * n - 2; v < 4 * n; ++v)
++            std::memcpy(f.sq + 32 * (((j.pointer >> 5) + v) & 1u), out + 8 * v, 32);
++        const std::uint32_t* last = out + 8 * (4 * n - 1);
++        c.xf[0] = sh4::u2f(last[6]);
++        c.xf[1] = sh4::u2f(last[7]);
++        c.r[1] = last[1];
++        c.r[2] = entry_of(part, f, n - 1, 3) + 24;
++        c.r[8] += 128 * n;
++        c.r[9] += 12 * n;
++        return true;
++    }
++
++    // A call with an interrupt due after `first` quads. From there on the context is the guest's own
++    // at `loop`: a handler that switches threads drops this host frame (nothing here needs
++    // unwinding) and the translation goes on from the context, as it does for its own calls.
++    void in_pieces(sh4::Ctx& c, mem::DcMemory& m, pvr::Core& core, Memory::FastView f, const Job& j,
++                   std::uint32_t first, std::uint32_t entry_pr, sh4::GuestFn translated) {
++        const std::uint32_t sp = c.r[15], frame = sp - kFrame;
++        const std::uint32_t queue = (j.pointer & 0x03FFFFFFu) | 0xE0000000u;
++        const sh4::Ctx in = c;
++        c.r[8] = queue;
++        c.r[9] = j.indices;
++        if (!send(c, core, f, j, 0, first)) {
++            c = in;
++            ++stats.left[7];
++            translated(c, m);
++            return;
++        }
++        const auto store = [&](std::uint32_t a, std::uint32_t v) {
++            std::memcpy(f.ram + (a & f.mask), &v, 4);
++        };
++        const auto word = [&](std::uint32_t a) {
++            std::uint32_t v;
++            std::memcpy(&v, f.ram + (a & f.mask), 4);
++            return v;
++        };
++        for (unsigned i = 0; i < 7; ++i) store(sp - 4 - 4 * i, in.r[8 + i]);
++        store(sp - 32, sh4::f2u(in.fr[12]));
++        store(sp - 36, in.pr);
++        store(frame + 48, j.end);
++        store(frame + 52, j.slot);
++        store(frame + 56, queue);
++        m.set_qacr(0, j.pointer >> 24);
++        m.set_qacr(1, j.pointer >> 24);
++        const std::uint32_t qacr = m.qacr(0);
++        c.r[0] = j.end;
++        c.r[3] = 5;
++        c.r[7] = kVertex;
++        c.r[10] = j.table;
++        c.r[14] = c.r[15] = frame;
++        c.t = 0;
++        c.fpscr ^= sh4::FPSCR_SZ;
++        c.cycles += kBefore + (kQuad + kBack) * first;
++        std::uint32_t done = first;
++        for (;;) {
++            c.pc = loop;
++            sh4::deliver_irq(c, m);
++            f = m.fast_view();
++            const std::uint32_t left = j.quads - done, n = quads_to_poll(c, left, 0);
++            // A handler gives back what it found. Should one not, the translation takes it as it is.
++            const bool as_left =
++                f.store_ok && f.sq && m.plain_bursts() && m.qacr(0) == qacr && m.qacr(1) == qacr &&
++                (c.fpscr & (sh4::FPSCR_SZ | sh4::FPSCR_PR)) == sh4::FPSCR_SZ && c.r[3] == 5 &&
++                c.r[7] == kVertex && c.r[8] == queue + 128 * done &&
++                c.r[9] == j.indices + 12 * done && c.r[10] == j.table && c.r[14] == frame &&
++                c.r[15] == frame && word(frame + 48) == j.end && word(frame + 52) == j.slot &&
++                word(frame + 56) == queue;
++            if (!as_left || !send(c, core, f, j, done, n)) {
++                ++stats.left[6];
++                sh4::set_tail_entry_pr(entry_pr, fn);
++                sh4::resume_at(c, m, loop);
++                return;
++            }
++            done += n;
++            if (done == j.quads) {
++                c.cycles += kQuad * n + kBack * (n - 1) + kAfter;
++                break;
++            }
++            c.r[0] = j.end;
++            c.t = 0;
++            c.cycles += (kQuad + kBack) * n;
++        }
++        const std::uint32_t moved = word(j.slot) + 128 * j.quads;
++        store(j.slot, moved);
++        c.r[0] = j.slot;
++        c.r[1] = moved;
++        c.t = 1;
++        c.fpscr ^= sh4::FPSCR_SZ;
++        c.pr = word(sp - 36);
++        c.fr[12] = sh4::u2f(word(sp - 32));
++        for (unsigned i = 0; i < 7; ++i) c.r[8 + i] = word(sp - 4 - 4 * i);
++        c.r[15] = sp;
++        ++stats.native;
++        ++stats.interrupted;
++        stats.vertices += 4 * j.quads;
++        if (c.pr != entry_pr)
++            sh4::nonlocal_return(c, m, c.pr);
 +    }
 +
 +    // Works the call out beside the guest, lets the translation do it, and compares.
@@ -635,13 +786,17 @@ index 4a4e188..fd73a59 100644
  )
 diff --git a/runtime/tests/test_quad_writer.cpp b/runtime/tests/test_quad_writer.cpp
 new file mode 100644
-index 0000000..153911e
+index 0000000..8cae059
 --- /dev/null
 +++ b/runtime/tests/test_quad_writer.cpp
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,279 @@
 +// SpidermanDC-nx: the native quad writer (quad_writer.h) against a model that does what the guest
 +// function does the long way: word by word into the store queues, with a flush for each vertex.
 +#include "dream/runtime/quad_writer.h"
++
++#include <cstring>
++#include <string>
++#include <vector>
 +
 +#include "dream/runtime/system.h"
 +
@@ -653,7 +808,8 @@ index 0000000..153911e
 +
 +constexpr std::uint32_t kFn = 0x0C300000u, kLists = 0x8C200000u, kPlain = 0x8C200010u,
 +                        kCurrent = 0x8C200020u, kPointers = 0x8C200040u, kTable = 0x8C210000u,
-+                        kIndices = 0x8C400000u, kStack = 0x8C500000u, kRamList = 0xAC600000u;
++                        kIndices = 0x8C400000u, kStack = 0x8C500000u, kRamList = 0xAC600000u,
++                        kLoop = 0x0C300162u;
 +
 +int g_model_calls = 0;
 +
@@ -689,6 +845,26 @@ index 0000000..153911e
 +        if (at >= end)
 +            break;
 +        c.cycles += 1;
++        if (c.cycles >= c.next_event) {  // the guest's registers where it starts a quad
++            const sh4::Ctx before = c;
++            c.r[0] = end;
++            c.r[1] = m.read32(entry + 4);
++            c.r[2] = entry + 24;
++            c.r[3] = 5;
++            c.r[7] = 0xE0000000u;
++            c.r[8] = queue;
++            c.r[9] = at;
++            c.r[10] = in.r[4];
++            c.r[14] = c.r[15] = frame;
++            c.xf[0] = sh4::u2f(m.read32(entry + 24));
++            c.xf[1] = sh4::u2f(m.read32(entry + 28));
++            c.t = 0;
++            c.fpscr ^= sh4::FPSCR_SZ;
++            c.pc = kLoop;
++            sh4::deliver_irq(c, m);
++            for (unsigned i = 0; i < 16; ++i) c.r[i] = before.r[i];
++            c.fpscr = before.fpscr;
++        }
 +    }
 +    c.cycles += 20;
 +    const std::uint32_t moved = m.read32(slot) + queue - ((pointer & 0x03FFFFFFu) | 0xE0000000u);
@@ -771,6 +947,76 @@ index 0000000..153911e
 +            CHECK(b.w.stats.native == 1);
 +            same(a, b);
 +        }
++}
++
++// Interrupts inside a call: each is taken at the same cycle, with the same registers, stack and
++// vertices sent so far, and the call ends the same.
++struct Polls final : sh4::Hooks {
++    Rig& rig;
++    std::uint64_t every;
++    bool spoil = false;  // a handler that does not give R3 back
++    std::vector<sh4::Ctx> seen, resumed;
++    std::vector<std::size_t> sent;
++    std::vector<std::uint32_t> words;
++
++    Polls(Rig& r, std::uint64_t first, std::uint64_t after) : rig(r), every(after) {
++        rig.sys.ctx.next_event = rig.sys.ctx.cycles + first;
++        sh4::set_hooks(this);
++    }
++    ~Polls() override { sh4::set_hooks(nullptr); }
++    void on_poll(sh4::Ctx& c, Memory& m) override {
++        seen.push_back(c);
++        sent.push_back(rig.core.ta.stream.size());
++        for (std::uint32_t a = kStack - 108; a < kStack; a += 4) words.push_back(m.read32(a));
++        c.cycles += 37;  // the handler's own time
++        c.next_event = c.cycles + every;
++        if (spoil)
++            c.r[3] = 6;
++    }
++    void on_trapa(sh4::Ctx&, Memory&, std::uint32_t) override {}
++    void on_rte(sh4::Ctx&, Memory&) override {}
++    void on_untranslated(sh4::Ctx& c, Memory&, std::uint32_t) override { resumed.push_back(c); }
++};
++
++TEST_CASE("quad writer: interrupts inside a call") {
++    const std::string spec = "fn=0x0C300000,lists=0x8C200000,plain=0x8C200010,loop=0x0C300162";
++    for (const std::uint32_t pointer : {0x10000000u, 0x10000020u, kRamList + 32})
++        for (const std::uint32_t indices : {12u, 60u, 594u})
++            for (const std::uint64_t first : {1u, 45u, 46u, 138u, 139u, 140u, 700u})
++                for (const std::uint64_t every : {1u, 94u, 95u, 300u, 100000u}) {
++                    CAPTURE(pointer);
++                    CAPTURE(indices);
++                    CAPTURE(first);
++                    CAPTURE(every);
++                    Rig a(pointer), b(pointer);
++                    REQUIRE(b.w.parse(spec));
++                    a.sys.ctx.r[7] = b.sys.ctx.r[7] = indices;
++                    Polls pa(a, first, every);
++                    model(a.sys.ctx, a.sys.memory);
++                    Polls pb(b, first, every);
++                    g_model_calls = 0;
++                    b.native();
++                    CHECK(g_model_calls == 0);
++                    CHECK(b.w.stats.native == 1);
++                    REQUIRE(pa.seen.size() == pb.seen.size());
++                    for (std::size_t i = 0; i < pa.seen.size(); ++i)
++                        CHECK(std::memcmp(&pa.seen[i], &pb.seen[i], sizeof(sh4::Ctx)) == 0);
++                    CHECK(pa.sent == pb.sent);
++                    CHECK(pa.words == pb.words);
++                    CHECK(pb.resumed.empty());
++                    same(a, b);
++                }
++    // Registers not given back: the guest's own code goes on from the same place.
++    Rig r(0x10000000u);
++    REQUIRE(r.w.parse(spec));
++    r.sys.ctx.r[7] = 60;
++    Polls p(r, 200, 100000);
++    p.spoil = true;
++    r.native();
++    REQUIRE(p.resumed.size() == 1);
++    CHECK(p.resumed[0].pc == kLoop);
++    CHECK(p.resumed[0].r[9] == kIndices + 12 * 2);
++    CHECK(r.w.stats.native == 0);
 +}
 +
 +TEST_CASE("quad writer: what it does not cover goes to the translation") {

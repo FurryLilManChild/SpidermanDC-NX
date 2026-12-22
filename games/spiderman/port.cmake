@@ -112,7 +112,8 @@ set(PORT_STICK_SQUARE ON)
 # --quad-writer: 0x0C18CB20 sends a mesh's finished vertices, called from the transform 0x0C1713E0: 26% of the
 # drawing in switch-test12's slow samples, and 14% more in the store-queue path behind it. The three words at
 # 0x8C27F81C are the table of the lists' write pointers, one more, and the address of the current list's number. While
-# 0x8C21A76C is not 0 it draws outlines instead, which stays with the translation.
+# 0x8C21A76C is not 0 it draws outlines instead, which stays with the translation. 0x0C18CC82 is the top of its loop,
+# where it takes interrupts: a third of the calls in the first level have one due inside (run t13_why).
 # --skip-repeats: the game draws 30 pictures a second, and presenting each one twice was about 6% of the game
 # thread at stock (switch-test12).
 # --vibration: a vibration pack in the controller's second slot; the game drives it through Sega's
@@ -128,7 +129,7 @@ set(PORT_STICK_SQUARE ON)
 set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E
     --sofdec-vtable 0x8C059338 --sofdec-server 0x8C02ABEC:0x0C03CFB0 --letterbox-fill
     --render-overlap --skip-repeats
-    --quad-writer fn=0x0C18CB20,lists=0x8C27F81C,plain=0x8C21A76C
+    --quad-writer fn=0x0C18CB20,lists=0x8C27F81C,plain=0x8C21A76C,loop=0x0C18CC82
     --stick-camera 0x0C0CA760:yaw=0x236,pitch=0x8C20F948,ticks=0x80,target=0x104,min=-100,max=800
     --widescreen 0x0C1756C0:0x8C25B45A
     --hud 0x0C0BD400:0x0C18ADC0:0x0C18AF60:0x0C0B8140
