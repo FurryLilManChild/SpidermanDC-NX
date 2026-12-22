@@ -4,6 +4,28 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-22 (evening): autosave, cheats and vibration written (0062, 0063); 60 fps and LSFG studied
+
+The owner: cheats and vibration in the next build, 60 fps before other GPU spending, no gyro, no movie
+skip; the PC is busy with other projects, so no builds or runs for now. **Nothing here has been built into the game or
+run**, on the PC or the Switch.
+
+- **Autosave (0062)**: AUTOSAVE row, off by default. Slot 8, at each new level and checkpoint and otherwise every two
+  minutes if the progress changed. A save of the player's own in slot 8 is left alone. The card file is
+  written on another thread. Unit tests compiled alone and run: card 17 cases, 211 checks; menu 11 cases.
+- **Cheats (0063)**: CHEATS AND UNLOCKS row, a page of the game's own cheats as switches, all off. The unlocks show
+  only in the menus and are hidden from saves, loads, movies and level results, so a save never holds them. The
+  switches are remembered in the options file.
+- **Vibration (0063)**: a vibration pack in the controller's second slot (behaviour from Flycast, GPL-2.0), played on the
+  pad's motors. VIBRATION row, on by default.
+- 0063's unit tests (`test_vibration_cheats.cpp`, one menu case) are written but **not compiled**: 1.1 GB of memory
+  was free, under the 1.5 GB line.
+- **60 fps and LSFG**: `docs/framerate-study.md`. The level loop waits for two refreshes a pass; about 215 functions
+  use elapsed time, 33 count frames. A spin in the first wait is 12.0% of switch-test7's full-speed samples.
+
+Next, when the PC is free: the unit tests, the PC build, then runs for autosave (save, quit, load; a manual save in slot
+8 kept), each cheat, unlocks against the card file, and vibration; then switch-test11.
+
 ## 2026-12-22 (later still): the HUD at the edges in 16:9 (patch 0061), switch-test10
 
 The owner, asked where the HUD belongs in 16:9: "move out to the screen edges".

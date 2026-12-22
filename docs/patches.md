@@ -212,3 +212,10 @@ A port still on 51a148c compares against the base's commit before b50786c.
 | Patch | What |
 |---|---|
 | 0061 | `--hud DRAW:RECT:QUAD[:MIDDLE]`, with `--widescreen`: while 16:9 is on and the guest's HUD function DRAW runs, every strip it submits through RECT (x, y, width, height in FR4 to FR7) or QUAD (four corners of x, y, u, v in FR4 to FR11 and on the stack) moves a sixth of the frame's width towards the side its centre is on (`hud_shift` in `render/wide_frame.h`). MIDDLE, a function inside DRAW, is left where it is (a timer). Give each address to the translator's `--call-by-table`. Without the argument the HUD stays in the middle. |
+
+## Autosave, vibration, cheats (0062, 0063, SpidermanDC-nx, 2026-12-22, not yet built or run)
+
+| Patch | What |
+|---|---|
+| 0062 | `--autosave K=V,...`: an AUTOSAVE row (off). Writes the guest's progress block into one slot of its save file on the card, at a new level or checkpoint and every 120 s if it changed. The memory card file is written on another thread, to `path.new` and then renamed. `maple/autosave.h`, tests in `test_memcard.cpp`. |
+| 0063 | `--vibration`: `maple/vibration.h`, a vibration pack in port A's second slot, on the pad's motors (`Window::rumble`: SDL3, libnx), VIBRATION row (on). `--cheats K=V,...`: `runtime/cheats.h`, a page of switches that write the guest's cheat words; unlocks show only while its menus run. Hooked functions need `--call-by-table`. Tests in `test_vibration_cheats.cpp`. |

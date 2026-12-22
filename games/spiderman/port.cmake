@@ -88,12 +88,33 @@ set(PORT_STICK_SQUARE ON)
 # The timer's box is x 277 to 375 of 640 and stays in the middle; the gauges end at 154 and the
 # boss bars start at 360. Messages such as "FOLLOW THE SPIDEY COMPASS" are drawn elsewhere and
 # stay in the middle too.
+# --autosave: AUTOSAVE in the port menu, off by default (the owner, 2026-12-22: slot 8, and every two
+# minutes in play). 0x0C062060 is the first call of every frame of the level loop 0x0C062780;
+# 0x0C0C73A0 puts a finished level's result into the progress, also on the way into the menus. The
+# progress is the 188 bytes at 0x8C20F88C: a checksum, the level ("l1a1_t") at +4, the checkpoint
+# at +13 (0x0C06C400 writes it, the level start 0x0C06BF20 goes to it), the save's name at +63.
+# SPIDRMAN.DAT is the 2,596 bytes at 0x8C28040C: 512 of header, eight such slots, and the high
+# scores of 0x8C20F290. 0x8C20F648 is set in the demo; 0x8C20F64C from one main menu entry
+# that is not the story. 0x0C18FFA0 looks at the card, 0x0C18F800 is the game's Card_Save.
+# --vibration: a vibration pack in the controller's second slot; the game drives it through Sega's
+# library (0x0C045E92) and has a VIBRATION row of its own in its options.
+# --cheats: the game's cheat codes as switches (the owner, 2026-12-22). 0x0C0C7CE0 looks a typed code
+# up in the 24 pairs at 0x8C20F7CC and 0x0C0C77C0 does what it does; the words are the ones it
+# writes. What If, Stick and Toon change only in the menus, where the game itself changes them.
+# The unlocks are the words "everything" fills, 0x8C20F90C (costumes), 0x8C20F910 to 0x8C20F91C
+# (characters, movies, comics, covers) and the byte 0x8C20F8E1 (storyboards), all in the saved
+# progress; so they show only in the menus (0x0C0E8EA0), and not to the save and load screens
+# (0x0C0E69C0, 0x0C0E5FC0), a movie (0x0C190200, which marks it seen) or a typed code (0x0C0E4CA0).
+# Left out: "full health", which the game's menu cannot do outside a level.
 set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E
     --sofdec-vtable 0x8C059338 --sofdec-server 0x8C02ABEC:0x0C03CFB0 --letterbox-fill
     --render-overlap
     --stick-camera 0x0C0CA760:yaw=0x236,pitch=0x8C20F948,ticks=0x80,target=0x104,min=-100,max=800
     --widescreen 0x0C1756C0:0x8C25B45A
-    --hud 0x0C0BD400:0x0C18ADC0:0x0C18AF60:0x0C0B8140)
+    --hud 0x0C0BD400:0x0C18ADC0:0x0C18AF60:0x0C0B8140
+    --autosave tick=0x0C062060,done=0x0C0C73A0,block=0x8C20F88C,size=188,key=4,keysize=59,name=63,file=SPIDRMAN.DAT,slots=512,slot=7,first=l1a1_t,skip=0x8C20F648,skip=0x8C20F64C,check=0x0C18FFA0,save=0x0C18F800,buffer=0x8C28040C,copy=0x8C20F290:0x8C280BEC:578
+    --vibration
+    --cheats INVULNERABLE=0x8C1CB830,UNLIMITED_WEBBING=0x8C1CB85C,PULSATING_HEAD=0x8C1CB868,J_JAMES_JEWETT=0x8C1CB87C,WHAT_IF_CONTEST=@0x8C1CB820,STICK_SPIDEY=^0x8C21B59C,TOON_SPIDEY=^0x8C21B5A0,LEVEL_SELECT=0x8C1CB844,ALL_COSTUMES=+0x8C20F90C,ALL_GALLERIES=+0x8C20F910+0x8C20F914+0x8C20F918+0x8C20F91C+b0x8C20F8E1,menus=0x0C0E8EA0,done=0x0C0C73A0,real=0x0C0E69C0,real=0x0C0E5FC0,real=0x0C190200,real=0x0C0E4CA0)
 
 # Translated units at -O2 -fno-strict-aliasing (ON). Measure it: CTDC-nx gained about 15%,
 # SA-nx nothing.
@@ -104,10 +125,12 @@ set(PORT_O2_UNITS ON)
 # a hash of its chunk's first function, so free files are left for seeds. The old 40 balanced parts
 # of 4.8 MB needed up to 4.3 GB each under MSVC and stopped a build. The ingame2 seed round (22
 # seeds) rewrites 29 of 256 units, against 40 of 44 balanced ones. Same on both builds.
-# --call-by-table: --widescreen's and --hud's functions have direct callers, which would not see the
+# --call-by-table: --widescreen's, --hud's, --autosave's and --cheats' functions have direct callers, which would not see the
 # replacement.
 set(PORT_TRANSLATE_FLAGS --stable-parts --part-bytes 1572864 --call-by-table 0x0C1756C0
     --call-by-table 0x0C0BD400 --call-by-table 0x0C18ADC0 --call-by-table 0x0C18AF60
-    --call-by-table 0x0C0B8140)
+    --call-by-table 0x0C0B8140 --call-by-table 0x0C062060 --call-by-table 0x0C0C73A0
+    --call-by-table 0x0C0E8EA0 --call-by-table 0x0C0E69C0 --call-by-table 0x0C0E5FC0
+    --call-by-table 0x0C190200 --call-by-table 0x0C0E4CA0)
 set(PORT_PARTS_SWITCH 256)
 set(PORT_PARTS_PC 256)

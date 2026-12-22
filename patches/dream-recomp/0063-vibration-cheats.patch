@@ -1,0 +1,1133 @@
+diff --git a/render/include/dream/render/port_menu.h b/render/include/dream/render/port_menu.h
+index fbc5e48..f83d01d 100644
+--- a/render/include/dream/render/port_menu.h
++++ b/render/include/dream/render/port_menu.h
+@@ -61,6 +61,11 @@ struct PortOptions {
+     // SpidermanDC-nx: save progress by itself. Counts only where the launcher offers it
+     // (--autosave, which also shows the row).
+     bool autosave = false;
++    // SpidermanDC-nx: the guest's rumble on the host's pad. Counts only where the launcher offers
++    // it (--vibration).
++    bool vibration = true;
++    // SpidermanDC-nx: a bit per switch of the CHEATS page (--cheats).
++    std::uint32_t cheats = 0;
+ 
+     std::string to_text() const;
+     static PortOptions from_text(std::string_view text);
+@@ -70,7 +75,8 @@ struct PortOptions {
+                translucency == o.translucency && scale == o.scale && pacing == o.pacing &&
+                render_ahead == o.render_ahead && camera_stick == o.camera_stick &&
+                camera_speed == o.camera_speed && camera_invert_x == o.camera_invert_x &&
+-               camera_invert_y == o.camera_invert_y && autosave == o.autosave;
++               camera_invert_y == o.camera_invert_y && autosave == o.autosave &&
++               vibration == o.vibration && cheats == o.cheats;
+     }
+ };
+ 
+@@ -92,6 +98,14 @@ public:
+     bool show_render_ahead = false;  // SpidermanDC-nx: the RENDER AHEAD row
+     bool show_camera = false;        // SpidermanDC-nx: the CAMERA section
+     bool show_autosave = false;      // SpidermanDC-nx: the AUTOSAVE row
++    bool show_vibration = false;     // SpidermanDC-nx: the VIBRATION row
++    // SpidermanDC-nx: the CHEATS page, behind a row of its own when there are any.
++    struct Cheat {
++        std::string name;
++        bool one_of = false;  // turning it on turns the other one_of cheats off
++        bool unlock = false;  // drawn under UNLOCKS
++    };
++    std::vector<Cheat> cheats;
+     bool offer_wide = false;         // SpidermanDC-nx: 16:9 among the SCREEN row's choices
+ 
+     // `can_set_clock`: whether to show the CPU row.
+@@ -133,6 +147,8 @@ private:
+         kResume = 0,
+         kControls,
+         kAutosave,
++        kVibration,
++        kCheats,
+         kFps,
+         kScreen,
+         kVolume,
+@@ -149,7 +165,9 @@ private:
+         kMem,
+         kSnapshot,
+         kQuit,
+-        kRowCount
++        kRowCount,
++        kCheatsBack = 100,
++        kCheat0,  // and one more for each cheat
+     };
+     // DreamBase-NX 0049: the rows as drawn, under their section labels. Moving walks this list,
+     // not the enum: the enum's order is not the drawn one (Volume sits under SOUND, after the
+@@ -160,12 +178,13 @@ private:
+     };
+     static const Item kLayout[];
+     static const std::size_t kLayoutCount;
++    std::vector<Item> layout() const;  // the page that is up
+     struct Shape {
+         bool labels;     // the section names fit
+         int full, view;  // the rows' whole height, and how much of it the panel shows
+     };
+     Shape shape(const ui::Metrics& m, unsigned height) const;
+-    bool section_used(std::size_t i) const;
++    bool section_used(const std::vector<Item>& items, std::size_t i) const;
+     static int gap_height(const ui::Metrics& m);
+     bool visible(int row) const {
+         if (row == kSnapshot)
+@@ -174,6 +193,12 @@ private:
+             return show_render_ahead;
+         if (row == kAutosave)
+             return show_autosave;
++        if (row == kVibration)
++            return show_vibration;
++        if (row == kCheats)
++            return !cheats.empty();
++        if (row >= kCheatsBack)
++            return true;
+         if (row == kCameraStick)
+             return show_camera;
+         if (row == kCameraSpeed || row == kCameraInvertX || row == kCameraInvertY)
+@@ -190,6 +215,7 @@ private:
+     bool dirty_ = false;
+     bool clock_ = false;
+     int row_ = kResume;
++    bool cheat_page_ = false;
+ };
+ 
+ }  // namespace dream::render
+diff --git a/render/include/dream/render/vk/window.h b/render/include/dream/render/vk/window.h
+index c200e40..01fc815 100644
+--- a/render/include/dream/render/vk/window.h
++++ b/render/include/dream/render/vk/window.h
+@@ -110,6 +110,10 @@ public:
+     // zone; the first pad that is off centre. Zero while a binding is being captured.
+     void right_stick(float& x, float& y) const noexcept;
+ 
++    // SpidermanDC-nx: the pads' motors, 0 (off) to 1. Called every frame; only a change, or a
++    // long run, reaches the pad.
++    void rumble(float strength);
++
+     // "KEYBOARD" first, then one row per connected pad. Rebuilt on hot-plug.
+     const std::vector<std::string>& devices() const noexcept { return devices_; }
+     bool gamepad_connected() const noexcept { return !pads_.empty(); }
+@@ -179,6 +183,8 @@ private:
+     std::uint64_t last_poll_ns_ = 0;
+ 
+     std::vector<SDL_Gamepad*> pads_;
++    float rumble_ = 0.0f;                // SpidermanDC-nx: what the motors were last told
++    std::uint64_t rumble_ns_ = 0;        // and when
+     std::vector<std::string> devices_;
+     void refresh_devices();
+     VkPresentModeKHR choose_present_mode() const;
+diff --git a/render/src/port_menu.cpp b/render/src/port_menu.cpp
+index e78677d..80f8800 100644
+--- a/render/src/port_menu.cpp
++++ b/render/src/port_menu.cpp
+@@ -67,6 +67,8 @@ std::string PortOptions::to_text() const {
+     s += "CAMERA_INVERT_X=" + std::string(camera_invert_x ? "1" : "0") + "\n";
+     s += "CAMERA_INVERT_Y=" + std::string(camera_invert_y ? "1" : "0") + "\n";
+     s += "AUTOSAVE=" + std::string(autosave ? "1" : "0") + "\n";
++    s += "VIBRATION=" + std::string(vibration ? "1" : "0") + "\n";
++    s += "CHEATS=" + std::to_string(cheats) + "\n";
+     s += "TRANSLUCENCY=" +
+          std::string(translucency == 1   ? "fast"
+                      : translucency == 3 ? "triangle"
+@@ -102,6 +104,10 @@ PortOptions PortOptions::from_text(std::string_view text) {
+             o.camera_invert_y = v != 0;
+         else if (key == "AUTOSAVE" && to_int(value, v))
+             o.autosave = v != 0;
++        else if (key == "VIBRATION" && to_int(value, v))
++            o.vibration = v != 0;
++        else if (key == "CHEATS" && to_int(value, v))
++            o.cheats = v > 0 ? static_cast<std::uint32_t>(v) : 0;
+         else if (key == "SCREEN")
+             o.screen = value == "16:9" ? 2 : value == "stretch" ? 1 : 0;
+         else if (key == "VOLUME" && to_int(value, v))
+@@ -130,11 +136,12 @@ void PortMenu::open(const PortOptions& o, bool can_set_clock) {
+     open_ = true;
+     dirty_ = false;
+     row_ = kResume;
++    cheat_page_ = false;
+ }
+ 
+ const PortMenu::Item PortMenu::kLayout[] = {
+     {-1, "GAME"},      {kResume, nullptr},       {kControls, nullptr},
+-    {kAutosave, nullptr}, {-1, "CAMERA"},
++    {kAutosave, nullptr}, {kVibration, nullptr}, {kCheats, nullptr}, {-1, "CAMERA"},
+     {kCameraStick, nullptr}, {kCameraSpeed, nullptr}, {kCameraInvertX, nullptr},
+     {kCameraInvertY, nullptr}, {-1, "DISPLAY"},
+     {kFps, nullptr},   {kScreen, nullptr},       {kScale, nullptr},    {kTranslucency, nullptr},
+@@ -145,12 +152,28 @@ const PortMenu::Item PortMenu::kLayout[] = {
+ };
+ const std::size_t PortMenu::kLayoutCount = std::size(PortMenu::kLayout);
+ 
++std::vector<PortMenu::Item> PortMenu::layout() const {
++    if (!cheat_page_)
++        return {kLayout, kLayout + kLayoutCount};
++    std::vector<Item> v;
++    for (const bool unlock : {false, true}) {
++        v.push_back({-1, unlock ? "UNLOCKS (NEVER SAVED)" : "CHEATS"});
++        for (std::size_t i = 0; i < cheats.size(); ++i)
++            if (cheats[i].unlock == unlock)
++                v.push_back({kCheat0 + static_cast<int>(i), nullptr});
++    }
++    v.push_back({-2, nullptr});
++    v.push_back({kCheatsBack, nullptr});
++    return v;
++}
++
+ void PortMenu::move(int delta) {
+-    int order[kRowCount];
+-    int n = 0, at = 0;
+-    for (std::size_t i = 0; i < kLayoutCount; ++i)
+-        if (kLayout[i].row >= 0 && n < kRowCount)
+-            order[n++] = kLayout[i].row;
++    std::vector<int> order;
++    for (const Item& it : layout())
++        if (it.row >= 0)
++            order.push_back(it.row);
++    const int n = static_cast<int>(order.size());
++    int at = 0;
+     for (int i = 0; i < n; ++i)
+         if (order[i] == row_)
+             at = i;
+@@ -166,7 +189,18 @@ void PortMenu::move(int delta) {
+ 
+ void PortMenu::adjust(int delta) {
+     const PortOptions before = options_;
++    if (row_ >= kCheat0) {
++        const auto i = static_cast<std::size_t>(row_ - kCheat0);
++        options_.cheats ^= 1u << i;
++        if (cheats[i].one_of && options_.cheats >> i & 1u)
++            for (std::size_t j = 0; j < cheats.size(); ++j)
++                if (j != i && cheats[j].one_of)
++                    options_.cheats &= ~(1u << j);
++    }
+     switch (row_) {
++        case kVibration:
++            options_.vibration = !options_.vibration;
++            break;
+         case kFps:
+             options_.show_fps = !options_.show_fps;
+             break;
+@@ -255,6 +289,14 @@ PortMenu::Action PortMenu::activate() {
+         case kControls:
+             open_ = false;
+             return Action::Controls;
++        case kCheats:
++            cheat_page_ = true;
++            row_ = kCheatsBack;
++            move(1);
++            return Action::None;
++        case kCheatsBack:
++            back();
++            return Action::None;
+         case kQuit:
+             open_ = false;
+             return Action::Quit;
+@@ -267,6 +309,11 @@ PortMenu::Action PortMenu::activate() {
+ }
+ 
+ PortMenu::Action PortMenu::back() {
++    if (cheat_page_) {
++        cheat_page_ = false;
++        row_ = kCheats;
++        return Action::None;
++    }
+     open_ = false;
+     return Action::Close;
+ }
+@@ -275,15 +322,16 @@ PortMenu::Action PortMenu::back() {
+ // labels; when the frame is too short for every row and label, the labels go first, and if it is
+ // still too short the list scrolls with the cursor.
+ PortMenu::Shape PortMenu::shape(const ui::Metrics& m, unsigned height) const {
++    const std::vector<Item> items = layout();
+     auto content_height = [&](bool labels) {
+         int total = 0;
+-        for (std::size_t i = 0; i < kLayoutCount; ++i) {
+-            const Item& it = kLayout[i];
++        for (std::size_t i = 0; i < items.size(); ++i) {
++            const Item& it = items[i];
+             if (it.row >= 0)
+                 total += visible(it.row) ? m.row_h : 0;
+             else if (it.row == -2)
+                 total += gap_height(m);
+-            else if (labels && section_used(i))
++            else if (labels && section_used(items, i))
+                 total += m.section_h;
+         }
+         return total;
+@@ -297,9 +345,9 @@ PortMenu::Shape PortMenu::shape(const ui::Metrics& m, unsigned height) const {
+ }
+ 
+ // A label is shown only when a row under it is.
+-bool PortMenu::section_used(std::size_t i) const {
+-    for (std::size_t j = i + 1; j < kLayoutCount && kLayout[j].row >= 0; ++j)
+-        if (visible(kLayout[j].row))
++bool PortMenu::section_used(const std::vector<Item>& items, std::size_t i) const {
++    for (std::size_t j = i + 1; j < items.size() && items[j].row >= 0; ++j)
++        if (visible(items[j].row))
+             return true;
+     return false;
+ }
+@@ -323,7 +371,9 @@ std::string PortMenu::panel_look(unsigned width, unsigned height) const {
+ 
+ std::string PortMenu::rows_look() const {
+     std::string look = options_.to_text() + std::to_string(row_) + ' ' + std::to_string(snapshots);
+-    for (const bool b : {show_snapshot, show_render_ahead, show_camera, show_autosave, offer_wide, clock_})
++    for (const Cheat& c : cheats) look += c.name + (c.unlock ? "+" : ",");
++    for (const bool b : {show_snapshot, show_render_ahead, show_camera, show_autosave, show_vibration, cheat_page_, offer_wide,
++                         clock_})
+         look += b ? '1' : '0';
+     return look;
+ }
+@@ -344,7 +394,7 @@ void PortMenu::draw_rows(std::uint32_t* rgba, unsigned pitch, unsigned width, un
+     const ui::Frame f{rgba, pitch, width, height};
+     const ui::Metrics m = ui::metrics(f, false);
+     const int s = static_cast<int>(m.s);
+-    const Item* const kItems = kLayout;
++    const std::vector<Item> kItems = layout();
+     const int gap_h = gap_height(m);
+     const auto [labels, full, view] = shape(m, height);
+ 
+@@ -352,13 +402,13 @@ void PortMenu::draw_rows(std::uint32_t* rgba, unsigned pitch, unsigned width, un
+     int sel_top = 0;
+     {
+         int y = 0;
+-        for (std::size_t i = 0; i < kLayoutCount; ++i) {
++        for (std::size_t i = 0; i < kItems.size(); ++i) {
+             const Item& it = kItems[i];
+             if (it.row == row_)
+                 sel_top = y;
+             y += it.row >= 0 ? (visible(it.row) ? m.row_h : 0)
+                  : it.row == -2 ? gap_h
+-                 : (labels && section_used(i) ? m.section_h : 0);
++                 : (labels && section_used(kItems, i) ? m.section_h : 0);
+         }
+     }
+     const int scroll = full <= view ? 0
+@@ -367,14 +417,14 @@ void PortMenu::draw_rows(std::uint32_t* rgba, unsigned pitch, unsigned width, un
+     int y = p.top - scroll;
+ 
+     auto shown = [&](int yy, int hh) { return yy >= top && yy + hh <= bottom; };
+-    for (std::size_t i = 0; i < kLayoutCount; ++i) {
++    for (std::size_t i = 0; i < kItems.size(); ++i) {
+         const Item& it = kItems[i];
+         if (it.row == -2) {
+             y += gap_h;
+             continue;
+         }
+         if (it.row < 0) {
+-            if (labels && section_used(i)) {
++            if (labels && section_used(kItems, i)) {
+                 if (shown(y, m.section_h))
+                     ui::section(f, m, p, y, it.label);
+                 y += m.section_h;
+@@ -394,6 +444,17 @@ void PortMenu::draw_rows(std::uint32_t* rgba, unsigned pitch, unsigned width, un
+                     ui::row(f, m, p, y, sel, "CONTROLS");
+                     ui::value_text(f, m, p, y, sel, "...");
+                     break;
++                case kVibration:
++                    ui::row(f, m, p, y, sel, "VIBRATION");
++                    ui::value_toggle(f, m, p, y, sel, options_.vibration);
++                    break;
++                case kCheats:
++                    ui::row(f, m, p, y, sel, "CHEATS AND UNLOCKS");
++                    ui::value_text(f, m, p, y, sel, "...");
++                    break;
++                case kCheatsBack:
++                    ui::row(f, m, p, y, sel, "BACK");
++                    break;
+                 case kFps:
+                     ui::row(f, m, p, y, sel, "SHOW FPS");
+                     ui::value_toggle(f, m, p, y, sel, options_.show_fps);
+@@ -474,6 +535,11 @@ void PortMenu::draw_rows(std::uint32_t* rgba, unsigned pitch, unsigned width, un
+                     ui::row(f, m, p, y, sel, "QUIT GAME", ui::rgb(0xFF, 0x8C, 0x8C));
+                     break;
+                 default:
++                    if (r >= kCheat0) {
++                        const auto n = static_cast<std::size_t>(r - kCheat0);
++                        ui::row(f, m, p, y, sel, cheats[n].name);
++                        ui::value_toggle(f, m, p, y, sel, (options_.cheats >> n & 1u) != 0);
++                    }
+                     break;
+             }
+         }
+diff --git a/render/src/vk/window.cpp b/render/src/vk/window.cpp
+index f724966..ffbecf1 100644
+--- a/render/src/vk/window.cpp
++++ b/render/src/vk/window.cpp
+@@ -554,6 +554,21 @@ void Window::right_stick(float& x, float& y) const noexcept {
+     }
+ }
+ 
++void Window::rumble(float strength) {
++    const std::uint64_t now = SDL_GetTicksNS();
++    const float s = std::clamp(strength, 0.0f, 1.0f);
++    const bool on = s > 0.0f, was = rumble_ > 0.0f;
++    if (on == was && std::abs(s - rumble_) < 0.06f && (!on || now - rumble_ns_ < 500'000'000))
++        return;
++    rumble_ = s;
++    rumble_ns_ = now;
++    // One second at most: a program that stops here leaves no motor running.
++    for (SDL_Gamepad* g : pads_)
++        if (g)
++            SDL_RumbleGamepad(g, static_cast<Uint16>(s * 65535.0f),
++                              static_cast<Uint16>(s * 32767.0f), on ? 1000 : 0);
++}
++
+ float Window::pad_value(PadControl c) const noexcept {
+     return pad_value_[static_cast<unsigned>(c)];
+ }
+diff --git a/render/src/vk/window_switch.cpp b/render/src/vk/window_switch.cpp
+index ac319f6..6c569a4 100644
+--- a/render/src/vk/window_switch.cpp
++++ b/render/src/vk/window_switch.cpp
+@@ -79,6 +79,25 @@ PadState g_pad;
+ bool g_pad_ready = false;
+ HidNpadButton g_last_buttons{};
+ 
++// SpidermanDC-nx: the motors of the handheld, of a pair of Joy-Con and of a Pro Controller.
++constexpr int kMotorKinds = 3;
++HidVibrationDeviceHandle g_motors[kMotorKinds][2];
++bool g_motor_ok[kMotorKinds]{};
++int g_motor_used = -1;
++
++void send_rumble(int kind, float s) {
++    if (kind < 0 || !g_motor_ok[kind])
++        return;
++    HidVibrationValue v[2]{};
++    for (HidVibrationValue& x : v) {
++        x.amp_low = s * 0.8f;
++        x.freq_low = 160.0f;
++        x.amp_high = s * 0.4f;
++        x.freq_high = 320.0f;
++    }
++    hidSendVibrationValues(g_motors[kind], v, 2);
++}
++
+ float axis_value(int axis, u64 buttons) {
+     switch (axis) {
+         case kLeftX:
+@@ -114,6 +133,14 @@ bool Window::create(const char* title, int width, int height, bool want_validati
+     if (!g_pad_ready) {
+         padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+         padInitializeDefault(&g_pad);
++        const HidNpadIdType ids[kMotorKinds] = {HidNpadIdType_Handheld, HidNpadIdType_No1,
++                                                HidNpadIdType_No1};
++        const HidNpadStyleTag styles[kMotorKinds] = {HidNpadStyleTag_NpadHandheld,
++                                                     HidNpadStyleTag_NpadJoyDual,
++                                                     HidNpadStyleTag_NpadFullKey};
++        for (int i = 0; i < kMotorKinds; ++i)
++            g_motor_ok[i] =
++                R_SUCCEEDED(hidInitializeVibrationDevices(g_motors[i], 2, ids[i], styles[i]));
+         g_pad_ready = true;
+     }
+     const std::vector<const char*> extensions = {VK_KHR_SURFACE_EXTENSION_NAME,
+@@ -540,6 +567,24 @@ bool Window::end_frame(std::uint32_t image_index) {
+     return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+ }
+ 
++void Window::rumble(float strength) {
++    const u32 style = padGetStyleSet(&g_pad);
++    const int kind = padIsHandheld(&g_pad)                  ? 0
++                     : (style & HidNpadStyleTag_NpadJoyDual) ? 1
++                     : (style & HidNpadStyleTag_NpadFullKey) ? 2
++                                                             : -1;
++    const float s = std::clamp(strength, 0.0f, 1.0f);
++    if (kind != g_motor_used) {
++        send_rumble(g_motor_used, 0.0f);  // the pad was changed over
++        g_motor_used = kind;
++        rumble_ = 0.0f;
++    }
++    if ((s > 0.0f) == (rumble_ > 0.0f) && std::fabs(s - rumble_) < 0.06f)
++        return;
++    rumble_ = s;
++    send_rumble(kind, s);
++}
++
+ bool Window::read_pixels(std::vector<std::uint8_t>& out, std::uint32_t& width,
+                          std::uint32_t& height) {
+     (void)out;
+@@ -549,6 +594,7 @@ bool Window::read_pixels(std::vector<std::uint8_t>& out, std::uint32_t& width,
+ }
+ 
+ void Window::destroy() {
++    rumble(0.0f);
+     if (ctx_.device()) {
+         {
+             std::lock_guard<std::mutex> qlock(ctx_.queue_mutex());  // CTDC-nx
+diff --git a/render/tests/test_port_menu.cpp b/render/tests/test_port_menu.cpp
+index 85c14dd..700e978 100644
+--- a/render/tests/test_port_menu.cpp
++++ b/render/tests/test_port_menu.cpp
+@@ -149,6 +149,42 @@ TEST_CASE("port menu: the autosave row") {
+     }
+ }
+ 
++// SpidermanDC-nx: the CHEATS page.
++TEST_CASE("port menu: the cheats page") {
++    CHECK(PortOptions::from_text("").vibration);
++    PortOptions on;
++    on.vibration = false;
++    on.cheats = 5;
++    CHECK(PortOptions::from_text(on.to_text()) == on);
++    PortMenu m;
++    m.cheats = {{"A", false, false}, {"B", true, false}, {"C", true, false}, {"D", false, true}};
++    m.show_vibration = true;
++    m.open(PortOptions{}, false);
++    // Resume, controls, vibration, cheats.
++    for (int i = 0; i < 3; ++i) m.move(1);
++    CHECK(m.activate() == PortMenu::Action::None);
++    m.adjust(1);
++    CHECK(m.options().cheats == 1);
++    m.move(1);
++    m.adjust(1);
++    m.move(1);
++    CHECK(m.options().cheats == 3);
++    m.activate();
++    CHECK(m.options().cheats == 5);  // one of B and C at a time
++    m.move(1);
++    m.adjust(1);
++    CHECK(m.options().cheats == 13);
++    m.move(1);  // BACK
++    m.adjust(1);
++    CHECK(m.options().cheats == 13);
++    CHECK(m.activate() == PortMenu::Action::None);
++    CHECK(m.is_open());
++    m.activate();  // the cheats row again
++    CHECK(m.back() == PortMenu::Action::None);
++    CHECK(m.is_open());
++    CHECK(m.back() == PortMenu::Action::Close);
++}
++
+ // SpidermanDC-nx: the CAMERA rows appear only when the launcher offers them, the stick off by
+ // default, and the three settings only once it is on.
+ TEST_CASE("port menu: the camera rows") {
+@@ -290,7 +326,8 @@ TEST_CASE("port menu: the canvas shows exactly what draw() draws, and draws only
+             ++unders;
+         };
+         PortMenu m;
+-        m.show_camera = m.show_autosave = m.show_render_ahead = m.offer_wide = m.show_snapshot = true;
++        m.cheats = {{"A", false, false}, {"B", false, true}};
++        m.show_camera = m.show_vibration = m.show_autosave = m.show_render_ahead = m.offer_wide = m.show_snapshot = true;
+         m.open(PortOptions{}, true);
+         MenuCanvas canvas;
+         unsigned rng = 1;
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 189d1b4..e76322a 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -62,8 +62,10 @@ void (*dream_port_on_thread)(const char* name) = nullptr;
+ #include "dream/runtime/hle/bios.h"
+ #include "dream/runtime/holly/g2dma.h"
+ #include "dream/runtime/holly/sysblock.h"
++#include "dream/runtime/cheats.h"
+ #include "dream/runtime/maple/autosave.h"
+ #include "dream/runtime/maple/maple.h"
++#include "dream/runtime/maple/vibration.h"
+ #include "dream/runtime/mem/dc_memory.h"
+ #include "dream/runtime/pvr/core.h"
+ #include "dream/runtime/sh4/abi.h"
+@@ -139,6 +141,18 @@ struct AutosaveHook {
+     dream::maple::SaveClock clock;
+ };
+ AutosaveHook g_autosave;
++
++// SpidermanDC-nx: --vibration, the pack in the controller's second slot.
++dream::maple::VibrationPack* g_vibration = nullptr;
++
++// SpidermanDC-nx: --cheats (install_cheats, dream/runtime/cheats.h).
++constexpr std::size_t kCheatReal = 6;
++struct CheatHook {
++    dream::Cheats cheats;
++    dream::Memory* memory = nullptr;  // set once it is offered
++    dream::sh4::GuestFn menus = nullptr, done = nullptr, real[kCheatReal]{};
++};
++CheatHook g_cheats;
+ }  // namespace
+ #ifdef DREAM_DEV_INTERPRETER
+ #include "dream/runtime/devinterp/interpreter.h"
+@@ -1165,6 +1179,10 @@ struct Live {
+             return false;
+         update_counter(guest_cycles);
+         pump_menu();
++        if (g_cheats.memory)
++            g_cheats.cheats.step(*g_cheats.memory);
++        if (g_vibration)
++            window.rumble(options.vibration && !paused() ? g_vibration->strength() : 0.0f);
+         // CTDC-nx (switch-test6 crash): the menu can open in pump_menu, after the no-wait choice
+         // was made. A menu composites through the CPU, reading the offscreen target's pixels,
+         // which must never happen with a render still on the render thread: test6 crashed in
+@@ -1466,6 +1484,14 @@ struct Live {
+                         cam.invert_x ? ", left/right inverted" : "",
+                         cam.invert_y ? ", up/down inverted" : "");
+         }
++        if (g_cheats.memory && g_cheats.cheats.on != options.cheats) {
++            g_cheats.cheats.on = options.cheats;
++            std::printf("cheats:");
++            for (std::size_t i = 0; i < g_cheats.cheats.items.size(); ++i)
++                if (options.cheats >> i & 1u)
++                    std::printf(" [%s]", g_cheats.cheats.items[i].name.c_str());
++            std::printf("%s\n", options.cheats ? "" : " none");
++        }
+         if (g_autosave.tick && g_autosave.on != options.autosave) {
+             g_autosave.on = options.autosave;
+             g_autosave.clock.reset();
+@@ -1655,6 +1681,11 @@ struct Live {
+         port.show_render_ahead = render_overlap;
+         port.show_camera = g_stick_camera.hooked;
+         port.show_autosave = g_autosave.tick != nullptr;
++        port.show_vibration = g_vibration != nullptr;
++        port.cheats.clear();
++        if (g_cheats.memory)
++            for (const dream::Cheats::Item& i : g_cheats.cheats.items)
++                port.cheats.push_back({i.name, i.one_of, i.kind == dream::Cheats::Kind::Unlock});
+         port.offer_wide = g_widescreen.offered && dynamic_scale;
+         port.open(options, dream_port_set_cpu_mhz != nullptr);
+         port.show_snapshot = false;  // switch-test26's RAM snapshots (save_ram_snapshot): done
+@@ -2745,6 +2776,11 @@ void usage(const char* argv0, std::FILE* out) {
+         "                         function that drops objects outside the view, P the address of\n"
+         "                         its left and right plane normals (3 signed 16-bit words each,\n"
+         "                         4096 to 1.0); translate with --call-by-table F\n"
++        "  --vibration            a vibration pack in the controller's second slot, played on the\n"
++        "                         host's pad, with a VIBRATION row in the port menu\n"
++        "  --cheats K=V,...       the guest's own cheats as a page of the port menu (the keys:\n"
++        "                         dream/runtime/cheats.h); translate with --call-by-table for its\n"
++        "                         functions\n"
+         "  --autosave K=V,...     offer AUTOSAVE in the port menu: the guest's progress goes into one\n"
+         "                         slot of its save file by itself (the keys: install_autosave);\n"
+         "                         translate with --call-by-table for tick and done\n"
+@@ -3547,6 +3583,59 @@ void install_autosave(dream::Memory& m, const std::string& spec, dream::maple::M
+     std::printf("autosave: offered (%s, slot %u)\n", h.file.c_str(), h.slot + 1);
+ }
+ 
++// SpidermanDC-nx: the unlocks out of sight while a guest function runs, however it is left.
++struct CheatsHidden {
++    dream::Memory& m;
++    explicit CheatsHidden(dream::Memory& mem) : m(mem) { g_cheats.cheats.hide_unlocks(m, true); }
++    ~CheatsHidden() { g_cheats.cheats.hide_unlocks(m, false); }
++};
++void cheats_menus(dream::sh4::Ctx& c, dream::Memory& m) {
++    struct Menus {
++        dream::Memory& m;
++        ~Menus() { g_cheats.cheats.enter_menus(m, false); }
++    } menus{m};
++    g_cheats.cheats.enter_menus(m, true);
++    g_cheats.menus(c, m);
++}
++void cheats_done(dream::sh4::Ctx& c, dream::Memory& m) {
++    const CheatsHidden hidden(m);
++    g_cheats.done(c, m);
++}
++template <std::size_t I>
++void cheats_real(dream::sh4::Ctx& c, dream::Memory& m) {
++    const CheatsHidden hidden(m);
++    g_cheats.real[I](c, m);
++}
++
++// After install_autosave: the two share `done`, and the autosave must run inside this one.
++void install_cheats(dream::Memory& m, const std::string& spec) {
++    CheatHook& h = g_cheats;
++    static constexpr dream::sh4::GuestFn kReal[kCheatReal] = {
++        cheats_real<0>, cheats_real<1>, cheats_real<2>,
++        cheats_real<3>, cheats_real<4>, cheats_real<5>};
++    bool ok = h.cheats.parse(spec) && h.cheats.real.size() <= kCheatReal;
++    const auto find = [&](std::uint32_t a) {
++        const dream::sh4::GuestFn f = a ? dream::sh4::find_function(a, &m) : nullptr;
++        ok = ok && f;
++        return f;
++    };
++    if (ok) {
++        h.menus = find(h.cheats.menus);
++        h.done = find(h.cheats.done);
++        for (std::size_t i = 0; i < h.cheats.real.size(); ++i) h.real[i] = find(h.cheats.real[i]);
++    }
++    if (!ok) {
++        std::printf("cheats: not offered (--cheats is incomplete)\n");
++        return;
++    }
++    dream::sh4::override_function(h.cheats.menus, cheats_menus);
++    dream::sh4::override_function(h.cheats.done, cheats_done);
++    for (std::size_t i = 0; i < h.cheats.real.size(); ++i)
++        dream::sh4::override_function(h.cheats.real[i], kReal[i]);
++    h.memory = &m;
++    std::printf("cheats: %zu offered\n", h.cheats.items.size());
++}
++
+ // Points the six slots of the guest's mwPly table at the functions above, keeping the originals
+ // for what the native player does not take over (and for Destroy, which frees Sofdec's handle).
+ void install_native_sofdec(dream::Memory& m, std::uint32_t table, dream::gdrom::Disc* disc) {
+@@ -3672,6 +3761,8 @@ int main(int argc, char** argv) {
+     int oit_ab_s = 0;                 // SpidermanDC-nx: --oit-ab SECONDS
+     bool render_overlap = false;      // SpidermanDC-nx: --render-overlap
+     std::string stick_camera;         // SpidermanDC-nx: --stick-camera (install_stick_camera)
++    std::string cheats_arg;           // SpidermanDC-nx: --cheats (install_cheats)
++    bool vibration = false;           // SpidermanDC-nx: --vibration
+     std::string autosave;             // SpidermanDC-nx: --autosave (install_autosave)
+     std::string widescreen;           // SpidermanDC-nx: --widescreen (install_widescreen)
+     std::string hud;                  // SpidermanDC-nx: --hud (install_hud)
+@@ -3836,6 +3927,10 @@ int main(int argc, char** argv) {
+             stick_camera = argv[++i];
+         else if (!std::strcmp(argv[i], "--widescreen") && i + 1 < argc)
+             widescreen = argv[++i];
++        else if (!std::strcmp(argv[i], "--vibration"))
++            vibration = true;
++        else if (!std::strcmp(argv[i], "--cheats") && i + 1 < argc)
++            cheats_arg = argv[++i];
+         else if (!std::strcmp(argv[i], "--autosave") && i + 1 < argc)
+             autosave = argv[++i];
+         else if (!std::strcmp(argv[i], "--hud") && i + 1 < argc)
+@@ -4283,6 +4378,12 @@ int main(int argc, char** argv) {
+         card_ptr = card.get();
+         maple.attach_expansion(0, 0, std::move(card));
+     }
++    if (vibration) {
++        auto pack = std::make_unique<dream::maple::VibrationPack>();
++        g_vibration = pack.get();
++        maple.attach_expansion(0, 1, std::move(pack));
++        std::printf("vibration pack: in the controller's second slot\n");
++    }
+     maple.attach(0, std::move(pad));
+     sys.memory.map_mmio(dream::maple::Bus::kBase, dream::maple::Bus::kEnd, &maple);
+     // Scripted controller presses (--press start@120,a@300): each is held for 8 frames.
+@@ -4870,6 +4971,8 @@ int main(int argc, char** argv) {
+                 install_hud(sys.memory, hud);
+             if (!autosave.empty())
+                 install_autosave(sys.memory, autosave, card_ptr);
++            if (!cheats_arg.empty())
++                install_cheats(sys.memory, cheats_arg);
+             if (!sofdec_server.empty())
+                 install_sofdec_server(sys.memory, sofdec_server);
+             // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...] (idle_skip.h).
+@@ -5060,6 +5163,9 @@ int main(int argc, char** argv) {
+     // just before quitting is written now, before anything else can go wrong.
+     if (card_ptr)
+         card_ptr->flush();
++    if (g_vibration)
++        std::printf("vibration pack: %llu effects\n",
++                    static_cast<unsigned long long>(g_vibration->effects));
+     // SA-nx (release 0.5.0): --quick-exit leaves out the end-of-run report and the suggested
+     // configuration. Building them (every untranslated call target, every relocation candidate,
+     // the device counters) took about a minute on the Switch after the player quit; a release
+diff --git a/runtime/include/dream/runtime/cheats.h b/runtime/include/dream/runtime/cheats.h
+new file mode 100644
+index 0000000..b3010d8
+--- /dev/null
++++ b/runtime/include/dream/runtime/cheats.h
+@@ -0,0 +1,148 @@
++// SpidermanDC-nx: a game's own cheats as switches (--cheats in the launcher). They write what the
++// game's cheat codes write.
++//
++// Unlocks are different: they live in the progress the game saves. They are shown only while its
++// menus run, and the real ones put back for play, saves and loads, so a save never holds them.
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++namespace dream {
++
++struct Cheats {
++    enum class Kind { Any, InMenus, Unlock };
++    struct Place {
++        std::uint32_t address;
++        bool byte;
++        std::uint32_t real;
++    };
++    struct Item {
++        std::string name;
++        Kind kind = Kind::Any;
++        bool one_of = false;  // turns the other one_of items off
++        std::vector<Place> places;
++        bool written = false;  // a 1 of ours is there, or the unlock is shown
++    };
++    std::vector<Item> items;
++    std::uint32_t on = 0;  // a bit per item
++    std::uint32_t menus = 0, done = 0;
++    std::vector<std::uint32_t> real;
++    bool in_menus = false;
++    int hidden = 0;
++
++    // Comma-separated:
++    //   NAME=ADDR        a word: 1 on, 0 off. _ in a name is a space.
++    //   NAME=@ADDR       the same, changed only while the menus run
++    //   NAME=^ADDR       as @, and only one of these at a time
++    //   NAME=+ADDR+...   unlocks: words set to all ones (bADDR: a byte set to 1)
++    //   menus=FN         the function that runs the menus, for @, ^ and +
++    //   done=FN          one that adds new unlocks when the menus start
++    //   real=FN          one, inside the menus too, that must see the real unlocks (repeated)
++    bool parse(const std::string& spec) {
++        for (std::size_t at = 0; at < spec.size();) {
++            const std::size_t end = std::min(spec.find(',', at), spec.size());
++            const std::string one = spec.substr(at, end - at);
++            at = end + 1;
++            const auto eq = one.find('=');
++            if (eq == std::string::npos || eq + 1 >= one.size())
++                return false;
++            const std::string key = one.substr(0, eq);
++            const char* v = one.c_str() + eq + 1;
++            if (key == "menus" || key == "done" || key == "real") {
++                const auto a = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 0));
++                key == "menus" ? menus = a : key == "done" ? done = a : (real.push_back(a), a);
++                continue;
++            }
++            Item i;
++            i.name = key;
++            for (char& c : i.name)
++                if (c == '_')
++                    c = ' ';
++            if (*v == '+')
++                i.kind = Kind::Unlock;
++            else if (*v == '@' || *v == '^')
++                i.kind = Kind::InMenus, i.one_of = *v++ == '^';
++            do {
++                v += *v == '+';
++                const bool byte = *v == 'b';
++                v += byte;
++                char* after = nullptr;
++                const auto a = static_cast<std::uint32_t>(std::strtoul(v, &after, 0));
++                if (after == v)
++                    return false;
++                i.places.push_back({a, byte, 0});
++                v = after;
++            } while (*v == '+');
++            if (*v)
++                return false;
++            items.push_back(i);
++        }
++        return !items.empty() && items.size() <= 32;
++    }
++
++    // Once a frame, on the game's thread.
++    template <class M>
++    void step(M& m) {
++        for (std::size_t n = 0; n < items.size(); ++n) {
++            Item& i = items[n];
++            const bool want = (on >> n & 1u) != 0;
++            if (i.kind == Kind::Unlock) {
++                if (want && in_menus && hidden == 0)
++                    show(m, i);
++                else
++                    hide(m, i);
++                continue;
++            }
++            if (i.kind == Kind::InMenus && !in_menus)
++                continue;
++            if (want && m.read32(i.places[0].address) != 1)
++                m.write32(i.places[0].address, 1);
++            else if (!want && i.written)
++                m.write32(i.places[0].address, 0);
++            i.written = want;
++        }
++    }
++
++    // Around the menus, and around what must see the real unlocks.
++    template <class M>
++    void enter_menus(M& m, bool in) {
++        in_menus = in;
++        step(m);
++    }
++    template <class M>
++    void hide_unlocks(M& m, bool yes) {
++        hidden += yes ? 1 : -1;
++        step(m);
++    }
++
++private:
++    template <class M>
++    static void show(M& m, Item& i) {
++        if (i.written)
++            return;
++        for (Place& p : i.places) {
++            p.real = p.byte ? m.read8(p.address) : m.read32(p.address);
++            p.byte ? m.write8(p.address, 1) : m.write32(p.address, 0xFFFFFFFFu);
++        }
++        i.written = true;
++    }
++    template <class M>
++    static void hide(M& m, Item& i) {
++        if (!i.written)
++            return;
++        for (Place& p : i.places) {
++            // What the game cleared meanwhile (a new game) stays cleared.
++            if (p.byte)
++                m.write8(p.address, m.read8(p.address) ? static_cast<std::uint8_t>(p.real) : 0);
++            else
++                m.write32(p.address, m.read32(p.address) & p.real);
++        }
++        i.written = false;
++    }
++};
++
++}  // namespace dream
+diff --git a/runtime/include/dream/runtime/maple/vibration.h b/runtime/include/dream/runtime/maple/vibration.h
+new file mode 100644
+index 0000000..c6ab2f8
+--- /dev/null
++++ b/runtime/include/dream/runtime/maple/vibration.h
+@@ -0,0 +1,119 @@
++// SpidermanDC-nx: the Dreamcast's vibration pack (Puru Puru), one motor, for a controller's second
++// slot. The device replies and the meaning of the setting word follow Flycast's
++// maple_sega_purupuru (GPL-2.0, ADR 1). The launcher plays what strength() says on the host's pad.
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++
++#include "dream/runtime/maple/maple.h"
++
++namespace dream::maple {
++
++class VibrationPack final : public Device {
++public:
++    std::uint32_t functions() const noexcept override { return kVibration; }
++
++    Reply handle(std::uint8_t command, const std::uint32_t* args, std::size_t nwords,
++                 Payload& out) override {
++        switch (command) {
++            case kDeviceRequest:
++            case kAllStatusReq:
++                out.u32(functions());
++                out.u32(0x00000101u);  // one motor
++                out.u32(0);
++                out.u32(0);
++                out.u8(0xFF);  // area code
++                out.u8(0);     // connector direction
++                out.str("Puru Puru Pack", 30);
++                out.str("Produced By or Under License From SEGA ENTERPRISES,LTD.", 60);
++                out.u16(0x00C8);  // standby current
++                out.u16(0x0640);  // maximum current
++                if (command == kAllStatusReq) {
++                    out.str("Version 1.000,1998/11/10,315-6211-AH   ,Vibration Motor:1,Fm:4 - "
++                            "30Hz,Pow:7", 80);
++                    return kDeviceStatusAll;
++                }
++                return kDeviceStatus;
++            case kGetCondition:
++                out.u32(kVibration);
++                out.u32(setting_);
++                return kDataTransfer;
++            case kGetMediaInfo:
++                out.u32(kVibration);
++                out.u32(0x3B07E010u);  // the motor: 4 to 30 Hz, power 7
++                return kDataTransfer;
++            case kBlockRead:
++                out.u32(kVibration);
++                out.u32(0);
++                out.u16(2);
++                out.u16(auto_stop_);
++                return kDataTransfer;
++            case kBlockWrite:
++                if (nwords >= 3)
++                    auto_stop_ = static_cast<std::uint8_t>(args[2] >> 16);
++                return kDeviceReply;
++            case kSetCondition:
++                if (nwords < 2)
++                    return kFileError;
++                set(args[1]);
++                return kDeviceReply;
++            case kDeviceReset:
++            case kDeviceKill:
++                set(0);
++                return kDeviceReply;
++            default:
++                return kUnknownCommand;
++        }
++    }
++
++    // One refresh of the guest's screen, 60 a second: the effect runs on the guest's time.
++    void vblank() override {
++        if (left_ms_ <= 0.0f)
++            return;
++        left_ms_ -= 1000.0f / 60.0f;
++        now_ = std::clamp(now_ + slope_ * (1000.0f / 60.0f), 0.0f, 1.0f);
++        if (left_ms_ <= 0.0f)
++            now_ = 0.0f;
++    }
++
++    // 0 to 1, what the motor does now.
++    float strength() const noexcept { return left_ms_ > 0.0f ? now_ : 0.0f; }
++    std::uint64_t effects = 0;  // settings with power, for the report
++
++private:
++    void set(std::uint32_t v) {
++        setting_ = v;
++        const int up = static_cast<int>(v >> 8 & 7), down = static_cast<int>(v >> 12 & 7);
++        const int peak = std::max(up, down), rate = static_cast<int>(v >> 16 & 0xFF);
++        int step = static_cast<int>(v >> 24);
++        if (v & 0x8000u)
++            step = -step;  // fades out
++        else if (!(v & 0x0800u))
++            step = 0;  // neither in nor out
++        const float power = std::min(static_cast<float>(up + down) / 7.0f, 1.0f);
++        const float limit = static_cast<float>(auto_stop_) * 250.0f + 250.0f;
++        const bool continuous = (v & 1u) != 0;
++        left_ms_ = 0.0f, slope_ = 0.0f, now_ = 0.0f;
++        if (power <= 0.0f)
++            return;
++        ++effects;
++        left_ms_ = limit;
++        if (rate > 0 && (!continuous || step != 0))
++            left_ms_ = std::min(1000.0f * static_cast<float>(step ? std::abs(step) * peak : 1) /
++                                    static_cast<float>(rate), limit);
++        now_ = power;
++        if (step != 0 && rate > 0) {
++            slope_ = power * static_cast<float>(rate) / (1000.0f * static_cast<float>(step * peak));
++            if (step > 0)
++                now_ = 0.0f;  // fades in
++        }
++    }
++
++    std::uint32_t setting_ = 0;
++    std::uint8_t auto_stop_ = 19;  // stops by itself after (n + 1) quarter seconds
++    float now_ = 0.0f, slope_ = 0.0f, left_ms_ = 0.0f;
++};
++
++}  // namespace dream::maple
+diff --git a/runtime/tests/CMakeLists.txt b/runtime/tests/CMakeLists.txt
+index c460dbc..269e2e3 100644
+--- a/runtime/tests/CMakeLists.txt
++++ b/runtime/tests/CMakeLists.txt
+@@ -18,6 +18,7 @@ add_executable(dream_runtime_tests
+   test_overlay.cpp
+   test_movie.cpp
+   test_stick_camera.cpp
++  test_vibration_cheats.cpp
+ )
+ target_include_directories(dream_runtime_tests SYSTEM PRIVATE ${DREAM_ROOT}/third_party/doctest)
+ target_link_libraries(dream_runtime_tests PRIVATE dream::runtime)
+diff --git a/runtime/tests/test_vibration_cheats.cpp b/runtime/tests/test_vibration_cheats.cpp
+new file mode 100644
+index 0000000..fe1ebea
+--- /dev/null
++++ b/runtime/tests/test_vibration_cheats.cpp
+@@ -0,0 +1,124 @@
++// SpidermanDC-nx: the vibration pack and the cheat switches.
++#include <map>
++
++#include "doctest.h"
++#include "dream/runtime/cheats.h"
++#include "dream/runtime/maple/vibration.h"
++
++using dream::Cheats;
++using dream::maple::Payload;
++using dream::maple::VibrationPack;
++
++namespace {
++int frames_on(VibrationPack& p) {
++    int n = 0;
++    while (p.strength() > 0.0f && n < 100000) p.vblank(), ++n;
++    return n;
++}
++void set(VibrationPack& p, std::uint32_t v) {
++    const std::uint32_t args[2] = {dream::maple::kVibration, v};
++    Payload out;
++    CHECK(p.handle(dream::maple::kSetCondition, args, 2, out) == dream::maple::kDeviceReply);
++}
++struct Ram {
++    std::map<std::uint32_t, std::uint8_t> b;
++    std::uint8_t read8(std::uint32_t a) { return b[a]; }
++    void write8(std::uint32_t a, std::uint8_t v) { b[a] = v; }
++    std::uint32_t read32(std::uint32_t a) {
++        return b[a] | b[a + 1] << 8 | b[a + 2] << 16 | static_cast<std::uint32_t>(b[a + 3]) << 24;
++    }
++    void write32(std::uint32_t a, std::uint32_t v) {
++        for (int i = 0; i < 4; ++i) b[a + i] = static_cast<std::uint8_t>(v >> 8 * i);
++    }
++};
++}  // namespace
++
++TEST_CASE("the vibration pack says what it is") {
++    VibrationPack p;
++    Payload out;
++    CHECK(p.handle(dream::maple::kDeviceRequest, nullptr, 0, out) == dream::maple::kDeviceStatus);
++    CHECK(out.bytes().size() == 112);
++    CHECK(out.bytes()[2] == 0x01);  // function 0x00010000
++    CHECK(p.strength() == 0.0f);
++}
++
++TEST_CASE("the vibration pack runs, fades and stops by itself") {
++    VibrationPack p;
++    set(p, 0x1A007001u);  // power 7, on until it is stopped: 5 seconds by default
++    CHECK(p.strength() == doctest::Approx(1.0f));
++    CHECK(frames_on(p) == doctest::Approx(300).epsilon(0.01));
++    const std::uint32_t quick[3] = {dream::maple::kVibration, 0, 1u << 16};
++    Payload out;
++    CHECK(p.handle(dream::maple::kBlockWrite, quick, 3, out) == dream::maple::kDeviceReply);
++    set(p, 0x1A007001u);
++    CHECK(frames_on(p) == doctest::Approx(30).epsilon(0.05));  // half a second
++    set(p, 0x00000000u);
++    CHECK(p.strength() == 0.0f);
++    set(p, 0x000A7000u);  // one turn of the motor at rate 10
++    CHECK(frames_on(p) == doctest::Approx(6).epsilon(0.2));
++    // Out: from full to nothing. In: the other way.
++    set(p, 0x0128F001u);
++    const float first = p.strength();
++    p.vblank();
++    p.vblank();
++    CHECK(p.strength() < first);
++    set(p, 0x01287801u);
++    const float low = p.strength();
++    p.vblank();
++    p.vblank();
++    CHECK(p.strength() > low);
++    CHECK(p.effects == 5);
++}
++
++TEST_CASE("cheats: switches write one word, and only what they wrote is undone") {
++    Cheats c;
++    Ram m;
++    CHECK_FALSE(Cheats().parse("X"));
++    CHECK_FALSE(Cheats().parse("X=@"));
++    REQUIRE(c.parse("BIG_HEAD=0x100,WHAT_IF=@0x104,STICK=^0x108,TOON=^0x10C,menus=0x10"));
++    CHECK(c.items[0].name == "BIG HEAD");
++    CHECK(c.items[3].one_of);
++    CHECK(c.menus == 0x10);
++    m.write32(0x100, 1);  // the player's own code
++    c.step(m);
++    CHECK(m.read32(0x100) == 1);
++    c.on = 3;
++    c.step(m);
++    CHECK(m.read32(0x104) == 0);  // not in the middle of a level
++    c.enter_menus(m, true);
++    CHECK(m.read32(0x104) == 1);
++    c.enter_menus(m, false);
++    c.on = 0;
++    c.step(m);
++    CHECK(m.read32(0x100) == 0);
++    CHECK(m.read32(0x104) == 1);
++    c.enter_menus(m, true);
++    CHECK(m.read32(0x104) == 0);
++}
++
++TEST_CASE("cheats: unlocks never reach play or a save") {
++    Cheats c;
++    Ram m;
++    REQUIRE(c.parse("ALL=+0x200+0x204+b0x209,menus=0x10,real=0x20"));
++    m.write32(0x200, 0x5);
++    m.write8(0x208, 7);
++    c.on = 1;
++    c.step(m);
++    CHECK(m.read32(0x200) == 0x5);
++    c.enter_menus(m, true);
++    CHECK(m.read32(0x200) == 0xFFFFFFFFu);
++    CHECK(m.read8(0x209) == 1);
++    CHECK(m.read8(0x208) == 7);
++    c.hide_unlocks(m, true);  // a save
++    CHECK(m.read32(0x200) == 0x5);
++    CHECK(m.read8(0x209) == 0);
++    c.step(m);  // a frame of its screen
++    CHECK(m.read32(0x200) == 0x5);
++    m.write32(0x204, 0x80);  // a load, or a movie seen
++    c.hide_unlocks(m, false);
++    CHECK(m.read32(0x204) == 0xFFFFFFFFu);
++    m.write32(0x200, 0);  // a new game
++    c.enter_menus(m, false);
++    CHECK(m.read32(0x200) == 0);
++    CHECK(m.read32(0x204) == 0x80);
++}

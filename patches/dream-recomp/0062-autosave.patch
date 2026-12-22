@@ -1,0 +1,848 @@
+diff --git a/render/include/dream/render/port_menu.h b/render/include/dream/render/port_menu.h
+index 3071e0b..fbc5e48 100644
+--- a/render/include/dream/render/port_menu.h
++++ b/render/include/dream/render/port_menu.h
+@@ -58,6 +58,9 @@ struct PortOptions {
+     int camera_speed = 5;
+     bool camera_invert_x = false;
+     bool camera_invert_y = false;
++    // SpidermanDC-nx: save progress by itself. Counts only where the launcher offers it
++    // (--autosave, which also shows the row).
++    bool autosave = false;
+ 
+     std::string to_text() const;
+     static PortOptions from_text(std::string_view text);
+@@ -67,7 +70,7 @@ struct PortOptions {
+                translucency == o.translucency && scale == o.scale && pacing == o.pacing &&
+                render_ahead == o.render_ahead && camera_stick == o.camera_stick &&
+                camera_speed == o.camera_speed && camera_invert_x == o.camera_invert_x &&
+-               camera_invert_y == o.camera_invert_y;
++               camera_invert_y == o.camera_invert_y && autosave == o.autosave;
+     }
+ };
+ 
+@@ -88,6 +91,7 @@ public:
+     int snapshots = 0;
+     bool show_render_ahead = false;  // SpidermanDC-nx: the RENDER AHEAD row
+     bool show_camera = false;        // SpidermanDC-nx: the CAMERA section
++    bool show_autosave = false;      // SpidermanDC-nx: the AUTOSAVE row
+     bool offer_wide = false;         // SpidermanDC-nx: 16:9 among the SCREEN row's choices
+ 
+     // `can_set_clock`: whether to show the CPU row.
+@@ -128,6 +132,7 @@ private:
+     enum Row : int {
+         kResume = 0,
+         kControls,
++        kAutosave,
+         kFps,
+         kScreen,
+         kVolume,
+@@ -167,6 +172,8 @@ private:
+             return show_snapshot;
+         if (row == kRenderAhead)
+             return show_render_ahead;
++        if (row == kAutosave)
++            return show_autosave;
+         if (row == kCameraStick)
+             return show_camera;
+         if (row == kCameraSpeed || row == kCameraInvertX || row == kCameraInvertY)
+diff --git a/render/src/port_menu.cpp b/render/src/port_menu.cpp
+index 4e81a2b..e78677d 100644
+--- a/render/src/port_menu.cpp
++++ b/render/src/port_menu.cpp
+@@ -66,6 +66,7 @@ std::string PortOptions::to_text() const {
+     s += "CAMERA_SPEED=" + std::to_string(camera_speed) + "\n";
+     s += "CAMERA_INVERT_X=" + std::string(camera_invert_x ? "1" : "0") + "\n";
+     s += "CAMERA_INVERT_Y=" + std::string(camera_invert_y ? "1" : "0") + "\n";
++    s += "AUTOSAVE=" + std::string(autosave ? "1" : "0") + "\n";
+     s += "TRANSLUCENCY=" +
+          std::string(translucency == 1   ? "fast"
+                      : translucency == 3 ? "triangle"
+@@ -99,6 +100,8 @@ PortOptions PortOptions::from_text(std::string_view text) {
+             o.camera_invert_x = v != 0;
+         else if (key == "CAMERA_INVERT_Y" && to_int(value, v))
+             o.camera_invert_y = v != 0;
++        else if (key == "AUTOSAVE" && to_int(value, v))
++            o.autosave = v != 0;
+         else if (key == "SCREEN")
+             o.screen = value == "16:9" ? 2 : value == "stretch" ? 1 : 0;
+         else if (key == "VOLUME" && to_int(value, v))
+@@ -130,7 +133,8 @@ void PortMenu::open(const PortOptions& o, bool can_set_clock) {
+ }
+ 
+ const PortMenu::Item PortMenu::kLayout[] = {
+-    {-1, "GAME"},      {kResume, nullptr},       {kControls, nullptr}, {-1, "CAMERA"},
++    {-1, "GAME"},      {kResume, nullptr},       {kControls, nullptr},
++    {kAutosave, nullptr}, {-1, "CAMERA"},
+     {kCameraStick, nullptr}, {kCameraSpeed, nullptr}, {kCameraInvertX, nullptr},
+     {kCameraInvertY, nullptr}, {-1, "DISPLAY"},
+     {kFps, nullptr},   {kScreen, nullptr},       {kScale, nullptr},    {kTranslucency, nullptr},
+@@ -169,6 +173,9 @@ void PortMenu::adjust(int delta) {
+         case kRenderAhead:
+             options_.render_ahead = !options_.render_ahead;
+             break;
++        case kAutosave:
++            options_.autosave = !options_.autosave;
++            break;
+         case kCameraStick:
+             options_.camera_stick = !options_.camera_stick;
+             break;
+@@ -316,7 +323,7 @@ std::string PortMenu::panel_look(unsigned width, unsigned height) const {
+ 
+ std::string PortMenu::rows_look() const {
+     std::string look = options_.to_text() + std::to_string(row_) + ' ' + std::to_string(snapshots);
+-    for (const bool b : {show_snapshot, show_render_ahead, show_camera, offer_wide, clock_})
++    for (const bool b : {show_snapshot, show_render_ahead, show_camera, show_autosave, offer_wide, clock_})
+         look += b ? '1' : '0';
+     return look;
+ }
+@@ -415,6 +422,10 @@ void PortMenu::draw_rows(std::uint32_t* rgba, unsigned pitch, unsigned width, un
+                     ui::row(f, m, p, y, sel, "RENDER AHEAD");
+                     ui::value_toggle(f, m, p, y, sel, options_.render_ahead);
+                     break;
++                case kAutosave:
++                    ui::row(f, m, p, y, sel, "AUTOSAVE");
++                    ui::value_toggle(f, m, p, y, sel, options_.autosave);
++                    break;
+                 case kCameraStick:
+                     ui::row(f, m, p, y, sel, "RIGHT STICK CAMERA");
+                     ui::value_toggle(f, m, p, y, sel, options_.camera_stick);
+diff --git a/render/tests/test_port_menu.cpp b/render/tests/test_port_menu.cpp
+index e89ab0d..85c14dd 100644
+--- a/render/tests/test_port_menu.cpp
++++ b/render/tests/test_port_menu.cpp
+@@ -128,6 +128,27 @@ TEST_CASE("port menu: the render ahead row") {
+     }
+ }
+ 
++// SpidermanDC-nx: the AUTOSAVE row appears only when the launcher offers it, off by default.
++TEST_CASE("port menu: the autosave row") {
++    CHECK_FALSE(PortOptions::from_text("").autosave);
++    CHECK(PortOptions::from_text("AUTOSAVE=1\n").autosave);
++    PortOptions on;
++    on.autosave = true;
++    CHECK(PortOptions::from_text(on.to_text()) == on);
++    for (const bool offered : {false, true}) {
++        PortMenu m;
++        m.show_autosave = offered;
++        m.open(PortOptions{}, false);
++        bool changed = false;
++        for (int i = 0; i < 20; ++i) {
++            m.move(1);
++            m.adjust(1);
++            changed = changed || m.options().autosave;
++        }
++        CHECK(changed == offered);
++    }
++}
++
+ // SpidermanDC-nx: the CAMERA rows appear only when the launcher offers them, the stick off by
+ // default, and the three settings only once it is on.
+ TEST_CASE("port menu: the camera rows") {
+@@ -269,7 +290,7 @@ TEST_CASE("port menu: the canvas shows exactly what draw() draws, and draws only
+             ++unders;
+         };
+         PortMenu m;
+-        m.show_camera = m.show_render_ahead = m.offer_wide = m.show_snapshot = true;
++        m.show_camera = m.show_autosave = m.show_render_ahead = m.offer_wide = m.show_snapshot = true;
+         m.open(PortOptions{}, true);
+         MenuCanvas canvas;
+         unsigned rng = 1;
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 8eecc4e..189d1b4 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -62,6 +62,7 @@ void (*dream_port_on_thread)(const char* name) = nullptr;
+ #include "dream/runtime/hle/bios.h"
+ #include "dream/runtime/holly/g2dma.h"
+ #include "dream/runtime/holly/sysblock.h"
++#include "dream/runtime/maple/autosave.h"
+ #include "dream/runtime/maple/maple.h"
+ #include "dream/runtime/mem/dc_memory.h"
+ #include "dream/runtime/pvr/core.h"
+@@ -121,6 +122,23 @@ struct HudHook {
+     int logged = 0;
+ };
+ HudHook g_hud;
++
++// SpidermanDC-nx: --autosave (install_autosave). The game's progress goes into one of its own save
++// slots, in the card image, with no guest code running and the file written by a thread.
++struct AutosaveHook {
++    dream::sh4::GuestFn tick = nullptr, done = nullptr, check = nullptr, save = nullptr;
++    dream::maple::MemoryCard* card = nullptr;
++    bool on = false;      // from the port menu
++    bool played = false;  // the progress in memory is a player's, not a demo's or a menu's
++    bool gave_up = false;
++    std::uint32_t block = 0, size = 0, key = 0, key_size = 0, name = 0, buffer = 0, slots = 0,
++                  slot = 0;
++    std::uint32_t copy[3]{};  // from, to, bytes: what else a new file needs in the buffer
++    std::vector<std::uint32_t> skip;
++    std::string file, first;
++    dream::maple::SaveClock clock;
++};
++AutosaveHook g_autosave;
+ }  // namespace
+ #ifdef DREAM_DEV_INTERPRETER
+ #include "dream/runtime/devinterp/interpreter.h"
+@@ -1448,6 +1466,11 @@ struct Live {
+                         cam.invert_x ? ", left/right inverted" : "",
+                         cam.invert_y ? ", up/down inverted" : "");
+         }
++        if (g_autosave.tick && g_autosave.on != options.autosave) {
++            g_autosave.on = options.autosave;
++            g_autosave.clock.reset();
++            std::printf("autosave: %s\n", options.autosave ? "on" : "off");
++        }
+         if (options.translucency != logged_translucency_) {
+             logged_translucency_ = options.translucency;
+             std::printf("translucency: %s\n", options.translucency == 1   ? "per strip"
+@@ -1631,6 +1654,7 @@ struct Live {
+     void open_port() {
+         port.show_render_ahead = render_overlap;
+         port.show_camera = g_stick_camera.hooked;
++        port.show_autosave = g_autosave.tick != nullptr;
+         port.offer_wide = g_widescreen.offered && dynamic_scale;
+         port.open(options, dream_port_set_cpu_mhz != nullptr);
+         port.show_snapshot = false;  // switch-test26's RAM snapshots (save_ram_snapshot): done
+@@ -2721,6 +2745,9 @@ void usage(const char* argv0, std::FILE* out) {
+         "                         function that drops objects outside the view, P the address of\n"
+         "                         its left and right plane normals (3 signed 16-bit words each,\n"
+         "                         4096 to 1.0); translate with --call-by-table F\n"
++        "  --autosave K=V,...     offer AUTOSAVE in the port menu: the guest's progress goes into one\n"
++        "                         slot of its save file by itself (the keys: install_autosave);\n"
++        "                         translate with --call-by-table for tick and done\n"
+         "  --hud F:R:Q[:M]        in 16:9, the HUD at the edges of the picture. F is the guest's\n"
+         "                         function that draws all of it, R and Q the ones that submit a\n"
+         "                         rectangle (x, y, w, h in FR4 to FR7) and four corners (x, y, u, v\n"
+@@ -3337,6 +3364,189 @@ void install_hud(dream::Memory& m, const std::string& spec) {
+ #endif
+ }
+ 
++// A slot's checksum: its words after the first, each added to the sum so far turned left by one
++// bit, and the lowest bit set.
++std::uint32_t autosave_sum(const std::uint8_t* p, std::size_t size) {
++    std::uint32_t n = 0;
++    for (std::size_t i = 4; i + 4 <= size; i += 4) {
++        std::uint32_t w;
++        std::memcpy(&w, p + i, 4);
++        n = std::rotl(n, 1) + w;
++    }
++    return n | 1u;
++}
++
++// A call of the guest's own code from between two of its instructions: every register as it was.
++std::uint32_t autosave_call(dream::sh4::GuestFn fn, dream::sh4::Ctx& c, dream::Memory& m) {
++    const dream::sh4::Ctx was = c;
++    fn(c, m);
++    const std::uint32_t result = c.r[0];
++    std::copy(std::begin(was.r), std::end(was.r), std::begin(c.r));
++    std::copy(std::begin(was.fr), std::end(was.fr), std::begin(c.fr));
++    c.pr = was.pr, c.mach = was.mach, c.macl = was.macl, c.fpul = was.fpul, c.t = was.t;
++    return result;
++}
++
++void autosave_now(dream::sh4::Ctx& c, dream::Memory& m) {
++    static constexpr char kName[9] = "AUTOSAVE";
++    AutosaveHook& h = g_autosave;
++    if (!h.on || h.gave_up || h.card->busy())
++        return;
++    std::vector<std::uint8_t> now(h.size);
++    for (std::uint32_t i = 0; i < h.size; i += 4) {
++        const std::uint32_t w = m.read32(h.block + i);
++        std::memcpy(now.data() + i, &w, 4);
++    }
++    const double at = static_cast<double>(c.cycles) / 200e6;
++    if (!h.clock.due(now.data(), now.size(), h.key, h.key_size, at))
++        return;
++    h.clock.done(now.data(), now.size(), at);
++    const auto level = [&](const std::uint8_t* p) {
++        const char* s = reinterpret_cast<const char*>(p + h.key);
++        return std::string(s, strnlen(s, 9));
++    };
++    std::copy(std::begin(kName), std::end(kName), now.begin() + h.name);
++    const std::uint32_t sum = autosave_sum(now.data(), now.size());
++    std::memcpy(now.data(), &sum, 4);
++
++    using dream::maple::VmsFile;
++    const auto t0 = std::chrono::steady_clock::now();
++    VmsFile f;
++    const auto found = VmsFile::open(h.card->image(), h.file, f);
++    const std::size_t to = f.data + h.slots + std::size_t{h.slot} * h.size;
++    if (found == VmsFile::Found::Bad || (found == VmsFile::Found::Ok && f.size < to - f.data + h.size)) {
++        h.gave_up = true;
++        std::printf("autosave: the card's %s is not as expected, left alone\n", h.file.c_str());
++        return;
++    }
++    if (found == VmsFile::Found::None) {
++        // The first save on this card: the guest makes the file, with its icon and directory
++        // entry, from a buffer holding this slot and nothing else.
++        for (std::uint32_t i = 0; i < h.slot * h.size; i += 4) m.write32(h.buffer + h.slots + i, 0);
++        for (std::uint32_t i = 0; i < h.size; i += 4) {
++            std::uint32_t w;
++            std::memcpy(&w, now.data() + i, 4);
++            m.write32(h.buffer + h.slots + h.slot * h.size + i, w);
++        }
++        for (std::uint32_t i = 0; i < h.copy[2]; ++i) m.write8(h.copy[1] + i, m.read8(h.copy[0] + i));
++        const std::uint32_t card = autosave_call(h.check, c, m);
++        const std::uint32_t failed = card == 1 ? autosave_call(h.save, c, m) : 1;
++        h.gave_up = failed != 0;
++        std::printf("autosave: %s the save file on the card (%s, slot %u; card %d)\n",
++                    failed ? "could not make" : "made", level(now.data()).c_str(), h.slot + 1,
++                    static_cast<std::int32_t>(card));
++        return;
++    }
++    const std::uint8_t* const old = f.bytes.data() + to;
++    std::uint32_t head;
++    std::memcpy(&head, old, 4);
++    if (head != 0 && head == autosave_sum(old, h.size)) {
++        if (std::memcmp(old + h.name, kName, sizeof kName) != 0) {
++            h.gave_up = true;
++            std::printf("autosave: slot %u holds a save of the player's, left alone\n", h.slot + 1);
++            return;
++        }
++        // A new game does not take the place of an old one before its first level is done.
++        if (level(now.data()) == h.first && level(old) != h.first)
++            return;
++    }
++    if (std::equal(now.begin(), now.end(), old))
++        return;
++    std::copy(now.begin(), now.end(), f.bytes.begin() + static_cast<std::ptrdiff_t>(to));
++    f.seal();
++    for (std::size_t i = 0; i < f.blocks.size(); ++i)
++        if (std::memcmp(f.bytes.data() + i * VmsFile::kBlock,
++                        h.card->image().data() + f.blocks[i] * VmsFile::kBlock, VmsFile::kBlock) != 0)
++            h.card->write_block(f.blocks[i], f.bytes.data() + i * VmsFile::kBlock);
++    const char* point = reinterpret_cast<const char*>(now.data() + h.key + 9);
++    std::printf("autosave: %.0f s, slot %u, level %s, checkpoint %.40s (%.2f ms)\n", at, h.slot + 1,
++                level(now.data()).c_str(), *point ? point : "none",
++                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
++                    .count());
++}
++
++// Once a frame in play. The demo and the like run the same loop: `skip` tells them apart.
++void autosave_tick(dream::sh4::Ctx& c, dream::Memory& m) {
++    AutosaveHook& h = g_autosave;
++    h.played = std::all_of(h.skip.begin(), h.skip.end(),
++                           [&](std::uint32_t a) { return m.read32(a) == 0; });
++    if (h.played)
++        autosave_now(c, m);
++    h.tick(c, m);
++}
++
++// The end of a level and the way back to the menus, where the last level's result is taken.
++void autosave_done(dream::sh4::Ctx& c, dream::Memory& m) {
++    AutosaveHook& h = g_autosave;
++    h.done(c, m);
++    if (h.played)
++        autosave_now(c, m);
++    h.played = false;
++}
++
++// --autosave KEY=VALUE,...
++//   tick    a function the guest calls once a frame in play, and only there
++//   done    one it calls when a level's result has gone into its progress
++//   block   the live progress, laid out as a slot of the save file; size: its bytes
++//   key     offset in it of the level's name (9 bytes), followed by the checkpoint's; keysize: both.
++//           A change here is saved at once, any other after two minutes.
++//   name    offset of the slot's own name (9 bytes)
++//   file    the save file's name; slots: offset of the first slot in its data; slot: which, from 0
++//   first   the first level: it does not replace a later one
++//   skip    a word that is not 0 when the player is not playing the story (may be repeated)
++//   check, save, buffer   the guest's look at the card (1: formatted), its save (0: done) and the
++//           data it saves, to make the file the first time; copy=FROM:TO:BYTES fills in the rest
++void install_autosave(dream::Memory& m, const std::string& spec, dream::maple::MemoryCard* card) {
++    AutosaveHook& h = g_autosave;
++    std::uint32_t fn[4] = {};
++    std::size_t at = 0;
++    while (at < spec.size()) {
++        const std::size_t end = std::min(spec.find(',', at), spec.size());
++        const std::string one = spec.substr(at, end - at);
++        at = end + 1;
++        const auto eq = one.find('=');
++        const std::string key = one.substr(0, eq), value = eq == std::string::npos ? "" : one.substr(eq + 1);
++        const auto v = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 0));
++        if (key == "tick") fn[0] = v;
++        else if (key == "done") fn[1] = v;
++        else if (key == "check") fn[2] = v;
++        else if (key == "save") fn[3] = v;
++        else if (key == "block") h.block = v;
++        else if (key == "size") h.size = v;
++        else if (key == "key") h.key = v;
++        else if (key == "keysize") h.key_size = v;
++        else if (key == "name") h.name = v;
++        else if (key == "file") h.file = value;
++        else if (key == "slots") h.slots = v;
++        else if (key == "slot") h.slot = v;
++        else if (key == "first") h.first = value;
++        else if (key == "skip") h.skip.push_back(v);
++        else if (key == "buffer") h.buffer = v;
++        else if (key == "copy") {
++            const char* p = value.c_str();
++            for (std::uint32_t& w : h.copy) {
++                char* after = nullptr;
++                w = static_cast<std::uint32_t>(std::strtoul(p, &after, 0));
++                p = *after == ':' ? after + 1 : "";
++            }
++        }
++    }
++    const auto find = [&](std::uint32_t a) { return a ? dream::sh4::find_function(a, &m) : nullptr; };
++    const dream::sh4::GuestFn tick = find(fn[0]);
++    h.done = find(fn[1]), h.check = find(fn[2]), h.save = find(fn[3]);
++    if (!card || !tick || !h.done || !h.check || !h.save || !h.block || !h.buffer || h.size < 8 ||
++        h.size % 4 || h.key + h.key_size > h.size || h.key_size < 10 || h.name + 9 > h.size ||
++        h.file.empty()) {
++        std::printf("autosave: not offered (%s)\n", card ? "--autosave is incomplete" : "no memory card");
++        return;
++    }
++    h.card = card;
++    dream::sh4::override_function(fn[0], autosave_tick);
++    dream::sh4::override_function(fn[1], autosave_done);
++    h.tick = tick;
++    std::printf("autosave: offered (%s, slot %u)\n", h.file.c_str(), h.slot + 1);
++}
++
+ // Points the six slots of the guest's mwPly table at the functions above, keeping the originals
+ // for what the native player does not take over (and for Destroy, which frees Sofdec's handle).
+ void install_native_sofdec(dream::Memory& m, std::uint32_t table, dream::gdrom::Disc* disc) {
+@@ -3462,6 +3672,7 @@ int main(int argc, char** argv) {
+     int oit_ab_s = 0;                 // SpidermanDC-nx: --oit-ab SECONDS
+     bool render_overlap = false;      // SpidermanDC-nx: --render-overlap
+     std::string stick_camera;         // SpidermanDC-nx: --stick-camera (install_stick_camera)
++    std::string autosave;             // SpidermanDC-nx: --autosave (install_autosave)
+     std::string widescreen;           // SpidermanDC-nx: --widescreen (install_widescreen)
+     std::string hud;                  // SpidermanDC-nx: --hud (install_hud)
+     bool quick_exit = false;          // SA-nx: --quick-exit, no end-of-run report
+@@ -3625,6 +3836,8 @@ int main(int argc, char** argv) {
+             stick_camera = argv[++i];
+         else if (!std::strcmp(argv[i], "--widescreen") && i + 1 < argc)
+             widescreen = argv[++i];
++        else if (!std::strcmp(argv[i], "--autosave") && i + 1 < argc)
++            autosave = argv[++i];
+         else if (!std::strcmp(argv[i], "--hud") && i + 1 < argc)
+             hud = argv[++i];
+         else if (!std::strcmp(argv[i], "--oit-ab") && i + 1 < argc)
+@@ -4655,6 +4868,8 @@ int main(int argc, char** argv) {
+                 install_widescreen(sys.memory, widescreen);
+             if (!hud.empty())
+                 install_hud(sys.memory, hud);
++            if (!autosave.empty())
++                install_autosave(sys.memory, autosave, card_ptr);
+             if (!sofdec_server.empty())
+                 install_sofdec_server(sys.memory, sofdec_server);
+             // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...] (idle_skip.h).
+diff --git a/runtime/include/dream/runtime/maple/autosave.h b/runtime/include/dream/runtime/maple/autosave.h
+new file mode 100644
+index 0000000..a012a57
+--- /dev/null
++++ b/runtime/include/dream/runtime/maple/autosave.h
+@@ -0,0 +1,128 @@
++// SpidermanDC-nx: the parts of a native autosave that need no game (--autosave in the launcher).
++// VmsFile reads and rewrites one data file inside a memory card image without the guest's own
++// card library; SaveClock decides when a save is due.
++//
++// The layouts are the VMU file system's (docs/vmu-creation-study.md) and the data file's header:
++// icon count at +0x40, eyecatch type at +0x44, CRC at +0x46, length of the data at +0x48, the
++// palette at +0x60, the first icon at +0x80, 512 bytes each.
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++#include <string_view>
++#include <vector>
++
++namespace dream::maple {
++
++struct VmsFile {
++    static constexpr std::size_t kBlock = 512, kImage = 256 * kBlock;
++    std::vector<std::uint8_t> bytes;    // the whole file, header first, in whole blocks
++    std::vector<std::uint16_t> blocks;  // where each of its blocks is on the card
++    std::size_t data = 0, size = 0;     // the game's data in `bytes`
++
++    static std::uint16_t le16(const std::uint8_t* p) {
++        return static_cast<std::uint16_t>(p[0] | p[1] << 8);
++    }
++
++    // The CRC of header, icons and data, its own two bytes counted as zero.
++    std::uint16_t crc() const {
++        std::uint32_t n = 0;
++        for (std::size_t i = 0; i < data + size; ++i) {
++            n ^= static_cast<std::uint32_t>(i == 0x46 || i == 0x47 ? 0 : bytes[i]) << 8;
++            for (int b = 0; b < 8; ++b) n = n & 0x8000u ? n << 1 ^ 0x1021u : n << 1;
++            n &= 0xFFFFu;
++        }
++        return static_cast<std::uint16_t>(n);
++    }
++    void seal() {
++        const std::uint16_t n = crc();
++        bytes[0x46] = static_cast<std::uint8_t>(n);
++        bytes[0x47] = static_cast<std::uint8_t>(n >> 8);
++    }
++
++    enum class Found { Ok, None, Bad };
++    // Bad: there, but the chain, the header or the CRC is not what it should be. Such a file is
++    // never touched.
++    static Found open(const std::vector<std::uint8_t>& card, std::string_view name, VmsFile& out) {
++        if (card.size() != kImage)
++            return Found::Bad;
++        const std::uint8_t* const root = card.data() + 255 * kBlock;
++        for (int i = 0; i < 16; ++i)
++            if (root[i] != 0x55)
++                return Found::Bad;
++        const unsigned fat = le16(root + 0x46), dir = le16(root + 0x4A), n = le16(root + 0x4C);
++        if (fat > 255 || dir > 255 || n > dir + 1)
++            return Found::Bad;
++        char want[12] = {};
++        std::memcpy(want, name.data(), std::min<std::size_t>(name.size(), 12));
++        for (unsigned e = 0; e < n * (kBlock / 32); ++e) {
++            const std::uint8_t* const f =
++                card.data() + (dir - e / (kBlock / 32)) * kBlock + e % (kBlock / 32) * 32;
++            if (f[0] != 0x33)
++                continue;
++            char have[12];
++            std::memcpy(have, f + 4, 12);
++            for (int i = 11; i >= 0 && have[i] == ' '; --i) have[i] = 0;
++            if (std::memcmp(have, want, 12) != 0)
++                continue;
++            VmsFile v;
++            const unsigned count = le16(f + 0x18);
++            unsigned b = le16(f + 2);
++            if (le16(f + 0x1A) != 0 || count == 0 || count > 200)
++                return Found::Bad;
++            for (unsigned i = 0; i < count; ++i) {
++                if (b >= 200 || std::find(v.blocks.begin(), v.blocks.end(), b) != v.blocks.end())
++                    return Found::Bad;
++                v.blocks.push_back(static_cast<std::uint16_t>(b));
++                v.bytes.insert(v.bytes.end(), card.begin() + static_cast<std::ptrdiff_t>(b * kBlock),
++                               card.begin() + static_cast<std::ptrdiff_t>((b + 1) * kBlock));
++                b = le16(card.data() + fat * kBlock + b * 2);
++            }
++            if (b != 0xFFFA)
++                return Found::Bad;
++            const std::uint8_t* const h = v.bytes.data();
++            const unsigned eye = le16(h + 0x44);
++            v.data = 0x80 + std::size_t{le16(h + 0x40)} * 512 +
++                     (eye == 0 ? 0u : eye == 1 ? 8064u : eye == 2 ? 4544u : 2048u);
++            v.size = le16(h + 0x48) | std::size_t{le16(h + 0x4A)} << 16;
++            if (v.size > v.bytes.size() || v.data > v.bytes.size() - v.size ||
++                v.crc() != le16(h + 0x46))
++                return Found::Bad;
++            out = std::move(v);
++            return Found::Ok;
++        }
++        return Found::None;
++    }
++};
++
++// When to save. `key` is the part of the game's progress that is worth a save at once (the level
++// and the checkpoint), `rest` all of it, saved `every` seconds after the last save at the
++// earliest.
++class SaveClock {
++public:
++    double every = 120.0;
++
++    bool due(const std::uint8_t* rest, std::size_t size, std::size_t key, std::size_t key_size,
++             double now) {
++        if (seen_.size() != size || now < at_)
++            return true;
++        if (std::memcmp(seen_.data() + key, rest + key, key_size) != 0)
++            return true;
++        return now - at_ >= every && std::memcmp(seen_.data(), rest, size) != 0;
++    }
++    // Saved, or decided against: nothing more until something changes.
++    void done(const std::uint8_t* rest, std::size_t size, double now) {
++        seen_.assign(rest, rest + size);
++        at_ = now;
++    }
++    void reset() { seen_.clear(); }
++
++private:
++    std::vector<std::uint8_t> seen_;
++    double at_ = 0.0;
++};
++
++}  // namespace dream::maple
+diff --git a/runtime/include/dream/runtime/maple/maple.h b/runtime/include/dream/runtime/maple/maple.h
+index 5231f94..a3d50be 100644
+--- a/runtime/include/dream/runtime/maple/maple.h
++++ b/runtime/include/dream/runtime/maple/maple.h
+@@ -6,6 +6,7 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <future>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -144,6 +145,7 @@ public:
+     // Writes the image back. False when there is no path, which is what a refused load leaves
+     // behind.
+     bool save() const;
++    static bool write_file(const std::string& path, const std::vector<std::uint8_t>& image);
+     // ZombieRev-nx: block writes no longer save at once. Every write used to rewrite the whole
+     // 128 KB file on the game thread; Zombie Revenge writes its card hundreds of times a session
+     // (528 block-phase writes in switch-test1), and those SD writes were 52% of the game thread's
+@@ -152,8 +154,16 @@ public:
+     // per eighth of a block. flush() saves now if anything is pending; the launcher calls it when
+     // the run ends, and the destructor calls it too.
+     static constexpr unsigned kQuietFrames = 30;
++    // SpidermanDC-nx: vblank() hands the file write to a thread, so a save in play (an autosave)
++    // never waits for the SD card on the game thread. flush() waits for it and writes the rest.
++    // The file is written beside the card and put in its place whole; load() finishes that if the
++    // power went between the two.
+     void vblank() override;
+     void flush();
++    // A write is waiting or under way: the guest may be in the middle of a save of its own.
++    bool busy() const noexcept { return dirty_; }
++    // Replaces one block, saved by the next vblank().
++    void write_block(std::size_t block, const std::uint8_t* data);
+     ~MemoryCard() override;
+     // Writes to `path` and adopts it. For creating a card that did not exist yet.
+     bool save_as(const std::string& path);
+@@ -176,6 +186,8 @@ private:
+     std::string path_;
+     bool dirty_ = false;          // ZombieRev-nx: written since the last save
+     unsigned quiet_frames_ = 0;   // frames since the last block write
++    std::future<bool> writing_;   // SpidermanDC-nx: vblank()'s file write
++    bool finish_write();          // its result, waited for; a failed one is due again
+ public:
+     std::uint64_t saves = 0;      // ZombieRev-nx: file writes, for the report
+ };
+diff --git a/runtime/src/maple/maple.cpp b/runtime/src/maple/maple.cpp
+index 0424b0d..2ed3bd4 100644
+--- a/runtime/src/maple/maple.cpp
++++ b/runtime/src/maple/maple.cpp
+@@ -1,10 +1,12 @@
+ #include "dream/runtime/maple/maple.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
++#include <system_error>
+ 
+ namespace dream::maple {
+ namespace {
+@@ -34,8 +36,15 @@ std::uint8_t trigger_byte(float v) noexcept {
+ CardStatus MemoryCard::load(const std::string& path) {
+     path_.clear();  // adopted only once the file is known to be a card
+     std::error_code ec;
+-    if (!std::filesystem::exists(path, ec))
+-        return CardStatus::Missing;
++    if (!std::filesystem::exists(path, ec)) {
++        // write_file() was cut off between taking the old file away and putting the new one there.
++        const std::string whole = path + ".new";
++        if (std::filesystem::exists(whole, ec) &&
++            std::filesystem::file_size(whole, ec) == kImageSize)
++            std::filesystem::rename(whole, path, ec);
++        if (!std::filesystem::exists(path, ec))
++            return CardStatus::Missing;
++    }
+     const auto size = std::filesystem::file_size(path, ec);
+     if (ec)
+         return CardStatus::Unreadable;
+@@ -55,23 +64,70 @@ CardStatus MemoryCard::load(const std::string& path) {
+ }
+ 
+ bool MemoryCard::save() const {
+-    if (path_.empty())
+-        return false;
+-    std::ofstream out(path_, std::ios::binary);
+-    if (!out)
+-        return false;
+-    out.write(reinterpret_cast<const char*>(flash_.data()),
+-              static_cast<std::streamsize>(kImageSize));
+-    return static_cast<bool>(out);
++    return !path_.empty() && write_file(path_, flash_);
++}
++
++bool MemoryCard::write_file(const std::string& path, const std::vector<std::uint8_t>& image) {
++    const std::string whole = path + ".new";
++    {
++        std::ofstream out(whole, std::ios::binary);
++        if (!out)
++            return false;
++        out.write(reinterpret_cast<const char*>(image.data()),
++                  static_cast<std::streamsize>(image.size()));
++        out.close();
++        if (!out)
++            return false;
++    }
++    std::error_code ec;
++    std::filesystem::rename(whole, path, ec);
++    if (ec) {  // the Switch's SD card does not rename over a file
++        std::filesystem::remove(path, ec);
++        std::filesystem::rename(whole, path, ec);
++    }
++    return !ec;
++}
++
++void MemoryCard::write_block(std::size_t block, const std::uint8_t* data) {
++    if (path_.empty() || block >= kBlocks)
++        return;
++    std::memcpy(flash_.data() + block * kBlockSize, data, kBlockSize);
++    dirty_ = true;
++    quiet_frames_ = kQuietFrames;
++}
++
++bool MemoryCard::finish_write() {
++    if (!writing_.valid())
++        return true;
++    const bool ok = writing_.get();
++    if (ok)
++        ++saves;
++    else
++        dirty_ = true, quiet_frames_ = 0;  // try again after another quiet stretch
++    return ok;
+ }
+ 
+ void MemoryCard::vblank() {
++    if (writing_.valid()) {
++        if (writing_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
++            return;
++        finish_write();
++    }
+     if (!dirty_ || ++quiet_frames_ < kQuietFrames)
+         return;
+-    flush();
++    if (path_.empty())
++        return;
++    try {
++        writing_ = std::async(std::launch::async,
++                              [path = path_, image = flash_] { return write_file(path, image); });
++        dirty_ = false;
++    } catch (const std::system_error&) {
++        flush();  // no thread to be had
++    }
+ }
+ 
+ void MemoryCard::flush() {
++    finish_write();
+     if (!dirty_)
+         return;
+     if (save()) {
+diff --git a/runtime/tests/test_memcard.cpp b/runtime/tests/test_memcard.cpp
+index f58da19..4356491 100644
+--- a/runtime/tests/test_memcard.cpp
++++ b/runtime/tests/test_memcard.cpp
+@@ -10,6 +10,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "dream/runtime/maple/autosave.h"
+ #include "dream/runtime/maple/maple.h"
+ 
+ #include "doctest.h"
+@@ -193,6 +194,8 @@ TEST_CASE("block writes reach the file after a quiet stretch, or at flush") {
+         for (unsigned i = 0; i + 1 < MemoryCard::kQuietFrames; ++i) c.vblank();
+         CHECK(read_file()[at] == 0x00);
+         c.vblank();
++        CHECK_FALSE(c.busy());
++        c.flush();                       // waits for the thread that writes it
+         CHECK(read_file()[at] == 0xAB);  // saved after the quiet stretch
+         CHECK(c.saves == 1);
+         for (unsigned i = 0; i < 100; ++i) c.vblank();
+@@ -208,3 +211,99 @@ TEST_CASE("block writes reach the file after a quiet stretch, or at flush") {
+     none.format();
+     CHECK(write(none, 0x11) == dream::maple::kFileError);
+ }
++
++// SpidermanDC-nx: the card's file is replaced whole.
++TEST_CASE("a save cut off before its rename is finished by the next load") {
++    const auto p = temp_dir() / "card.bin";
++    MemoryCard c;
++    c.format();
++    REQUIRE(c.save_as(p.string()));
++    CHECK_FALSE(std::filesystem::exists(p.string() + ".new"));
++    std::filesystem::rename(p, p.string() + ".new");
++    MemoryCard d;
++    CHECK(d.load(p.string()) == CardStatus::Ok);
++    CHECK(d.formatted());
++    // Half a file is not a card.
++    std::filesystem::remove(p);
++    std::ofstream(p.string() + ".new", std::ios::binary) << "half";
++    CHECK(d.load(p.string()) == CardStatus::Missing);
++}
++
++namespace {
++// A 3-block data file at blocks 199, 198, 197: one icon, 700 bytes of data.
++void put_file(MemoryCard& c, std::uint8_t fill) {
++    using dream::maple::VmsFile;
++    constexpr std::size_t B = MemoryCard::kBlockSize;
++    std::vector<std::uint8_t> v = c.image();
++    auto block = [&](std::size_t n, auto&& edit) {
++        std::vector<std::uint8_t> b(v.begin() + static_cast<std::ptrdiff_t>(n * B),
++                                    v.begin() + static_cast<std::ptrdiff_t>((n + 1) * B));
++        edit(b);
++        c.write_block(n, b.data());
++    };
++    block(254, [](auto& b) {
++        b[199 * 2] = 198, b[199 * 2 + 1] = 0;
++        b[198 * 2] = 197, b[198 * 2 + 1] = 0;
++        b[197 * 2] = 0xFA, b[197 * 2 + 1] = 0xFF;
++    });
++    block(253, [](auto& b) {
++        b[32] = 0x33, b[34] = 199;
++        const char name[] = "TESTFILE.DAT";
++        std::copy(name, name + 12, b.begin() + 36);
++        b[32 + 0x18] = 3;
++    });
++    VmsFile f;
++    f.bytes.assign(3 * B, 0);
++    f.bytes[0x40] = 1;
++    f.bytes[0x48] = 700 & 0xFF, f.bytes[0x49] = 700 >> 8;
++    f.data = 0x80 + 512, f.size = 700;
++    std::fill_n(f.bytes.begin() + 0x280, 700, fill);
++    f.seal();
++    for (std::size_t i = 0; i < 3; ++i) c.write_block(199 - i, f.bytes.data() + i * B);
++}
++}  // namespace
++
++TEST_CASE("a data file on the card is found, checked and rewritten") {
++    using dream::maple::VmsFile;
++    using Found = VmsFile::Found;
++    MemoryCard c;
++    c.format();
++    REQUIRE(c.save_as((temp_dir() / "vms.bin").string()));
++    VmsFile f;
++    CHECK(VmsFile::open(c.image(), "TESTFILE.DAT", f) == Found::None);
++    put_file(c, 0x5A);
++    CHECK(c.busy());
++    REQUIRE(VmsFile::open(c.image(), "TESTFILE.DAT", f) == Found::Ok);
++    CHECK(VmsFile::open(c.image(), "TESTFILE.DA", f) == Found::None);
++    CHECK(f.blocks == std::vector<std::uint16_t>{199, 198, 197});
++    CHECK(f.data == 0x280);
++    CHECK(f.size == 700);
++    CHECK(f.bytes[f.data + 699] == 0x5A);
++    // A change without a new CRC is a bad file; sealed, it is good again.
++    f.bytes[f.data + 600] = 1;
++    c.write_block(f.blocks[2], f.bytes.data() + 2 * 512);
++    VmsFile g;
++    CHECK(VmsFile::open(c.image(), "TESTFILE.DAT", g) == Found::Bad);
++    f.seal();
++    for (std::size_t i = 0; i < 3; ++i) c.write_block(f.blocks[i], f.bytes.data() + i * 512);
++    REQUIRE(VmsFile::open(c.image(), "TESTFILE.DAT", g) == Found::Ok);
++    CHECK(g.bytes[g.data + 600] == 1);
++}
++
++TEST_CASE("a save is due at once for the key, later for the rest, never for nothing") {
++    dream::maple::SaveClock k;
++    std::uint8_t b[8] = {};
++    CHECK(k.due(b, 8, 2, 2, 10.0));  // nothing saved yet
++    k.done(b, 8, 10.0);
++    CHECK_FALSE(k.due(b, 8, 2, 2, 11.0));
++    CHECK_FALSE(k.due(b, 8, 2, 2, 1000.0));  // unchanged
++    b[7] = 1;
++    CHECK_FALSE(k.due(b, 8, 2, 2, 129.0));
++    CHECK(k.due(b, 8, 2, 2, 130.0));
++    b[7] = 0, b[3] = 1;
++    CHECK(k.due(b, 8, 2, 2, 11.0));
++    k.done(b, 8, 11.0);
++    CHECK_FALSE(k.due(b, 8, 2, 2, 12.0));
++    k.reset();
++    CHECK(k.due(b, 8, 2, 2, 12.0));
++}
