@@ -27,12 +27,24 @@ trap 'git -C "$D" worktree remove --force "$TMP/wt" 2>/dev/null; rm -rf "$TMP"' 
 git -C "$D" worktree add -q "$TMP/wt" "$PIN"
 W="$TMP/wt"
 
+# Applies patches to a tree in order: all in one git call (one a patch took minutes on Windows). git
+# applies all or none, so when that fails, one at a time names the patch that does not fit.
+apply_all() {
+    local tree="$1" p; shift
+    [ $# -gt 0 ] || return 0
+    git -C "$tree" apply --whitespace=nowarn "$@" 2>/dev/null && return 0
+    for p in "$@"; do
+        git -C "$tree" apply --whitespace=nowarn "$p" || { echo "error: $(basename "$p") does not apply" >&2; return 1; }
+    done
+}
+
 # Everything below NNNN, applied and committed as the base to diff against.
+below=()
 for p in "$P"/*.patch; do
-    n=$(basename "$p"); n="${n%%-*}"
-    [ "$n" \< "$NUM" ] || continue
-    git -C "$W" apply --whitespace=nowarn "$p"
+    n="${p##*/}"; n="${n%%-*}"
+    if [ "$n" \< "$NUM" ]; then below+=("$p"); fi
 done
+apply_all "$W" "${below[@]}"
 git -C "$W" add -A && git -C "$W" -c user.name=x -c user.email=x@x commit -qm "applied below $NUM"
 
 # Files later patches own stay out of this one unless named.
@@ -65,13 +77,9 @@ echo "wrote patches/dream-recomp/$NAME.patch ($(git -C "$W" diff --cached --name
 rm -rf "$TMP/check"; mkdir -p "$TMP/check"
 git -C "$D" archive "$PIN" | tar -x -C "$TMP/check"
 git -C "$TMP/check" init -q
-for p in "$P"/*.patch; do
-    git -C "$TMP/check" apply --whitespace=nowarn "$p" || { echo "error: $(basename "$p") does not apply after the recut" >&2; exit 1; }
-done
+apply_all "$TMP/check" "$P"/*.patch || { echo "error: the set does not apply after the recut" >&2; exit 1; }
 bad=0
-for p in "$P"/*.patch; do
-    for f in $(grep '^diff --git' "$p" | sed 's|diff --git a/||; s| b/.*||'); do
-        if [ -f "$D/$f" ] && ! cmp -s "$D/$f" "$TMP/check/$f"; then echo "differs from the tree: $f" >&2; bad=1; fi
-    done
+for f in $(cat "$P"/*.patch | grep -a '^diff --git' | sed 's|diff --git a/||; s| b/.*||' | sort -u); do
+    if [ -f "$D/$f" ] && ! cmp -s "$D/$f" "$TMP/check/$f"; then echo "differs from the tree: $f" >&2; bad=1; fi
 done
 [ $bad -eq 0 ] && echo "the whole set applies to the pin and reproduces the tree" || exit 1

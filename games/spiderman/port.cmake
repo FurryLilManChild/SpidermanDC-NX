@@ -109,6 +109,12 @@ set(PORT_STICK_SQUARE ON)
 # with flag 4 ready made at the pointer at +384 (the drawing, 0x0C16CA1E, takes either). The
 # word at the player +424 is set in scripted scenes, which run at 20.
 # 0x8C002000 is the console's system area under the disc's boot sector, which nothing here uses.
+# --quad-writer: 0x0C18CB20 sends a mesh's finished vertices, called from the transform 0x0C1713E0: 26% of the
+# drawing in switch-test12's slow samples, and 14% more in the store-queue path behind it. The three words at
+# 0x8C27F81C are the table of the lists' write pointers, one more, and the address of the current list's number. While
+# 0x8C21A76C is not 0 it draws outlines instead, which stays with the translation.
+# --skip-repeats: the game draws 30 pictures a second, and presenting each one twice was about 6% of the game
+# thread at stock (switch-test12).
 # --vibration: a vibration pack in the controller's second slot; the game drives it through Sega's
 # library (0x0C045E92) and has a VIBRATION row of its own in its options.
 # --cheats: the game's cheat codes as switches (the owner, 2026-12-22). 0x0C0C7CE0 looks a typed code
@@ -121,7 +127,8 @@ set(PORT_STICK_SQUARE ON)
 # Left out: "full health", which the game's menu cannot do outside a level.
 set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E
     --sofdec-vtable 0x8C059338 --sofdec-server 0x8C02ABEC:0x0C03CFB0 --letterbox-fill
-    --render-overlap
+    --render-overlap --skip-repeats
+    --quad-writer fn=0x0C18CB20,lists=0x8C27F81C,plain=0x8C21A76C
     --stick-camera 0x0C0CA760:yaw=0x236,pitch=0x8C20F948,ticks=0x80,target=0x104,min=-100,max=800
     --widescreen 0x0C1756C0:0x8C25B45A
     --hud 0x0C0BD400:0x0C18ADC0:0x0C18AF60:0x0C0B8140
@@ -140,7 +147,7 @@ set(PORT_O2_UNITS ON)
 # a hash of its chunk's first function, so free files are left for seeds. The old 40 balanced parts
 # of 4.8 MB needed up to 4.3 GB each under MSVC and stopped a build. The ingame2 seed round (22
 # seeds) rewrites 29 of 256 units, against 40 of 44 balanced ones. Same on both builds.
-# --call-by-table: --widescreen's, --hud's, --autosave's, --cheats' and --half-step's functions have direct callers, which would not see the
+# --call-by-table: --widescreen's, --hud's, --autosave's, --cheats', --half-step's and --quad-writer's functions have direct callers, which would not see the
 # replacement.
 set(PORT_TRANSLATE_FLAGS --stable-parts --part-bytes 1572864 --call-by-table 0x0C1756C0
     --call-by-table 0x0C0BD400 --call-by-table 0x0C18ADC0 --call-by-table 0x0C18AF60
@@ -148,6 +155,6 @@ set(PORT_TRANSLATE_FLAGS --stable-parts --part-bytes 1572864 --call-by-table 0x0
     --call-by-table 0x0C0E8EA0 --call-by-table 0x0C0E69C0 --call-by-table 0x0C0E5FC0
     --call-by-table 0x0C190200 --call-by-table 0x0C0E4CA0 --call-by-table 0x0C0B12A0
     --call-by-table 0x0C062220 --call-by-table 0x0C169F40 --call-by-table 0x0C0A81A0
-    --call-by-table 0x0C064360)
+    --call-by-table 0x0C064360 --call-by-table 0x0C18CB20)
 set(PORT_PARTS_SWITCH 256)
 set(PORT_PARTS_PC 256)

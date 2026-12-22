@@ -34,6 +34,10 @@ entry = 0x8C010000           # the first instruction
 # Then ingame2 (2026-12-21, 165 guest s, New Game into the first level): 22 targets, 62,491
 # calls (0x0C18AB60 56,206). Its two suggested relocations (0x0C054A08 copied to 0x8C00EBBC and
 # 0x8C00F154) are left out: nothing called them, and low-RAM stubs broke CTDC-nx's boot.
+# Then test12 (switch-test12, 2026-12-22, levels 1 and 3 on the console): 71 of the 93 targets in its
+# report, 104,664 of 104,772 calls. The other 22 follow a jsr: they are return addresses inside
+# functions, few calls each, and a seed there would cut a function in two. Its suggested relocations are
+# left out: they are the image itself through 0x8C, which a seed at 0x0C covers.
 extra = [0x0C04A59A,  # boot1: 1 call
          0x0C04A5A4,  # boot1: 1 call
          0x0C05B6F0,  # boot1: 103,552 calls
@@ -120,7 +124,78 @@ extra = [0x0C04A59A,  # boot1: 1 call
          0x0C0AAFF8,  # ingame2: 1 call
          0x0C0D3C5A,  # ingame2: 1 call
          0x0C18AA20,  # ingame2: 1,948 calls
-         0x0C18AB60]  # ingame2: 56,206 calls
+         0x0C18AB60,  # ingame2: 56,206 calls
+         0x0C072520,  # test12: 65 calls
+         0x0C075360,  # test12: 1,473 calls
+         0x0C0892A0,  # test12: 24 calls
+         0x0C089AE0,  # test12: 13,016 calls
+         0x0C089B80,  # test12: 1,555 calls
+         0x0C089D40,  # test12: 27,064 calls
+         0x0C089DE0,  # test12: 129 calls
+         0x0C089E80,  # test12: 10,899 calls
+         0x0C08A0A0,  # test12: 1 call
+         0x0C08A0C0,  # test12: 15 calls
+         0x0C08A0E0,  # test12: 4 calls
+         0x0C08A180,  # test12: 67 calls
+         0x0C08A300,  # test12: 3 calls
+         0x0C08E6F0,  # test12: 20 calls
+         0x0C08E8A0,  # test12: 844 calls
+         0x0C090120,  # test12: 240 calls
+         0x0C090F80,  # test12: 26 calls
+         0x0C091060,  # test12: 60 calls
+         0x0C091280,  # test12: 1,263 calls
+         0x0C09199E,  # test12: 169 calls
+         0x0C091B00,  # test12: 215 calls
+         0x0C091FDA,  # test12: 1 call
+         0x0C092800,  # test12: 153 calls
+         0x0C094E80,  # test12: 31 calls
+         0x0C094EA0,  # test12: 32 calls
+         0x0C094EC0,  # test12: 31 calls
+         0x0C094F00,  # test12: 33 calls
+         0x0C094F40,  # test12: 34 calls
+         0x0C094F76,  # test12: 31 calls
+         0x0C094FC0,  # test12: 43 calls
+         0x0C094FE0,  # test12: 31 calls
+         0x0C095000,  # test12: 43 calls
+         0x0C095020,  # test12: 43 calls
+         0x0C095056,  # test12: 6 calls
+         0x0C095080,  # test12: 6 calls
+         0x0C0950A0,  # test12: 6 calls
+         0x0C0950C0,  # test12: 5 calls
+         0x0C0950E0,  # test12: 5 calls
+         0x0C095226,  # test12: 2 calls
+         0x0C095240,  # test12: 2 calls
+         0x0C095260,  # test12: 2 calls
+         0x0C095280,  # test12: 2 calls
+         0x0C0952A0,  # test12: 2 calls
+         0x0C0A4820,  # test12: 14 calls
+         0x0C0A4926,  # test12: 7 calls
+         0x0C0A4940,  # test12: 1 call
+         0x0C0AAF60,  # test12: 10 calls
+         0x0C0AAFA0,  # test12: 6 calls
+         0x0C0AAFC0,  # test12: 5 calls
+         0x0C0BB0A0,  # test12: 29,354 calls
+         0x0C0D3980,  # test12: 1 call
+         0x0C0E6A9C,  # test12: 11,092 calls
+         0x0C0F91E0,  # test12: 1 call
+         0x0C0F9200,  # test12: 1 call
+         0x0C101D60,  # test12: 84 calls
+         0x0C10A9C0,  # test12: 420 calls
+         0x0C10D000,  # test12: 2,647 calls
+         0x0C12A4F8,  # test12: 1 call
+         0x0C12A540,  # test12: 3 calls
+         0x0C12A5A0,  # test12: 27 calls
+         0x0C12A5E0,  # test12: 50 calls
+         0x0C144F3C,  # test12: 14 calls
+         0x0C144F60,  # test12: 52 calls
+         0x0C144F80,  # test12: 7 calls
+         0x0C144FC0,  # test12: 34 calls
+         0x0C146240,  # test12: 1 call
+         0x0C146260,  # test12: 1 call
+         0x0C1479C0,  # test12: 98 calls
+         0x0C149220,  # test12: 157 calls
+         0x0C14AE80,  # test12: 41 calls
+         0x0C18AB80]  # test12: 2,839 calls
 
 # Exception and interrupt stubs the startup copies below the program. VBR = 0x8C000000, as in
 # Crazy Taxi 2 and Zombie Revenge. Evidence (2026-12-20): the three stubs are byte for byte Crazy

@@ -1,0 +1,154 @@
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 7c275b5..fdc44fd 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -611,6 +611,7 @@ struct Live {
+             }
+             return;
+         }
++        pictures_.fetch_add(1);
+         if (!to_texture)
+             holding_frame = false;
+         write_back();
+@@ -701,6 +702,7 @@ struct Live {
+             for (const auto& [begin, end] : job_ranges_)
+                 job_invalidated_ += renderer.textures().invalidate_range(begin, end);
+             const bool ok = off_->render(renderer, decoder.frame(), geometry);
++            pictures_.fetch_add(1);  // after the submit: see Shown
+             rt_cut_ns += off_->cut_ns - cut_before;
+             rt_draw_ns += ns_since(drawing) - (off_->cut_ns - cut_before);
+             ++rt_jobs_;
+@@ -1104,6 +1106,12 @@ struct Live {
+                         static_cast<unsigned long long>(presents_unwaited - perf_unwaited_at));
+             perf_unwaited_at = presents_unwaited;
+         }
++        // SpidermanDC-nx: refreshes whose picture was on screen already (--skip-repeats).
++        if (presents_kept != perf_kept_at) {
++            std::printf("pacing: %llu refreshes had nothing new to show\n",
++                        static_cast<unsigned long long>(presents_kept - perf_kept_at));
++            perf_kept_at = presents_kept;
++        }
+         // SA-nx: screen refreshes that kept the last finished frame (PortOptions::pacing).
+         if (presents_skipped != perf_skipped_at) {
+             std::printf("pacing: %llu refreshes kept the last finished frame\n",
+@@ -1344,6 +1352,26 @@ struct Live {
+         if (!have_frame)
+             return true;  // nothing displayable yet: the window keeps its cleared background
+ 
++        // SpidermanDC-nx: --skip-repeats. A 30 fps game's picture was queued to the display twice,
++        // each time waiting for a free image and for the GPU to be done with an earlier present.
++        // The display keeps showing the last one by itself.
++        const bool plain = skip_repeats && from_renderer && gpu_present && !holding_frame &&
++                           !paused() && !menu.is_open() && !port.is_open() && !g_tags &&
++                           !(g_movie_hooked && g_movie.picture());
++        Shown now;
++        if (plain)
++            now = {pictures_.load(), off_->colour_image(), shown.width, shown.height,
++                   window.extent().width, window.extent().height,
++                   show_fps ? counter_line() : std::string()};
++        if (plain && now == last_shown_ && kept_in_a_row_ < 30) {
++            ++kept_in_a_row_;
++            ++presents_kept;
++            apply_options();
++            after_present();
++            return true;
++        }
++        kept_in_a_row_ = 0;
++        last_shown_ = {};
+         std::uint32_t image = 0;
+         VkCommandBuffer cmd = VK_NULL_HANDLE;
+         if (!window.begin_frame(image, cmd)) {
+@@ -1368,7 +1396,8 @@ struct Live {
+             if ((show_fps || g_tags) && !counter_tile.empty())
+                 presenter.overlay(cmd, counter_tile.data(), counter_x, counter_y, counter_w,
+                                   counter_h);
+-            finish_present(image, cmd);
++            if (finish_present(image, cmd) && plain)
++                last_shown_ = now;
+             return true;
+         }
+         const std::uint32_t* source = from_renderer ? frame_pixels() : pixels.data();
+@@ -1429,7 +1458,8 @@ struct Live {
+ 
+     // The window's render pass, the counters and the keys that act on a presented frame: the
+     // end of present() for both ways a frame reaches the presenter.
+-    void finish_present(std::uint32_t image, VkCommandBuffer cmd) {
++    // False when the window did not take the frame.
++    bool finish_present(std::uint32_t image, VkCommandBuffer cmd) {
+         VkClearValue clears[2]{};
+         clears[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+         clears[1].depthStencil = {0.0f, 0};
+@@ -1452,8 +1482,16 @@ struct Live {
+         vkCmdSetScissor(cmd, 0, 1, &scissor);
+         presenter.draw(cmd, window.extent());
+         vkCmdEndRenderPass(cmd);
+-        if (!window.end_frame(image))
++        const bool taken = window.end_frame(image);
++        if (!taken)
+             window.recreate_swapchain();
++        after_present();
++        return taken;
++    }
++
++    // What every refresh does once its picture is on screen, also when it was there already
++    // (--skip-repeats): the counts, the screenshots and the keys.
++    void after_present() {
+         ++presented;
+         // SA-nx: new pipelines go to the SD card within a few seconds, so a run closed from the
+         // HOME menu still keeps them.
+@@ -2275,6 +2313,21 @@ struct Live {
+     bool render_overlap = false;         // SpidermanDC-nx: --render-overlap (Offscreen::set_in_flight)
+     std::atomic<bool> render_ahead_on_{true};  // SpidermanDC-nx: the RENDER AHEAD row
+     int logged_render_ahead_ = -1;
++    // SpidermanDC-nx: --skip-repeats. What a present put on screen. The renders are counted after
++    // their work is on the GPU queue and read before the copy to the window goes there, so a count
++    // that has not moved means the same picture; at worst one is shown twice.
++    struct Shown {
++        std::uint64_t pictures = ~0ull;
++        VkImage image = VK_NULL_HANDLE;
++        std::uint32_t width = 0, height = 0, window_width = 0, window_height = 0;
++        std::string counter;
++        bool operator==(const Shown&) const = default;
++    };
++    bool skip_repeats = false;
++    Shown last_shown_;
++    int kept_in_a_row_ = 0;
++    std::atomic<std::uint64_t> pictures_{0};
++    std::uint64_t presents_kept = 0, perf_kept_at = 0;
+     std::uint64_t half_late_until_ = 0;  // SpidermanDC-nx: --half-step, in guest cycles
+     int logged_camera_ = -1;             // SpidermanDC-nx: the RIGHT STICK CAMERA row
+     struct OverlapTotals {               // SpidermanDC-nx: since start
+@@ -2920,6 +2973,8 @@ void usage(const char* argv0, std::FILE* out) {
+         "  --render-overlap       record the next frame while the GPU draws the last one (needs\n"
+         "                         the render thread), with a RENDER AHEAD row in the port menu to\n"
+         "                         turn it off; without it the two take turns\n"
++        "  --skip-repeats         do not present a picture that is on screen already (a 30 fps game\n"
++        "                         on a 60 Hz screen)\n"
+         "  --widescreen none|F:P  offer 16:9 in the port menu's SCREEN row: the 3D fills the sides,\n"
+         "                         the 4:3 screen keeps its place in the middle. F is the guest's\n"
+         "                         function that drops objects outside the view, P the address of\n"
+@@ -3982,6 +4037,7 @@ int main(int argc, char** argv) {
+     bool letterbox_fill = false;      // SpidermanDC-nx: --letterbox-fill
+     int oit_ab_s = 0;                 // SpidermanDC-nx: --oit-ab SECONDS
+     bool render_overlap = false;      // SpidermanDC-nx: --render-overlap
++    bool skip_repeats = false;        // SpidermanDC-nx: --skip-repeats
+     std::string stick_camera;         // SpidermanDC-nx: --stick-camera (install_stick_camera)
+     std::string watch;                // SpidermanDC-nx: --watch
+     std::string refresh_wait;         // SpidermanDC-nx: --refresh-wait
+@@ -4147,6 +4203,8 @@ int main(int argc, char** argv) {
+             sofdec_server = argv[++i];
+         else if (!std::strcmp(argv[i], "--letterbox-fill"))
+             letterbox_fill = true;
++        else if (!std::strcmp(argv[i], "--skip-repeats"))
++            skip_repeats = true;
+         else if (!std::strcmp(argv[i], "--render-overlap"))
+             render_overlap = true;
+         else if (!std::strcmp(argv[i], "--stick-camera") && i + 1 < argc)
+@@ -4743,6 +4801,7 @@ int main(int argc, char** argv) {
+         live->letterbox_fill = letterbox_fill;
+         live->oit_ab_s = oit_ab_s;
+         live->render_overlap = render_overlap;
++        live->skip_repeats = skip_repeats;
+         // The window names the title being run. The config is the only place that name is written
+         // down for a human, and a config without one still gets a window with a name on it.
+         // SA-nx: the port menu's resolution applies in play from the first render (pick_target),

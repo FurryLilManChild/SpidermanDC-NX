@@ -4,6 +4,23 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-22 (evening): switch-test13 written, nothing compiled or run yet
+
+The owner approved the plan; the PC is not free, so this is code only.
+
+- **Seeds**: 71 of switch-test12's 93 untranslated targets, in `spiderman.toml`. The other 22 follow a `jsr`, so they are
+  return addresses inside functions, not functions.
+- **0069, `--quad-writer`**: 0x0C18CB20 native. Correction to the entry below: it sends four vertices a quad (indices 0, 1, 2
+  and 5 of six), each the 32-byte table entry with its first word replaced. It costs 64 + 94 cycles a quad and looks for
+  interrupts between quads; a call with one due inside goes to the translation. NATIVE DRAWING row, on. The 60 FPS row reads
+  "60 FPS: USE WITH BOOSTED CLOCKS": text only, it sets no clocks.
+- **0070, `--skip-repeats`**: no present when the picture is on screen already.
+
+A second reader checked both against the translation and the launcher: no wrong behaviour found, by reading only.
+
+To do when the PC is free: build, unit tests, a run with `check=1` on the writer (every call against the translation), a run
+of the first level for new untranslated calls, then the Switch build. The savings are estimates until the owner's A/B.
+
 ## 2026-12-22 (15:09 logs): switch-test12 on the Switch; 60 needs boosted clocks, and the helicopter chase is slow at 30
 
 The owner: 60 "looks GREAT" but needed CPU and GPU clocks; the helicopter chase (L3A1 to L3A5) is slow at 30 at stock. The
