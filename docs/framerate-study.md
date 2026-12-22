@@ -1,5 +1,11 @@
 # 60 fps: what the game allows, and LSFG
 
+**Later on 2026-12-22: 60 pictures a second without touching the logic (patch 0067).** The logic stays at 30 and the
+drawing runs twice, half way and in place, so none of the per-pass movement below has to be corrected. On the PC the game's
+speed is the same as at 30 and every refresh shows a new picture. What is left is the cost on the Switch, at the
+edge at stock by estimate, and what still moves at 30 (webs, particles, effects, HUD). LSFG stays the second choice.
+Runs and numbers: `docs/progress-log.md`. The rest of this page is the way there.
+
 **Measured on 2026-12-22 (PC, same recorded input): a true 60 is not a small change.** The part below this
 section was written before any run, and its "most of the game moves by time" is wrong for the player.
 

@@ -1,0 +1,108 @@
+diff --git a/runtime/include/dream/runtime/sh4/native_override.h b/runtime/include/dream/runtime/sh4/native_override.h
+index e351247..0e99be0 100644
+--- a/runtime/include/dream/runtime/sh4/native_override.h
++++ b/runtime/include/dream/runtime/sh4/native_override.h
+@@ -24,6 +24,9 @@ GuestFn override_function(std::uint32_t address, GuestFn fn) noexcept;
+ // longjmp) counts as left when a scoped function is next entered above it on the same stack.
+ // False when nothing is translated at `address`.
+ bool scope_function(::dream::Memory& m, std::uint32_t address, GuestFn enter, GuestFn leave);
++// What to run when interpreted code returns to `address`: null unless it is scope_function's own
++// return address, which has no guest code behind it.
++GuestFn scope_return_at(std::uint32_t address) noexcept;
+ // How many table entries the overrides replaced (for the log).
+ std::size_t native_overrides_applied() noexcept;
+ 
+diff --git a/runtime/src/devinterp/interpreter.cpp b/runtime/src/devinterp/interpreter.cpp
+index 32d1026..78e8c80 100644
+--- a/runtime/src/devinterp/interpreter.cpp
++++ b/runtime/src/devinterp/interpreter.cpp
+@@ -5,6 +5,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ 
++#include "dream/runtime/sh4/native_override.h"
+ #include "dream/runtime/sh4/abi.h"
+ #include "dream/runtime/sh4/ops.h"
+ #include "dream/translator/sh4/decoder.h"
+@@ -1018,6 +1019,16 @@ Stop run(Ctx& c, ::dream::Memory& m, std::uint32_t return_to, const Options& opt
+                 sh4::trace_return(c, m, pc);
+                 if (t == return_to)
+                     return Stop::Returned;
++                // SpidermanDC-nx: a scoped function that a thread switch left to be interpreted.
++                if (const sh4::GuestFn fn = sh4::scope_return_at(t)) {
++                    c.pc = t;
++                    if (!native(fn))
++                        c.pc = c.pr;
++                    if (c.pc == return_to)
++                        return Stop::Returned;
++                    mc.poll();
++                    break;
++                }
+                 c.pc = t;
+                 mc.poll();
+                 break;
+diff --git a/runtime/src/sh4/abi_bare.cpp b/runtime/src/sh4/abi_bare.cpp
+index fa83e83..56e5d92 100644
+--- a/runtime/src/sh4/abi_bare.cpp
++++ b/runtime/src/sh4/abi_bare.cpp
+@@ -487,6 +487,10 @@ bool scope_function(::dream::Memory& m, std::uint32_t address, GuestFn enter, Gu
+     return true;
+ }
+ 
++GuestFn scope_return_at(std::uint32_t address) noexcept {
++    return g_scope_count != 0 && address == kScopeReturn ? scope_return : nullptr;
++}
++
+ RefreshWait& refresh_wait() noexcept {
+     return g_refresh_wait;
+ }
+diff --git a/runtime/tests/test_idle_skip.cpp b/runtime/tests/test_idle_skip.cpp
+index 18e8d36..f114783 100644
+--- a/runtime/tests/test_idle_skip.cpp
++++ b/runtime/tests/test_idle_skip.cpp
+@@ -1,4 +1,5 @@
+ // DreamBase-NX (SpidermanDC-nx): idle skip through a shared dispatcher (PR@OFFSET=SAVED_PR).
++#include "dream/runtime/devinterp/interpreter.h"
+ #include "dream/runtime/sh4/abi.h"
+ #include "dream/runtime/sh4/idle_skip.h"
+ #include "dream/runtime/sh4/native_override.h"
+@@ -160,7 +161,7 @@ TEST_CASE("refresh wait: the clock jumps, and only the loop's calls can be dropp
+ // finishes from its resume entry.
+ namespace {
+ int g_in = 0, g_out = 0;
+-bool g_switch = false, g_jump_out = false;
++bool g_switch = false, g_jump_out = false, g_interpreted = false;
+ void waits_end(sh4::Ctx& c, Memory& m, std::uint32_t) {
+     c.r[0] = 42;
+     c.r[15] += 4;
+@@ -174,6 +175,8 @@ void waits(sh4::Ctx& c, Memory& m) {
+         c.r[15] += 4;
+         sh4::nonlocal_return(c, m, 0x8C0F5100u);
+     }
++    if (g_interpreted)
++        sh4::nonlocal_return(c, m, 0x8C0F7000u);
+     if (g_switch)
+         sh4::nonlocal_return(c, m, 0x8C0F5008u);
+     waits_end(c, m, 0);
+@@ -214,4 +217,21 @@ TEST_CASE("scoped function: leaving is seen when the function returns, not when
+     sh4::run_guest(c, m, 0x8C0F5000u);
+     CHECK(g_in == 4);
+     CHECK(g_out == 4);
++#ifdef DREAM_DEV_INTERPRETER
++    // The end of the function runs in the interpreter, which returns to an address of ours.
++    m.write16(0x8C0F7000u, 0xE02Au);  // mov #42,r0
++    m.write16(0x8C0F7002u, 0x4F26u);  // lds.l @r15+,pr
++    m.write16(0x8C0F7004u, 0x000Bu);  // rts
++    m.write16(0x8C0F7006u, 0x0009u);  // nop
++    c.r[0] = 0;
++    c.r[15] -= 4;
++    c.pr = 0x8C0F9000u;
++    g_interpreted = true;
++    CHECK_THROWS_AS(sh4::call_indirect(c, m, 0x8C0F5000u), sh4::NonLocalReturn);
++    c.pc = 0x8C0F7000u;
++    CHECK(devinterp::run(c, m, 0x8C0F9000u) == devinterp::Stop::Returned);
++    CHECK(c.r[0] == 42);
++    CHECK(c.r[15] == 0x8C0FEFFCu);
++    CHECK(g_out == 5);
++#endif
+ }

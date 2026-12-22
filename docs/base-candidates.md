@@ -26,4 +26,5 @@ its PC boot test before it goes to the base.
 | `--letterbox-fill` (patch 0056) | Games whose own letterbox stops a line short of the bottom | PC oit1 capture: only row 479 changes | port done; generic, off by default |
 | Switch logs in `<app>\logs\` with an app-folder fallback | switch_main.cpp | the owner's request, 2026-12-21 | every port's logs move: update each port's README |
 | `run_pc.ps1` stops a hung run after 45 s without a perf line | tools/win | SpidermanDC-nx idle1 | |
-| `scope_function` (0065) and `--watch` (0066) | Any native code wrapped round a guest function that can wait; comparing two runs | run on the PC 2026-12-22 | nothing uses them without the arguments |
+| `--half-step` (0067) | Any game whose loop calls its logic and its drawing one after the other, at 30 or less: 60 pictures with the logic untouched. Needs the addresses of both, the camera and the object lists | run on the PC 2026-12-22, not on the Switch | off without the argument |
+| `scope_function` (0065, needs 0068) and `--watch` (0066) | Any native code wrapped round a guest function that can wait; comparing two runs | run on the PC 2026-12-22 | nothing uses them without the arguments |

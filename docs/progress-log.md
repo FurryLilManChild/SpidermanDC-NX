@@ -4,6 +4,48 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-22 (12:05 logs): switch-test11 on the Switch; the 60 fps pilot goes on with drawing twice (0067)
+
+**switch-test11** (`spiderman.log`; the owner: "the new options I tried all seemed to work"). Clocks stock in every
+reading (1020, 307, 1331 MHz). 33 readings of play: 30 renders a second at 1.00x, two readings between 0.94x and 0.96x. Game thread, median
+16.3 ms a pass, 18.9 at the 90th percentile; GPU at 1.5x 11.9 and 15.6 ms a render. ALL COSTUMES and ALL
+GALLERIES were switched on. AUTOSAVE was off, so it is not tested on the Switch. The log ends in play with no
+report: whether the game was closed there or stopped by itself cannot be told from it.
+
+switch-test10 (`spiderman.prev.log`, 33 minutes): 172 readings of play, game thread median 21.5 ms, 25.4 at the 90th
+percentile. The two sessions were in different places, so the difference is not a measured gain of the clock jump.
+
+**A better way to 60.** The level loop calls the logic (0x0C062060) and the drawing (0x0C062220) one after the
+other, and the camera moves at the start of the drawing. So the logic can stay at 30 and the drawing run twice: once
+half way between the last two places, once in place (`half_step.h`, patch 0067, `--half-step`). Positions, angles, the
+camera and the poses of jointed models are halved; the logic never sees a half way value. Nothing in the
+game can run fast, because its logic does not run more often. Input is still read 30 times a second.
+Unit tests: 7 cases, 296 checks. The first version gave up the first pass's wait for nothing; the test found it.
+
+**What the PC runs show** (dream-recomp at 51ca276, patches to 0068):
+
+- Same speed: with the same input, player position and frame count agree at 30 and 60 at nearly every sample, running,
+  jumping and in the scene after (h_base3 and h_six3; wall30 and wall60 in 16:9 with the stick camera). In one earlier
+  pair (w_base, h_sixty) a jump sampled half way through a pass differed by one refresh's movement.
+- New pictures: over 24 refreshes of running, each one differs from the last (mean 4.0 to 4.5 of 255). The in-place
+  pictures equal the 30 run's (0.002 to 0.004); at 30 every other refresh repeats.
+- First version: "0 poses half way". Objects with flag 4 hold a ready-made pose at +384, which the drawing reads
+  without calling 0x0C064360. Now both ways are halved (h_six3: 1 pose each).
+- 0x8C002000 to 0x8C007FFF, used for the poses, was never written in a run of 170 s (h_free).
+- Cost here, play in newgame_walk: logic 0.5 ms a pass, drawing 2.0 ms a picture, 2.25 with 60 on (t_base, t_six).
+  So drawing is about 80% of a pass. **If** the Switch splits the same way, test11's median pass of 16.3 ms becomes about
+  31 of the 33.3 ms there are at stock, and the 90th percentile 36: at the edge. About 26 and 30 at 1224 MHz. An
+  estimate: the log's new "level loop" line will measure it.
+- When the host is behind (wall60, saving 250 pictures) it went back to 30, as meant.
+
+**A crash found on the way, at 30 too** (pause60, pause30: "unimplemented instruction 0xffff at 0x8c001010"). When a
+thread switch leaves a `scope_function` function to the interpreter, that ran our return address as guest code. The drawing
+is scoped now, which showed it; switch-test11 has the same hole in the autosave's and cheats' functions, though no log shows
+it happening. Fixed in 0068, with a test that fails with the same message without the fix. Both inputs now run to the end.
+
+**Not done**: webs, particles, effects and the HUD move at 30; fog fades that count drawings may run twice as fast; scripted
+scenes stay as they were. No combat, web swinging or later level has been seen at 60.
+
 ## 2026-12-22 (night): autosave, cheats and vibration run on the PC; 60 fps measured; switch-test11
 
 The owner freed the PC. The first run stuck at the first loading screen, and looking at the pictures found that the

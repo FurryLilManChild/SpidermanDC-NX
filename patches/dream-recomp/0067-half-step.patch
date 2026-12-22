@@ -1,0 +1,859 @@
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 149fcac..7c7aa1c 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -70,6 +70,7 @@ void (*dream_port_on_thread)(const char* name) = nullptr;
+ #include "dream/runtime/pvr/core.h"
+ #include "dream/runtime/sh4/abi.h"
+ #include "dream/runtime/sh4/idle_skip.h"
++#include "dream/runtime/half_step.h"
+ #include "dream/runtime/input/stick_camera.h"
+ #include "dream/runtime/sh4/native_override.h"
+ #include "dream/runtime/movie/movie.h"
+@@ -195,6 +196,24 @@ struct Watch {
+ };
+ Watch g_watch;
+ 
++// SpidermanDC-nx: --half-step (install_half_step, dream/runtime/half_step.h).
++struct HalfStepHook {
++    dream::HalfStep step;
++    dream::sh4::GuestFn tick = nullptr, camera = nullptr, view = nullptr;
++    std::uint32_t object = 0;
++    dream::HalfStep::Stats logged;
++    // Host time in the logic and in the drawing, whether the row is on or off.
++    // The logic may end by a non-local return, so its time ends where the drawing starts.
++    std::chrono::steady_clock::time_point logic_from{}, draw_from{};
++    bool in_logic = false;
++    double logic_ms = 0, draw_ms = 0;
++    std::uint64_t draws = 0, passes_logged = 0;
++    static double since(std::chrono::steady_clock::time_point t) {
++        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
++    }
++};
++HalfStepHook g_half;
++
+ // SpidermanDC-nx: --cheats (install_cheats, dream/runtime/cheats.h).
+ struct CheatHook {
+     dream::Cheats cheats;
+@@ -1034,6 +1053,27 @@ struct Live {
+             perf_refresh_cycles = w.stats.cycles;
+             perf_refresh_dropped = w.dropped;
+         }
++        // SpidermanDC-nx: --half-step.
++        if (const auto &a = g_half.step.stats, &b = g_half.logged; a.halves != b.halves) {
++            const auto n = static_cast<double>(a.halves - b.halves);
++            std::printf("60 fps: %llu passes of the logic, %.0f drawn twice, %llu second pictures "
++                        "left out; %.0f objects and %.0f poses half way each%s\n",
++                        static_cast<unsigned long long>(a.passes - b.passes), n,
++                        static_cast<unsigned long long>(a.cancelled - b.cancelled),
++                        static_cast<double>(a.moved - b.moved) / n,
++                        static_cast<double>(a.poses - b.poses) / n,
++                        g_half.step.late ? "; behind, so 30 for now" : "");
++            g_half.logged = a;
++        }
++        if (const std::uint64_t n = g_half.step.stats.passes - g_half.passes_logged; n && g_half.draws) {
++            std::printf("level loop: %llu passes, logic %.2f ms each; %llu drawings, %.2f ms each\n",
++                        static_cast<unsigned long long>(n), g_half.logic_ms / static_cast<double>(n),
++                        static_cast<unsigned long long>(g_half.draws),
++                        g_half.draw_ms / static_cast<double>(g_half.draws));
++            g_half.passes_logged = g_half.step.stats.passes;
++            g_half.logic_ms = g_half.draw_ms = 0;
++            g_half.draws = 0;
++        }
+         // CTDC-nx: refreshes that showed the frame before the one still being rendered.
+         if (presents_unwaited != perf_unwaited_at) {
+             std::printf("pacing: %llu refreshes did not wait for the render in flight\n",
+@@ -1234,6 +1274,10 @@ struct Live {
+             slow_cycles = guest_cycles;
+             slow_yuv = pvr_.yuv_words;
+         }
++        // SpidermanDC-nx: the host behind for half a second: 30 for three seconds, then another try.
++        if (dream_port_slow == 1)
++            half_late_until_ = guest_cycles + 600'000'000;
++        g_half.step.late = guest_cycles < half_late_until_;
+         guest_frame = frame;
+         if (!window.poll() || quit_requested)
+             return false;
+@@ -1396,7 +1440,8 @@ struct Live {
+         // PC test run nobody watches (tools/win/run_pc.ps1).
+         const bool want_shot = window.pressed(dream::render::vk::Control::Screenshot) ||
+                                (screenshot_at && presented == screenshot_at) ||
+-                               (screenshot_every && presented % screenshot_every == 0);
++                               (screenshot_every && presented % screenshot_every == 0 &&
++                                presented >= shots_from && presented <= shots_to);
+         const bool capture_key = window.pressed(dream::render::vk::Control::Capture);
+ #ifdef __SWITCH__
+         // SA-nx Test 2.3: the right stick is bound only to step --ta-tags; it never captures.
+@@ -1554,7 +1599,12 @@ struct Live {
+                     std::printf(" [%s]", g_cheats.cheats.items[i].name.c_str());
+             std::printf("%s\n", options.cheats ? "" : " none");
+         }
+-        if (auto& w = dream::sh4::refresh_wait(); w.function && w.drop != options.sixty) {
++        if (auto& w = dream::sh4::refresh_wait(); g_half.view) {
++            if (g_half.step.on != options.sixty) {
++                g_half.step.on = options.sixty;
++                std::printf("60 fps: %s\n", options.sixty ? "on" : "off");
++            }
++        } else if (w.function && w.drop != options.sixty) {
+             w.drop = options.sixty;
+             std::printf("60 fps: %s\n", options.sixty ? "on" : "off");
+         }
+@@ -2196,6 +2246,7 @@ struct Live {
+     bool render_overlap = false;         // SpidermanDC-nx: --render-overlap (Offscreen::set_in_flight)
+     std::atomic<bool> render_ahead_on_{true};  // SpidermanDC-nx: the RENDER AHEAD row
+     int logged_render_ahead_ = -1;
++    std::uint64_t half_late_until_ = 0;  // SpidermanDC-nx: --half-step, in guest cycles
+     int logged_camera_ = -1;             // SpidermanDC-nx: the RIGHT STICK CAMERA row
+     struct OverlapTotals {               // SpidermanDC-nx: since start
+         std::uint64_t renders = 0, job_ns = 0, wait_ns = 0, worst_ns = 0, over_33 = 0,
+@@ -2332,6 +2383,7 @@ struct Live {
+     // fine for a one-off and wrong for something the documentation tells people to use.
+     std::uint64_t screenshot_at = 0, capture_at = 0;
+     std::uint64_t screenshot_every = 0;  // --screenshot-every N (DreamBase-NX 0050)
++    std::uint64_t shots_from = 0, shots_to = ~std::uint64_t{0};
+     std::chrono::steady_clock::time_point fps_mark{};
+     std::uint64_t fps_frames_at_mark = 0;
+     double fps_guest_at_mark = 0;
+@@ -2853,6 +2905,8 @@ void usage(const char* argv0, std::FILE* out) {
+         "                         Translate with --call-by-table F\n"
+         "  --vibration            a vibration pack in the controller's second slot, played on the\n"
+         "                         host's pad, with a VIBRATION row in the port menu\n"
++        "  --half-step K=V,...    the 60 FPS row draws twice for each pass of the guest's logic, half way\n"
++        "                         and in place (the keys: dream/runtime/half_step.h)\n"
+         "  --cheats K=V,...       the guest's own cheats as a page of the port menu (the keys:\n"
+         "                         dream/runtime/cheats.h); translate with --call-by-table for its\n"
+         "                         functions\n"
+@@ -2929,7 +2983,7 @@ void usage(const char* argv0, std::FILE* out) {
+         "  --dump-aram FILE       the 2 MB of sound RAM at the stop\n"
+         "  --dump FILE            a memory range at the stop\n"
+         "  --screenshot-at N      write a screenshot at the Nth presented frame (F12 by hand)\n"
+-        "  --screenshot-every N   write a screenshot every Nth presented frame\n"
++        "  --screenshot-every N   write a screenshot every Nth presented frame (N@FROM-TO: between these)\n"
+         "  --capture-at N         write a full frame capture at the Nth (F11 by hand)\n"
+         "  --wav FILE             record the audio as 16-bit stereo 44.1 kHz\n"
+         "  --sample N             sample the CPU every N cycles (--sample-file FILE)\n"
+@@ -3665,6 +3719,69 @@ void install_autosave(dream::Memory& m, const std::string& spec, dream::maple::M
+     std::printf("autosave: offered (%s, slot %u)\n", h.file.c_str(), h.slot + 1);
+ }
+ 
++// SpidermanDC-nx: --half-step. A pass that only draws leaves out the guest's logic and its camera's
++// movement; see half_step.h. The logic function's own wrapper (the autosave) is left out with it.
++void half_leave_out(dream::sh4::Ctx& c, dream::Memory& m, std::uint32_t self) {
++    const std::uint32_t entry_pr = dream::sh4::take_entry_pr(c, self);
++    c.cycles += 4;
++    if (c.pr != entry_pr)
++        dream::sh4::nonlocal_return(c, m, c.pr);
++}
++void half_tick(dream::sh4::Ctx& c, dream::Memory& m) {
++    if (g_half.step.begin(m))
++        return half_leave_out(c, m, g_half.step.tick);
++    if (!g_half.in_logic)
++        g_half.logic_from = std::chrono::steady_clock::now();
++    g_half.in_logic = true;
++    g_half.tick(c, m);
++}
++void half_camera(dream::sh4::Ctx& c, dream::Memory& m) {
++    g_half.step.skips_camera(c.r[4]) ? half_leave_out(c, m, g_half.step.camera_fn)
++                                     : g_half.camera(c, m);
++}
++void half_view(dream::sh4::Ctx& c, dream::Memory& m) {
++    if ((c.pr & 0x1FFFFFFFu) - (g_half.step.draw & 0x1FFFFFFFu) < 0x1000u)
++        dream::sh4::refresh_wait().drop = g_half.step.look(m);
++    g_half.view(c, m);
++}
++void half_draw_in(dream::sh4::Ctx&, dream::Memory&) {
++    g_half.draw_from = std::chrono::steady_clock::now();
++    if (g_half.in_logic)
++        g_half.logic_ms += HalfStepHook::since(g_half.logic_from);
++    g_half.in_logic = false;
++}
++void half_draw_out(dream::sh4::Ctx&, dream::Memory& m) {
++    g_half.step.end(m);
++    g_half.draw_ms += HalfStepHook::since(g_half.draw_from);
++    ++g_half.draws;
++}
++void half_pose_in(dream::sh4::Ctx& c, dream::Memory&) { g_half.object = c.r[4]; }
++void half_pose_out(dream::sh4::Ctx& c, dream::Memory& m) {
++    c.r[0] = g_half.step.pose(m, g_half.object, c.r[0]);
++}
++
++// After everything else that hooks the logic function, and --refresh-wait, whose droppable wait is
++// the one the level loop holds its rate with.
++void install_half_step(dream::Memory& m, const std::string& spec) {
++    HalfStepHook& h = g_half;
++    const auto find = [&](std::uint32_t a) { return dream::sh4::find_function(a, &m); };
++    using dream::sh4::override_function;
++    using dream::sh4::scope_function;
++    const bool ok = h.step.parse(spec) && !dream::sh4::refresh_wait().droppable.empty() &&
++                    find(h.step.tick) && find(h.step.camera_fn) && find(h.step.view_fn) &&
++                    scope_function(m, h.step.draw, half_draw_in, half_draw_out) &&
++                    (!h.step.pose_fn || scope_function(m, h.step.pose_fn, half_pose_in, half_pose_out));
++    if (!ok) {
++        std::printf("60 fps: not offered (--half-step is incomplete, or has no --refresh-wait)\n");
++        dream::sh4::refresh_wait().droppable.clear();
++        return;
++    }
++    h.tick = override_function(h.step.tick, half_tick);
++    h.camera = override_function(h.step.camera_fn, half_camera);
++    h.view = override_function(h.step.view_fn, half_view);
++    std::printf("60 fps: offered, two pictures for each pass of the logic (0x%08X)\n", h.step.tick);
++}
++
+ // SpidermanDC-nx: the unlocks show between these two, and are out of sight between the next two.
+ void cheats_menus_in(dream::sh4::Ctx&, dream::Memory& m) { g_cheats.cheats.enter_menus(m, true); }
+ void cheats_menus_out(dream::sh4::Ctx&, dream::Memory& m) { g_cheats.cheats.enter_menus(m, false); }
+@@ -3819,6 +3936,7 @@ int main(int argc, char** argv) {
+     std::string watch;                // SpidermanDC-nx: --watch
+     std::string refresh_wait;         // SpidermanDC-nx: --refresh-wait
+     std::string cheats_arg;           // SpidermanDC-nx: --cheats (install_cheats)
++    std::string half_step;            // SpidermanDC-nx: --half-step (install_half_step)
+     bool vibration = false;           // SpidermanDC-nx: --vibration
+     std::string autosave;             // SpidermanDC-nx: --autosave (install_autosave)
+     std::string widescreen;           // SpidermanDC-nx: --widescreen (install_widescreen)
+@@ -3834,7 +3952,7 @@ int main(int argc, char** argv) {
+     // --suggest-config FILE: the TOML this run earned, ready to paste into the game's config.
+     std::string suggest_config;
+     std::uint64_t screenshot_at = 0, capture_at = 0;
+-    std::uint64_t screenshot_every = 0;
++    std::uint64_t screenshot_every = 0, shots_from = 0, shots_to = ~std::uint64_t{0};
+     unsigned scale = 1;
+     bool scale_given = false;  // SA-nx: otherwise the port menu's resolution
+     std::string play_modules_arg;  // SA-nx: --play-modules W,W,... (pick_target)
+@@ -3990,6 +4108,8 @@ int main(int argc, char** argv) {
+             refresh_wait = argv[++i];
+         else if (!std::strcmp(argv[i], "--vibration"))
+             vibration = true;
++        else if (!std::strcmp(argv[i], "--half-step") && i + 1 < argc)
++            half_step = argv[++i];
+         else if (!std::strcmp(argv[i], "--cheats") && i + 1 < argc)
+             cheats_arg = argv[++i];
+         else if (!std::strcmp(argv[i], "--autosave") && i + 1 < argc)
+@@ -4016,8 +4136,14 @@ int main(int argc, char** argv) {
+             suggest_config = argv[++i];
+         else if (!std::strcmp(argv[i], "--screenshot-at") && i + 1 < argc)
+             screenshot_at = std::strtoull(argv[++i], nullptr, 0);
+-        else if (!std::strcmp(argv[i], "--screenshot-every") && i + 1 < argc)
+-            screenshot_every = std::strtoull(argv[++i], nullptr, 0);
++        else if (!std::strcmp(argv[i], "--screenshot-every") && i + 1 < argc) {
++            char* after = nullptr;
++            screenshot_every = std::strtoull(argv[++i], &after, 0);
++            if (*after == '@')  // SpidermanDC-nx: N@FROM-TO
++                shots_from = std::strtoull(after + 1, &after, 0);
++            if (*after == '-')
++                shots_to = std::strtoull(after + 1, nullptr, 0);
++        }
+         else if (!std::strcmp(argv[i], "--capture-at") && i + 1 < argc)
+             capture_at = std::strtoull(argv[++i], nullptr, 0);
+         else if (!std::strcmp(argv[i], "--rtc-seed") && i + 1 < argc)
+@@ -4558,6 +4684,8 @@ int main(int argc, char** argv) {
+         live->window.set_present_mode(present_mode);
+         live->screenshot_at = screenshot_at;
+         live->screenshot_every = screenshot_every;
++        live->shots_from = shots_from;
++        live->shots_to = shots_to;
+         live->capture_at = capture_at;
+         live->letterbox_fill = letterbox_fill;
+         live->oit_ab_s = oit_ab_s;
+@@ -5043,6 +5171,8 @@ int main(int argc, char** argv) {
+             }
+             if (!cheats_arg.empty())
+                 install_cheats(sys.memory, cheats_arg);
++            if (!half_step.empty())
++                install_half_step(sys.memory, half_step);
+             if (!sofdec_server.empty())
+                 install_sofdec_server(sys.memory, sofdec_server);
+             // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...] (idle_skip.h).
+diff --git a/runtime/include/dream/runtime/half_step.h b/runtime/include/dream/runtime/half_step.h
+new file mode 100644
+index 0000000..6926821
+--- /dev/null
++++ b/runtime/include/dream/runtime/half_step.h
+@@ -0,0 +1,329 @@
++// SpidermanDC-nx: 60 pictures a second from a game whose logic runs 30 times a second (--half-step
++// in the launcher). The logic keeps its own rate, so nothing in the game can run fast. After each of
++// its passes the guest draws twice: first with everything half way from where it was to where it is,
++// then, with logic and camera left out, where it is. Both pictures are drawn by the guest from its
++// own models. Each picture is shown one refresh later than without it, at most.
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <string>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++namespace dream {
++
++struct HalfStep {
++    // Where things are in the guest. Positions are three 32-bit words, angles three 16-bit ones with
++    // 4096 to a turn, matrices nine 16-bit ones.
++    std::uint32_t tick = 0, draw = 0, view_fn = 0, camera_fn = 0, camera_list = 0, pose_fn = 0;
++    std::uint32_t counter = 0;             // refreshes so far
++    std::uint32_t scene = 0, scene_offset = 0;  // see parse
++    std::uint32_t view = 0, view_pos[2] = {}, view_matrix = 0, view_far = 0;
++    std::vector<std::uint32_t> lists;
++    std::uint32_t next = 0, pos = 0, angles = 0, id = 0, far = 0;
++    std::uint32_t super_flag = 0, super_angles = 0;
++    std::uint32_t model = 0, models = 0, model_size = 0, model_parts = 0;
++    std::uint32_t own_flag = 0, own_pose = 0;
++    std::uint32_t scratch = 0, scratch_size = 0;
++
++    bool on = false;    // the player's choice
++    bool late = false;  // the host is behind: one picture a pass, as without this
++    struct Stats {
++        std::uint64_t passes = 0, halves = 0, cancelled = 0, moved = 0, poses = 0;
++    } stats;
++
++    // Comma-separated KEY=VALUE, numbers in C notation:
++    //   tick, draw   the guest's logic and drawing functions, called in turn by its level loop
++    //   view         the function in `draw` that takes up the camera, after the camera has moved
++    //   camera=F@L   the function in `draw` that moves the camera, when called with L in r4
++    //   counter      the word that counts refreshes
++    //   scene=P+O    no second picture while the word at (the pointer at P) + O is not 0
++    //   block=A, blockpos=O (twice), blockmatrix=O, blockfar=N   the camera's block
++    //   list=A       a pointer to a list of objects (repeated); next, pos, angles, id: offsets in them
++    //   far          a move of more than this is a jump, not a movement
++    //   super=F@O    objects with F in their first halfword have angles at O too
++    //   pose=F, model=O, models=A, modelsize=N, parts=O   F(object in r4) gives its pose, 24 bytes a
++    //                part; the byte at O picks a model; the word before what it points to at `parts`
++    //                is the number of parts
++    //   own=F@O      objects with F in their first halfword have a pointer to their pose at O, which
++    //                the guest draws without calling the function of `pose`
++    //   scratch=A+N  N bytes of guest memory nobody uses, for the poses
++    bool parse(const std::string& spec) {
++        unsigned view_positions = 0;
++        for (std::size_t at = 0; at < spec.size();) {
++            const std::size_t end = std::min(spec.find(',', at), spec.size());
++            const std::string one = spec.substr(at, end - at);
++            at = end + 1;
++            const auto eq = one.find('=');
++            if (eq == std::string::npos)
++                return false;
++            const std::string key = one.substr(0, eq);
++            char* after = nullptr;
++            const auto v = static_cast<std::uint32_t>(std::strtoul(one.c_str() + eq + 1, &after, 0));
++            std::uint32_t second = 0;
++            if (*after == '@' || *after == '+')
++                second = static_cast<std::uint32_t>(std::strtoul(after + 1, &after, 0));
++            if (*after)
++                return false;
++            if (key == "tick") tick = v;
++            else if (key == "draw") draw = v;
++            else if (key == "view") view_fn = v;
++            else if (key == "camera") camera_fn = v, camera_list = second;
++            else if (key == "counter") counter = v;
++            else if (key == "scene") scene = v, scene_offset = second;
++            else if (key == "block") view = v;
++            else if (key == "blockpos" && view_positions < 2) view_pos[view_positions++] = v;
++            else if (key == "blockmatrix") view_matrix = v;
++            else if (key == "blockfar") view_far = v;
++            else if (key == "list") lists.push_back(v);
++            else if (key == "next") next = v;
++            else if (key == "pos") pos = v;
++            else if (key == "angles") angles = v;
++            else if (key == "id") id = v;
++            else if (key == "far") far = v;
++            else if (key == "super") super_flag = v, super_angles = second;
++            else if (key == "pose") pose_fn = v;
++            else if (key == "model") model = v;
++            else if (key == "models") models = v;
++            else if (key == "modelsize") model_size = v;
++            else if (key == "parts") model_parts = v;
++            else if (key == "own") own_flag = v, own_pose = second;
++            else if (key == "scratch") scratch = v, scratch_size = second;
++            else return false;
++        }
++        return tick && draw && view_fn && camera_fn && counter && view && view_positions == 2 &&
++               view_matrix && !lists.empty() && next && pos && far &&
++               (!pose_fn || (models && model_size && scratch && scratch_size));
++    }
++
++    // At the start of the logic function. True: leave it out, this pass only draws. The same answer
++    // however often the guest starts the function again within a pass.
++    template <class M>
++    bool begin(M& m) {
++        if (!drawn_)
++            return extra_;
++        drawn_ = false;
++        const std::uint32_t now = m.read32(counter);
++        // A first picture that took two refreshes has used up the second one's time.
++        extra_ = on && pending_ && now - ticked_ < 2;
++        stats.cancelled += pending_ && !extra_;
++        pending_ = false;
++        if (!extra_) {
++            consecutive_ = now - ticked_ <= 8;
++            ticked_ = now;
++            ++stats.passes;
++        }
++        return extra_;
++    }
++
++    bool skips_camera(std::uint32_t r4) const { return extra_ && r4 == camera_list; }
++
++    // When the drawing takes up the camera. True: the level loop must not wait out this pass.
++    template <class M>
++    bool look(M& m) {
++        if (looked_)
++            return paired_;
++        looked_ = true;
++        if (extra_)
++            return paired_ = true;
++        paired_ = blending_ = false;
++        if (!on) {
++            was_.clear(), is_.clear(), poses_.clear();
++            has_view_ = false;
++            return false;
++        }
++        const std::uint32_t object = scene ? m.read32(scene) : 0;
++        paired_ = !late && !(scene && (!object || m.read32(object + scene_offset) != 0));
++        ++step_;
++        scratch_used_ = 0;
++        was_.swap(is_);
++        const View before = seen_;
++        const bool had = has_view_ && consecutive_;
++        read(m);
++        // Even with nowhere to come from, a pass that gives up its wait owes a second picture.
++        pending_ = paired_;
++        blending_ = paired_ && had;
++        for (const auto& [at, o] : is_)
++            if (own_flag && (m.read16(at) & own_flag) != 0) {
++                const std::uint32_t own = m.read32(at + own_pose), half = pose(m, at, own);
++                if (half != own)
++                    put(m, at + own_pose, half, own, true);
++            }
++        if (!blending_)
++            return paired_;
++        ++stats.halves;
++        half_view(m, before);
++        for (const auto& [at, o] : is_) {
++            const auto w = was_.find(at);
++            if (w == was_.end() || w->second.id != o.id || !near(w->second.p, o.p, far))
++                continue;
++            const std::size_t n = undo_.size();
++            for (unsigned i = 0; i < 3; ++i) {
++                put32(m, at + pos + 4 * i, w->second.p[i], o.p[i]);
++                if (angles)
++                    put_angle(m, at + angles + 2 * i, w->second.a[i], o.a[i]);
++                if (o.super)
++                    put_angle(m, at + super_angles + 2 * i, w->second.s[i], o.s[i]);
++            }
++            stats.moved += undo_.size() != n;
++        }
++        return true;
++    }
++
++    // `pose` is what the pose function returned for `object`: what it should return instead.
++    template <class M>
++    std::uint32_t pose(M& m, std::uint32_t object, std::uint32_t pose) {
++        if (!on || !looked_ || extra_ || !ram(object) || !ram(pose))
++            return pose;
++        const std::uint8_t which = m.read8(object + model);
++        const std::uint32_t table = m.read32(models + which * model_size + model_parts);
++        const std::uint32_t parts = ram(table) ? m.read32(table - 4) : 0;
++        if (parts == 0 || parts > 64)
++            return pose;
++        Pose& p = poses_[object];
++        if (p.step != step_) {
++            if (p.step + 1 == step_ && p.which == which && p.is.size() == parts * 12)
++                p.was.swap(p.is);
++            else
++                p.was.clear();
++            p.is.resize(parts * 12);
++            for (std::uint32_t i = 0; i < parts * 12; ++i)
++                p.is[i] = static_cast<std::int16_t>(m.read16(pose + 2 * i));
++            p.step = step_, p.which = which;
++        }
++        if (!blending_ || p.was.size() != p.is.size())
++            return pose;
++        if (p.half_step == step_)
++            return p.half;
++        if (scratch_used_ + parts * 24 > scratch_size)
++            return pose;
++        const std::uint32_t to = scratch + scratch_used_;
++        scratch_used_ += parts * 24;
++        p.half = to, p.half_step = step_;
++        for (std::uint32_t i = 0; i < parts * 12; ++i)
++            m.write16(to + 2 * i, static_cast<std::uint16_t>((p.was[i] + p.is[i]) >> 1));
++        ++stats.poses;
++        return to;
++    }
++
++    // When the drawing function has returned.
++    template <class M>
++    void end(M& m) {
++        for (const Undo& u : undo_) {  // what the drawing itself changed stays
++            if (u.wide && m.read32(u.at) == u.put)
++                m.write32(u.at, u.was);
++            else if (!u.wide && m.read16(u.at) == u.put)
++                m.write16(u.at, static_cast<std::uint16_t>(u.was));
++        }
++        undo_.clear();
++        drawn_ = true;
++        looked_ = blending_ = false;
++    }
++
++private:
++    struct Object {
++        std::uint32_t id;
++        std::int32_t p[3];
++        std::int16_t a[3], s[3];
++        bool super;
++    };
++    struct View {
++        std::int32_t p[3];
++        std::int16_t m[9];
++    };
++    struct Pose {
++        std::uint64_t step = 0, half_step = 0;
++        std::uint32_t half = 0;  // where the half way pose of half_step is
++        std::uint8_t which = 0;
++        std::vector<std::int16_t> was, is;
++    };
++    struct Undo {
++        std::uint32_t at, put, was;
++        bool wide;
++    };
++    std::unordered_map<std::uint32_t, Object> was_, is_;
++    std::unordered_map<std::uint32_t, Pose> poses_;
++    std::vector<Undo> undo_;
++    View seen_{};
++    std::uint64_t step_ = 1;
++    std::uint32_t ticked_ = 0, scratch_used_ = 0;
++    bool drawn_ = true, looked_ = false, extra_ = false, pending_ = false, paired_ = false;
++    bool blending_ = false, has_view_ = false, consecutive_ = false;
++
++    static bool ram(std::uint32_t a) {
++        return (a & 0x1FFFFFFFu) - 0x0C000010u < 0x00FFF000u && a % 4 == 0;
++    }
++    static bool near(const std::int32_t* a, const std::int32_t* b, std::uint32_t limit) {
++        for (unsigned i = 0; i < 3; ++i)
++            if (std::llabs(static_cast<long long>(a[i]) - b[i]) > limit)
++                return false;
++        return true;
++    }
++
++    template <class M>
++    void read(M& m) {
++        is_.clear();
++        const auto s16 = [&](std::uint32_t a) { return static_cast<std::int16_t>(m.read16(a)); };
++        for (const std::uint32_t list : lists) {
++            std::uint32_t at = m.read32(list);
++            for (unsigned n = 0; ram(at) && n < 4096; ++n, at = m.read32(at + next)) {
++                Object o{};
++                o.id = m.read32(at + id);
++                o.super = super_flag && (m.read16(at) & super_flag) != 0;
++                for (unsigned i = 0; i < 3; ++i) {
++                    o.p[i] = static_cast<std::int32_t>(m.read32(at + pos + 4 * i));
++                    o.a[i] = angles ? s16(at + angles + 2 * i) : std::int16_t{0};
++                    o.s[i] = o.super ? s16(at + super_angles + 2 * i) : std::int16_t{0};
++                }
++                is_[at] = o;
++            }
++        }
++        for (unsigned i = 0; i < 3; ++i)
++            seen_.p[i] = static_cast<std::int32_t>(m.read32(view + view_pos[0] + 4 * i));
++        for (unsigned i = 0; i < 9; ++i) seen_.m[i] = s16(view + view_matrix + 2 * i);
++        has_view_ = true;
++    }
++
++    // A cut is a jump, or a turn of more than about 40 degrees.
++    template <class M>
++    void half_view(M& m, const View& was) {
++        if (!near(was.p, seen_.p, view_far))
++            return;
++        for (unsigned r = 0; r < 3; ++r) {
++            long long dot = 0;
++            for (unsigned i = 0; i < 3; ++i) dot += static_cast<long long>(was.m[3 * r + i]) * seen_.m[3 * r + i];
++            if (dot < 4096LL * 4096 * 3 / 4)
++                return;
++        }
++        for (const std::uint32_t to : view_pos)
++            for (unsigned i = 0; i < 3; ++i) put32(m, view + to + 4 * i, was.p[i], seen_.p[i]);
++        for (unsigned i = 0; i < 9; ++i) {
++            const int half = (was.m[i] + seen_.m[i]) >> 1;
++            if (half != seen_.m[i])
++                put(m, view + view_matrix + 2 * i, static_cast<std::uint16_t>(half),
++                    static_cast<std::uint16_t>(seen_.m[i]), false);
++        }
++    }
++    template <class M>
++    void put32(M& m, std::uint32_t at, std::int32_t was, std::int32_t is) {
++        const auto half = static_cast<std::int32_t>((static_cast<long long>(was) + is) >> 1);
++        if (half != is)
++            put(m, at, static_cast<std::uint32_t>(half), static_cast<std::uint32_t>(is), true);
++    }
++    template <class M>
++    void put_angle(M& m, std::uint32_t at, std::int16_t was, std::int16_t is) {
++        const int d = ((is - was + 2048) & 4095) - 2048;  // the short way round
++        if (d / 2 != 0 && std::abs(d) <= 640)
++            put(m, at, static_cast<std::uint16_t>(is - d / 2), static_cast<std::uint16_t>(is), false);
++    }
++    template <class M>
++    void put(M& m, std::uint32_t at, std::uint32_t v, std::uint32_t was, bool wide) {
++        wide ? m.write32(at, v) : m.write16(at, static_cast<std::uint16_t>(v));
++        undo_.push_back({at, v, was, wide});
++    }
++};
++
++}  // namespace dream
+diff --git a/runtime/tests/CMakeLists.txt b/runtime/tests/CMakeLists.txt
+index 269e2e3..4a4e188 100644
+--- a/runtime/tests/CMakeLists.txt
++++ b/runtime/tests/CMakeLists.txt
+@@ -17,6 +17,7 @@ add_executable(dream_runtime_tests
+   test_rtc.cpp
+   test_overlay.cpp
+   test_movie.cpp
++  test_half_step.cpp
+   test_stick_camera.cpp
+   test_vibration_cheats.cpp
+ )
+diff --git a/runtime/tests/test_half_step.cpp b/runtime/tests/test_half_step.cpp
+new file mode 100644
+index 0000000..abea5cf
+--- /dev/null
++++ b/runtime/tests/test_half_step.cpp
+@@ -0,0 +1,241 @@
++// SpidermanDC-nx: two pictures for each pass of a guest's logic (half_step.h).
++#include <map>
++
++#include "doctest.h"
++#include "dream/runtime/half_step.h"
++
++using dream::HalfStep;
++
++namespace {
++struct Ram {
++    std::map<std::uint32_t, std::uint8_t> b;
++    std::uint8_t read8(std::uint32_t a) { return b[a]; }
++    std::uint16_t read16(std::uint32_t a) { return static_cast<std::uint16_t>(b[a] | b[a + 1] << 8); }
++    std::uint32_t read32(std::uint32_t a) {
++        return read16(a) | static_cast<std::uint32_t>(read16(a + 2)) << 16;
++    }
++    void write8(std::uint32_t a, std::uint8_t v) { b[a] = v; }
++    void write16(std::uint32_t a, std::uint16_t v) {
++        b[a] = static_cast<std::uint8_t>(v), b[a + 1] = static_cast<std::uint8_t>(v >> 8);
++    }
++    void write32(std::uint32_t a, std::uint32_t v) {
++        write16(a, static_cast<std::uint16_t>(v)), write16(a + 2, static_cast<std::uint16_t>(v >> 16));
++    }
++};
++constexpr std::uint32_t kObject = 0x8C100000, kCount = 0x8C200000, kView = 0x8C300000;
++constexpr std::uint32_t kPose = 0x8C400000, kPlayer = 0x8C200010;
++const char* const kSpec =
++    "tick=1,draw=2,view=3,camera=4@0x8C200020,counter=0x8C200000,scene=0x8C200010+424,"
++    "block=0x8C300000,blockpos=4,blockpos=72,blockmatrix=52,blockfar=300,list=0x8C200010,next=28,"
++    "pos=4,angles=16,id=60,far=0x12C000,super=2@352,pose=5,model=27,models=0x8C500000,modelsize=64,"
++    "parts=16,scratch=0x8C002000+100,own=4@384";
++
++struct Game {
++    Ram m;
++    HalfStep h;
++    std::uint32_t refresh = 100;
++    Game() {
++        REQUIRE(h.parse(kSpec));
++        h.on = true;
++        m.write32(kPlayer, kObject);
++        m.write16(kObject, 2);
++        m.write32(kObject + 60, 0x1234);
++        m.write8(kObject + 27, 1);
++        m.write32(0x8C500000 + 64 + 16, 0x8C600010);
++        m.write32(0x8C60000C, 2);  // two parts
++        for (unsigned i = 0; i < 3; ++i) m.write16(kView + 52 + 8 * i, 4096);
++    }
++    void place(std::int32_t x, std::int16_t turn, std::int16_t bone, std::int32_t cam) {
++        m.write32(kObject + 4, static_cast<std::uint32_t>(x));
++        m.write16(kObject + 352, static_cast<std::uint16_t>(turn));
++        m.write16(kPose, static_cast<std::uint16_t>(bone));
++        m.write32(kView + 4, static_cast<std::uint32_t>(cam));
++        m.write32(kView + 72, static_cast<std::uint32_t>(cam));
++    }
++    struct Seen {
++        bool extra, paired;
++        std::int32_t x, cam, cam2;
++        std::int16_t turn, bone;
++    };
++    template <class F>
++    Seen pass(F&& logic) {
++        m.write32(kCount, refresh);
++        Seen s{};
++        s.extra = h.begin(m);
++        CHECK(h.begin(m) == s.extra);  // the guest may start the function again
++        if (!s.extra)
++            logic();
++        CHECK(h.skips_camera(0x8C200020) == s.extra);
++        CHECK_FALSE(h.skips_camera(0x8C200024));
++        s.paired = h.look(m);
++        CHECK(h.look(m) == s.paired);
++        const std::uint32_t p = h.pose(m, kObject, kPose);
++        s.x = static_cast<std::int32_t>(m.read32(kObject + 4));
++        s.cam = static_cast<std::int32_t>(m.read32(kView + 4));
++        s.cam2 = static_cast<std::int32_t>(m.read32(kView + 72));
++        s.turn = static_cast<std::int16_t>(m.read16(kObject + 352));
++        s.bone = static_cast<std::int16_t>(m.read16(p));
++        h.end(m);
++        refresh += s.paired ? 1 : 2;
++        return s;
++    }
++};
++}  // namespace
++
++TEST_CASE("half step: each pass of the logic is drawn half way, then where it is") {
++    Game g;
++    int passes = 0;
++    const auto logic = [&] {
++        ++passes;
++        g.place(passes * 1000, static_cast<std::int16_t>(4000 + passes * 100), static_cast<std::int16_t>(passes * 10), passes * 20);
++    };
++    auto first = g.pass(logic);  // nothing to come from yet, but two pictures all the same
++    CHECK(first.x == 1000);
++    CHECK(first.paired);
++    CHECK(g.pass(logic).extra);
++    for (int i = 2; i < 6; ++i) {
++        const auto a = g.pass(logic);
++        CHECK(passes == i);
++        CHECK_FALSE(a.extra);
++        CHECK(a.paired);
++        CHECK(a.x == i * 1000 - 500);
++        CHECK(a.cam == i * 20 - 10);
++        CHECK(a.cam2 == a.cam);
++        CHECK(a.turn == 4000 + i * 100 - 50);
++        CHECK(a.bone == i * 10 - 5);
++        // The logic never sees the half way place.
++        CHECK(g.m.read32(kObject + 4) == static_cast<std::uint32_t>(i * 1000));
++        CHECK(g.m.read16(kPose) == i * 10);
++        const auto b = g.pass(logic);
++        CHECK(passes == i);
++        CHECK(b.extra);
++        CHECK(b.x == i * 1000);
++        CHECK(b.cam == i * 20);
++        CHECK(b.bone == i * 10);
++    }
++    CHECK(g.refresh == 100 + 5 * 2);  // the logic's rate is the same as without
++}
++
++TEST_CASE("half step: jumps, cuts and turns through zero") {
++    Game g;
++    g.pass([&] { g.place(0, 4090, 0, 0); });
++    g.pass([] {});
++    auto s = g.pass([&] { g.place(300 * 4096 + 1, 10, 0, 301); });
++    CHECK(s.x == 300 * 4096 + 1);  // too far: a jump
++    CHECK(s.cam == 301);
++    g.pass([] {});
++    g.pass([&] { g.place(0, 4090, 0, 301); });
++    g.pass([] {});
++    s = g.pass([&] { g.place(0, 10, 0, 301); });
++    CHECK((s.turn & 4095) == 2);  // 4090 to 10 is 16 steps, not 4080
++    g.pass([] {});
++    s = g.pass([&] { g.place(100, 10, 0, 321); g.m.write32(kObject + 60, 9); });
++    CHECK(s.x == 100);  // another object in the same place
++    CHECK(s.cam == 311);
++    g.pass([] {});
++    s = g.pass([&] {  // the camera looks the other way
++        g.place(100, 10, 0, 341);
++        g.m.write16(kView + 52, static_cast<std::uint16_t>(-4096));
++    });
++    CHECK(s.cam == 341);
++}
++
++TEST_CASE("half step: off, in a scene, or with the host behind it is as if it were not there") {
++    Game g;
++    int passes = 0;
++    const auto logic = [&] { ++passes, g.place(passes * 1000, 0, 0, passes); };
++    const auto plain = [&] {
++        for (int i = 0; i < 3; ++i) {
++            const auto s = g.pass(logic);
++            CHECK_FALSE(s.extra);
++            CHECK_FALSE(s.paired);
++            CHECK(s.x == passes * 1000);
++        }
++    };
++    g.h.on = false;
++    plain();
++    g.h.on = true, g.h.late = true;
++    plain();
++    g.h.late = false;
++    g.m.write32(kObject + 424, 1);
++    plain();
++    g.m.write32(kObject + 424, 0);
++    CHECK(g.pass(logic).paired);
++    CHECK(g.pass(logic).extra);
++}
++
++TEST_CASE("half step: a first picture that took too long costs the second, not the game's speed") {
++    Game g;
++    int passes = 0;
++    const auto logic = [&] { ++passes, g.place(passes * 1000, 0, 0, passes); };
++    g.pass(logic);
++    g.pass(logic);
++    g.pass(logic);
++    ++g.refresh;
++    CHECK_FALSE(g.pass(logic).extra);
++    CHECK(passes == 3);
++    CHECK(g.h.stats.cancelled == 1);
++    // Switched off between the two: the next pass is an ordinary one.
++    g.h.on = false;
++    CHECK_FALSE(g.pass(logic).extra);
++}
++
++TEST_CASE("half step: what the drawing changes itself stays changed") {
++    Game g;
++    g.pass([&] { g.place(0, 0, 0, 0); });
++    g.pass([] {});
++    g.m.write32(kCount, g.refresh);
++    CHECK_FALSE(g.h.begin(g.m));
++    g.place(1000, 0, 0, 0);
++    CHECK(g.h.look(g.m));
++    CHECK(g.m.read32(kObject + 4) == 500);
++    g.m.write32(kObject + 4, 77);
++    g.h.end(g.m);
++    CHECK(g.m.read32(kObject + 4) == 77);
++}
++
++TEST_CASE("half step: an object that holds its own pose") {
++    Game g;
++    int n = 0;
++    std::uint32_t seen = 0;
++    g.m.write16(kObject, 2 | 4);
++    g.m.write32(kObject + 384, kPose);
++    const auto logic = [&] { ++n, g.place(0, 0, static_cast<std::int16_t>(n * 10), 0); };
++    const auto pass = [&] {
++        g.m.write32(kCount, g.refresh);
++        if (!g.h.begin(g.m))
++            logic();
++        g.h.look(g.m);
++        seen = g.m.read32(kObject + 384);
++        const auto bone = g.m.read16(seen);
++        g.h.end(g.m);
++        CHECK(g.m.read32(kObject + 384) == kPose);
++        ++g.refresh;
++        return static_cast<int>(bone);
++    };
++    pass(), pass();
++    for (int i = 2; i < 5; ++i) {
++        CHECK(pass() == i * 10 - 5);
++        CHECK(seen == 0x8C002000);
++        CHECK(pass() == i * 10);
++        CHECK(seen == kPose);
++    }
++    // Two parts take 48 bytes: a third object finds no room in 100, and is drawn as it is.
++    for (std::uint32_t i = 1; i < 3; ++i) {
++        const std::uint32_t at = kObject + i * 0x1000;
++        g.m.write32(at - 0x1000 + 28, at);
++        g.m.write16(at, 2 | 4);
++        g.m.write8(at + 27, 1);
++        g.m.write32(at + 384, kPose);
++    }
++    pass(), pass();
++    const auto poses = g.h.stats.poses;
++    pass();
++    CHECK(g.h.stats.poses == poses + 2);
++}
++
++TEST_CASE("half step: an incomplete argument is refused") {
++    CHECK_FALSE(HalfStep{}.parse("tick=1,draw=2"));
++    CHECK_FALSE(HalfStep{}.parse(std::string(kSpec) + ",nonsense=1"));
++    CHECK_FALSE(HalfStep{}.parse(std::string(kSpec) + ",far=1x"));
++}
