@@ -65,9 +65,10 @@ numbers, marked as such.
 | Audio | AICA: the disc's ARM7 driver in an interpreter on its own thread (core 2), mixer, WSOLA stretch in the sink; ADX streams decoded by the game's own code | **emulated** (ARM7 interpreter) | SA-nx: off the game thread since the atomic interrupt line (lock 18.8% to 0.4%) | four-core mode: the sound thread to core 3 (step 5.5) |
 | Input | Maple controller and VMU emulated at the bus level | emulated device, cheap | negligible in every port | keep; radial dead zone, digital triggers |
 | Right-stick camera | Patch 0058, `--stick-camera`: native code round the game's own follow camera (0x0C0CA760), which runs a second time with the player's heading and pitch while the view is turned; off by default | **native** hook, the game's own camera code | not measured: one extra call of one function per game frame, only while the view is turned | Switch test; then the boss cameras |
+| 16:9 | Patch 0059, `--widescreen`: the renderer draws a wider region; a wrapper widens the side planes of the game's own culling (0x0C1756C0) for that call; off by default | **native** wrapper, the game's own culling and projection | not measured: a third more pixels at the same resolution, a few more objects | Switch test at stock at 1x and 1.5x; then the HUD at the edges if the owner wants it |
 | Saves | VMU image file (`--vmu`), saved when quiet (patch 0031) | emulated device | ZombieRev-nx's per-block writes were 52% of slow samples before 0031 | keep |
 | Disc | GD-ROM through a CHD worker thread, 256-sector LRU with read-ahead | emulated drive, native reads | SA-nx: disc reads up to 11% of the game thread before the cache | check `SPEECH.STR` and movie streaming in the first Switch profile |
-| Port menu | Minus on the Switch, F1 on the PC, the base's 0049 look | native | none | names and rows from port.cmake |
+| Port menu | Minus on the Switch, F1 on the PC, the base's 0049 look; redrawn only on a change (patch 0060) | native | none in play | names and rows from port.cmake |
 
 ## How each piece is planned, and what it borrows
 

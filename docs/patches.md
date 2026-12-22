@@ -194,3 +194,15 @@ A port still on 51a148c compares against the base's commit before b50786c.
 | Patch | What |
 |---|---|
 | 0058 | `--stick-camera FUNCTION:yaw=,pitch=,ticks=,target=[,min=,max=,flipx,flipy]`: replaces the game's follow-camera function with one that calls it, then calls it again with the player's heading and pitch when the right stick has turned the view. The arithmetic is in `runtime/input/stick_camera.h` (tested by `test_stick_camera.cpp`). The right stick reaches the pad's second stick only while the option is on, so recorded input holds it. A CAMERA section in the port menu: on/off, speed, two inversions (`CAMERA_STICK=`, `CAMERA_SPEED=`, `CAMERA_INVERT_X=`, `CAMERA_INVERT_Y=`). `DREAM_TRACE_CAMERA=1` logs the view. Without the argument nothing changes and the rows are hidden. |
+
+## 16:9 (0059, SpidermanDC-nx, 2026-12-22)
+
+| Patch | What |
+|---|---|
+| 0059 | `--widescreen none\|FUNCTION:PLANES`: offers 16:9 in the port menu's SCREEN row (`SCREEN=16:9`). The renderer draws past both sides of the game's 4:3 frame (`render/wide_frame.h`); 2D keeps its place in the middle. Plain full-width strips that touch the top or bottom (letterbox bars, fades) are drawn out to the sides, except in a frame with a full-screen picture. FUNCTION is the guest's function that drops objects outside the view, PLANES its left and right plane normals, turned out to 16:9 for that call only. New translator option `--call-by-table ADDR`: calls to that function go through the table, so the wrapper sees them all; tested by the `calltable` variant of the differential test. Without the arguments nothing changes. |
+
+## Faster port menu (0060, SpidermanDC-nx, 2026-12-22)
+
+| Patch | What |
+|---|---|
+| 0060 | `render/menu_canvas.h`: the port menu is composed in ordinary memory over a kept backdrop and panel, redrawn only when something changed, and copied to the staging buffer once. The controls screen is composed in ordinary memory too, but still redrawn every pass. Same picture, bit for bit. One log line per closing (`port menu: N passes, N drawn, ms each`). Applies to every port. |

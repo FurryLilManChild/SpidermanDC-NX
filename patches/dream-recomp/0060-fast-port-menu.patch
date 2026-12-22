@@ -1,0 +1,499 @@
+diff --git a/render/CMakeLists.txt b/render/CMakeLists.txt
+index 66f56bb..a0fd88a 100644
+--- a/render/CMakeLists.txt
++++ b/render/CMakeLists.txt
+@@ -18,6 +18,7 @@ add_library(dream_render STATIC
+   src/ui_theme.cpp  # DreamBase-NX 0049
+   src/guard_band.cpp  # CT2-nx
+   src/wide_frame.cpp  # SpidermanDC-nx
++  src/menu_canvas.cpp  # SpidermanDC-nx
+ )
+ target_include_directories(dream_render PUBLIC include)
+ target_link_libraries(dream_render PUBLIC dream::runtime)
+diff --git a/render/include/dream/render/menu_canvas.h b/render/include/dream/render/menu_canvas.h
+new file mode 100644
+index 0000000..dc7ff0d
+--- /dev/null
++++ b/render/include/dream/render/menu_canvas.h
+@@ -0,0 +1,41 @@
++// SpidermanDC-nx: the port menu over the stopped game's picture, composed in ordinary memory.
++//
++// The menu used to be drawn from nothing on every pass of the paused loop, straight into the
++// presenter's staging buffer: memory made for the CPU to write once, where the menu's blending
++// reads back every pixel it touches. The look is the same here, bit for bit; only when it is
++// drawn changes. The game's picture with the backdrop and the empty panel is kept as one layer, a
++// button press redraws the rows over a copy of it, and a pass where nothing changed draws nothing.
++#pragma once
++
++#include <cstdint>
++#include <functional>
++#include <string>
++#include <vector>
++
++#include "dream/render/port_menu.h"
++
++namespace dream::render {
++
++class MenuCanvas {
++public:
++    using Under = std::function<void(std::uint32_t*, std::uint32_t, std::uint32_t)>;
++
++    // The picture to show, `width` by `height`. `changed` says whether it differs from the last
++    // one. `source` is read only when the lower layer has to be made again: `source_look` changes
++    // whenever the source's pixels, or what `under` draws on them, would.
++    const std::uint32_t* compose(const PortMenu& menu, const std::uint32_t* source,
++                                 std::uint32_t width, std::uint32_t height,
++                                 const std::string& source_look, const Under& under,
++                                 bool& changed);
++    // The game's picture is back on the screen: start again next time.
++    void reset() noexcept { valid_ = false; }
++
++private:
++    std::vector<std::uint32_t> layer_, picture_;
++    ui::PanelBox box_{};
++    std::string layer_look_, rows_look_;
++    std::uint32_t width_ = 0, height_ = 0;
++    bool valid_ = false;
++};
++
++}  // namespace dream::render
+diff --git a/render/include/dream/render/port_menu.h b/render/include/dream/render/port_menu.h
+index 1b63446..3071e0b 100644
+--- a/render/include/dream/render/port_menu.h
++++ b/render/include/dream/render/port_menu.h
+@@ -106,6 +106,16 @@ public:
+ 
+     void draw(std::uint32_t* rgba, unsigned pitch, unsigned width, unsigned height) const;
+ 
++    // SpidermanDC-nx: draw() in its two parts, for MenuCanvas (menu_canvas.h): the backdrop and
++    // the empty panel, then the rows on it. Each look is a text that changes whenever that part
++    // would be drawn differently at the same size: anything new either part reads goes in it.
++    ui::PanelBox draw_panel(std::uint32_t* rgba, unsigned pitch, unsigned width,
++                            unsigned height) const;
++    void draw_rows(std::uint32_t* rgba, unsigned pitch, unsigned width, unsigned height,
++                   const ui::PanelBox& p) const;
++    std::string panel_look(unsigned width, unsigned height) const;
++    std::string rows_look() const;
++
+     // For the footer: what the buttons are called on this platform.
+     std::string help = "ARROWS MOVE AND CHANGE, RETURN CHOOSES, ESCAPE RESUMES";
+     // DreamBase-NX 0049: the footer's button badges. The PC's keys by default; the Switch layer
+@@ -145,6 +155,13 @@ private:
+     };
+     static const Item kLayout[];
+     static const std::size_t kLayoutCount;
++    struct Shape {
++        bool labels;     // the section names fit
++        int full, view;  // the rows' whole height, and how much of it the panel shows
++    };
++    Shape shape(const ui::Metrics& m, unsigned height) const;
++    bool section_used(std::size_t i) const;
++    static int gap_height(const ui::Metrics& m);
+     bool visible(int row) const {
+         if (row == kSnapshot)
+             return show_snapshot;
+diff --git a/render/src/menu_canvas.cpp b/render/src/menu_canvas.cpp
+new file mode 100644
+index 0000000..40ef480
+--- /dev/null
++++ b/render/src/menu_canvas.cpp
+@@ -0,0 +1,36 @@
++// SpidermanDC-nx: see menu_canvas.h.
++#include "dream/render/menu_canvas.h"
++
++#include <cstddef>
++#include <utility>
++
++namespace dream::render {
++
++const std::uint32_t* MenuCanvas::compose(const PortMenu& menu, const std::uint32_t* source,
++                                         std::uint32_t width, std::uint32_t height,
++                                         const std::string& source_look, const Under& under,
++                                         bool& changed) {
++    std::string layer_look = source_look + '\n' + menu.panel_look(width, height);
++    std::string rows_look = menu.rows_look();
++    const bool new_layer =
++        !valid_ || width != width_ || height != height_ || layer_look != layer_look_;
++    changed = new_layer || rows_look != rows_look_;
++    if (!changed)
++        return picture_.data();
++    if (new_layer) {
++        layer_.assign(source, source + static_cast<std::size_t>(width) * height);
++        if (under)
++            under(layer_.data(), width, height);
++        box_ = menu.draw_panel(layer_.data(), width, width, height);
++    }
++    picture_ = layer_;
++    menu.draw_rows(picture_.data(), width, width, height, box_);
++    layer_look_ = std::move(layer_look);
++    rows_look_ = std::move(rows_look);
++    width_ = width;
++    height_ = height;
++    valid_ = true;
++    return picture_.data();
++}
++
++}  // namespace dream::render
+diff --git a/render/src/port_menu.cpp b/render/src/port_menu.cpp
+index 327e6d1..4e81a2b 100644
+--- a/render/src/port_menu.cpp
++++ b/render/src/port_menu.cpp
+@@ -267,45 +267,79 @@ PortMenu::Action PortMenu::back() {
+ // DreamBase-NX 0049: drawn in the shared theme (ui_theme.h). The rows are grouped under section
+ // labels; when the frame is too short for every row and label, the labels go first, and if it is
+ // still too short the list scrolls with the cursor.
+-void PortMenu::draw(std::uint32_t* rgba, unsigned pitch, unsigned width, unsigned height) const {
+-    if (!open_ || !rgba || width == 0 || height == 0)
+-        return;
+-    const ui::Frame f{rgba, pitch, width, height};
+-    const ui::Metrics m = ui::metrics(f, false);
+-    const int s = static_cast<int>(m.s);
+-
+-    const Item* const kItems = kLayout;
+-    // A label is shown only when a row under it is.
+-    auto section_used = [&](std::size_t i) {
+-        for (std::size_t j = i + 1; j < kLayoutCount && kItems[j].row >= 0; ++j)
+-            if (visible(kItems[j].row))
+-                return true;
+-        return false;
+-    };
+-    const int gap_h = s * 4;  // before QUIT GAME
++PortMenu::Shape PortMenu::shape(const ui::Metrics& m, unsigned height) const {
+     auto content_height = [&](bool labels) {
+         int total = 0;
+         for (std::size_t i = 0; i < kLayoutCount; ++i) {
+-            const Item& it = kItems[i];
++            const Item& it = kLayout[i];
+             if (it.row >= 0)
+                 total += visible(it.row) ? m.row_h : 0;
+             else if (it.row == -2)
+-                total += gap_h;
++                total += gap_height(m);
+             else if (labels && section_used(i))
+                 total += m.section_h;
+         }
+         return total;
+     };
+     const int room = static_cast<int>(height) - m.pad * 4 - m.header_h - m.footer_h;
+-    const bool labels = content_height(true) <= room;
+-    const int full = content_height(labels);
+-    const int view = std::min(full, std::max(m.row_h, room));
++    Shape s;
++    s.labels = content_height(true) <= room;
++    s.full = content_height(s.labels);
++    s.view = std::min(s.full, std::max(m.row_h, room));
++    return s;
++}
+ 
++// A label is shown only when a row under it is.
++bool PortMenu::section_used(std::size_t i) const {
++    for (std::size_t j = i + 1; j < kLayoutCount && kLayout[j].row >= 0; ++j)
++        if (visible(kLayout[j].row))
++            return true;
++    return false;
++}
++
++// Before QUIT GAME.
++int PortMenu::gap_height(const ui::Metrics& m) { return static_cast<int>(m.s) * 4; }
++
++void PortMenu::draw(std::uint32_t* rgba, unsigned pitch, unsigned width, unsigned height) const {
++    if (!open_ || !rgba || width == 0 || height == 0)
++        return;
++    draw_rows(rgba, pitch, width, height, draw_panel(rgba, pitch, width, height));
++}
++
++std::string PortMenu::panel_look(unsigned width, unsigned height) const {
++    const ui::Frame f{nullptr, width, width, height};
++    std::string look = std::to_string(shape(ui::metrics(f, false), height).view) + '\n' + help;
++    for (const ui::Hint& h : hints)
++        look += '\n' + h.key + '\t' + h.text + '\t' + std::to_string(h.colour);
++    return look;
++}
++
++std::string PortMenu::rows_look() const {
++    std::string look = options_.to_text() + std::to_string(row_) + ' ' + std::to_string(snapshots);
++    for (const bool b : {show_snapshot, show_render_ahead, show_camera, offer_wide, clock_})
++        look += b ? '1' : '0';
++    return look;
++}
++
++ui::PanelBox PortMenu::draw_panel(std::uint32_t* rgba, unsigned pitch, unsigned width,
++                                  unsigned height) const {
++    const ui::Frame f{rgba, pitch, width, height};
++    const ui::Metrics m = ui::metrics(f, false);
+     // A caller that sets only `help` gets it as one line of text.
+     const std::vector<ui::Hint> help_line{{"", help, 0}};
+-    const ui::PanelBox p = ui::panel(f, m, s * 260, view, DREAM_PORT_BANNER, "PORT MENU",
+-                                     DREAM_PORT_APP, DREAM_PORT_VERSION,
+-                                     hints.empty() ? help_line : hints);
++    return ui::panel(f, m, static_cast<int>(m.s) * 260, shape(m, height).view, DREAM_PORT_BANNER,
++                     "PORT MENU", DREAM_PORT_APP, DREAM_PORT_VERSION,
++                     hints.empty() ? help_line : hints);
++}
++
++void PortMenu::draw_rows(std::uint32_t* rgba, unsigned pitch, unsigned width, unsigned height,
++                         const ui::PanelBox& p) const {
++    const ui::Frame f{rgba, pitch, width, height};
++    const ui::Metrics m = ui::metrics(f, false);
++    const int s = static_cast<int>(m.s);
++    const Item* const kItems = kLayout;
++    const int gap_h = gap_height(m);
++    const auto [labels, full, view] = shape(m, height);
+ 
+     // Where the cursor's row sits in the whole list, to scroll it into view.
+     int sel_top = 0;
+diff --git a/render/src/ui_theme.cpp b/render/src/ui_theme.cpp
+index bc4cd60..177f3cb 100644
+--- a/render/src/ui_theme.cpp
++++ b/render/src/ui_theme.cpp
+@@ -75,7 +75,17 @@ void round_rect(const Frame& f, int x, int y, int w, int h, int radius, Colour c
+         u32* line = f.rgba + static_cast<std::size_t>(py) * f.pitch;
+         const u32 col = colour_at(py - y, h);
+         const bool corner_row = py < y + ri || py >= y + h - ri;
++        // SpidermanDC-nx: the inside of a plain row, wholly covered, in a loop of its own that the
++        // compiler can vectorize (the port menu's panel is most of the screen).
++        const int in0 = std::max(c.x0, x + 1), in1 = std::min(c.x1, x + w - 1);
++        if (!corner_row)
++            for (int px = in0; px < in1; ++px)
++                blend(line[px], col, 1.f);
+         for (int px = c.x0; px < c.x1; ++px) {
++            if (!corner_row && px == in0 && in0 < in1) {
++                px = in1 - 1;
++                continue;
++            }
+             float cover = 1.f;
+             if (corner_row || px < x + 1 || px >= x + w - 1)
+                 cover = clamp01(0.5f - round_rect_distance(fl(px) + 0.5f, fl(py) + 0.5f, cx, cy, hw, hh, r));
+diff --git a/render/tests/test_port_menu.cpp b/render/tests/test_port_menu.cpp
+index 5f59aee..e89ab0d 100644
+--- a/render/tests/test_port_menu.cpp
++++ b/render/tests/test_port_menu.cpp
+@@ -1,9 +1,12 @@
+ // The port menu (SA-nx): options round-trip through their file, a damaged file falls back to
+ // defaults, and the menu moves, changes and closes as the footer says.
+ #include <cstdint>
++#include <algorithm>
++#include <utility>
+ #include <vector>
+ 
+ #include "dream/render/port_menu.h"
++#include "dream/render/menu_canvas.h"
+ 
+ #include "doctest.h"
+ 
+@@ -253,3 +256,57 @@ TEST_CASE("port menu: 16:9 is a choice only where the launcher offers it") {
+         CHECK(m.options().screen == (offered ? 2 : 1));
+     }
+ }
++
++TEST_CASE("port menu: the canvas shows exactly what draw() draws, and draws only on a change") {
++    // A long walk over every row and value, at sizes with and without scrolling and labels.
++    for (const auto& [w, h] : {std::pair{640u, 480u}, {854u, 480u}, {960u, 720u}, {640u, 240u}}) {
++        std::vector<std::uint32_t> source(std::size_t{w} * h), want;
++        for (std::size_t i = 0; i < source.size(); ++i)
++            source[i] = 0xFF000000u | static_cast<std::uint32_t>(i * 2654435761u >> 8);
++        int unders = 0;
++        const auto under = [&](std::uint32_t* px, std::uint32_t, std::uint32_t) {
++            px[0] = 0xFFFFFFFFu;
++            ++unders;
++        };
++        PortMenu m;
++        m.show_camera = m.show_render_ahead = m.offer_wide = m.show_snapshot = true;
++        m.open(PortOptions{}, true);
++        MenuCanvas canvas;
++        unsigned rng = 1;
++        int wrong = 0, missed = 0, idle_draws = 0;
++        for (int step = 0; step < 120; ++step) {
++            rng = rng * 1103515245u + 12345u;
++            const unsigned act = (rng >> 16) % 8;
++            if (act < 4)
++                m.move(act == 0 ? -1 : 1);
++            else if (act < 7)
++                m.adjust(act == 4 ? -1 : 1);
++            else if (step % 3 == 0)
++                m.snapshots++;
++            else if (step % 3 == 1)
++                m.hints.back().text += "X";
++            const std::vector<std::uint32_t> before = want;
++            want = source;
++            want[0] = 0xFFFFFFFFu;
++            m.draw(want.data(), w, w, h);
++            bool changed = false;
++            const std::uint32_t* got = canvas.compose(m, source.data(), w, h, "a", under, changed);
++            wrong += !std::equal(want.begin(), want.end(), got);
++            missed += !changed && want != before;
++            canvas.compose(m, source.data(), w, h, "a", under, changed);
++            idle_draws += changed;
++        }
++        CHECK(wrong == 0);
++        CHECK(missed == 0);
++        CHECK(idle_draws == 0);
++        // A new picture under the menu, or a reset, makes the lower layer again.
++        const int made = unders;
++        bool changed = false;
++        canvas.compose(m, source.data(), w, h, "b", under, changed);
++        CHECK(changed);
++        canvas.reset();
++        canvas.compose(m, source.data(), w, h, "b", under, changed);
++        CHECK(changed);
++        CHECK(unders == made + 2);
++    }
++}
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index d9e1c0b..a31cda6 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -130,6 +130,7 @@ WidescreenHook g_widescreen;
+ #include "dream/render/framebuffer.h"
+ #include "dream/render/input_menu.h"
+ #include "dream/render/port_identity.h"
++#include "dream/render/menu_canvas.h"
+ #include "dream/render/port_menu.h"
+ #include "dream/render/overlay.h"
+ #include "dream/render/vk/offscreen.h"
+@@ -1179,6 +1180,7 @@ struct Live {
+         // DreamBase-NX (51ca276): while a render to texture holds the last frame, the window
+         // takes the held copy through the CPU path; the colour image has the texture in it.
+         if (from_renderer && gpu_present && !holding_frame && !menu.is_open() && !port.is_open()) {
++            port_canvas.reset();
+             presenter.copy_from(cmd, off_->colour_image(), shown.width, shown.height);
+             if (g_movie_hooked)
+                 if (const dream::movie::Frame* f = g_movie.picture())
+@@ -1201,19 +1203,48 @@ struct Live {
+         // picture. Deliberately not into the buffers screenshot() and capture() read: F12 and F11
+         // are meant to produce the game's own pixels, which is what makes one comparable with
+         // another and usable as a reference image.
+-        if (show_fps || menu.is_open() || port.is_open())
+-            presenter.upload(cmd, source, shown.width, shown.height,
+-                             [this](std::uint32_t* px, std::uint32_t w, std::uint32_t h) {
+-                                 if (show_fps)
+-                                     draw_counter(px, w, h);
+-                                 // Last, so the screen sits over the counter rather than under it.
+-                                 if (menu.is_open())
+-                                     menu.draw(px, w, w, h, window.devices());
+-                                 if (port.is_open())
+-                                     port.draw(px, w, w, h);
+-                             });
+-        else
++        // SpidermanDC-nx: the menus are composed in ordinary memory (menu_canvas.h) and copied to
++        // the staging buffer once: that buffer is made for the CPU to write, and blending in it
++        // reads every pixel back. With the port menu up and nothing changed, the presenter's image
++        // already holds the picture and is only shown again.
++        const auto count = [this](std::uint32_t* px, std::uint32_t w, std::uint32_t h) {
++            if (show_fps)
++                draw_counter(px, w, h);
++        };
++        const dream::movie::Frame* movie_now = g_movie_hooked ? g_movie.picture() : nullptr;
++        if (port.is_open() && !menu.is_open()) {
++            const std::string look = std::to_string(from_renderer) + ' ' +
++                                     std::to_string(rendered) + ' ' +
++                                     std::to_string(guest_frame) + ' ' +
++                                     std::to_string(movie_now ? movie_now->serial : 0) +
++                                     (show_fps ? counter_line() : std::string());
++            const auto from = std::chrono::steady_clock::now();
++            bool changed = false;
++            const std::uint32_t* picture = port_canvas.compose(port, source, shown.width,
++                                                               shown.height, look, count, changed);
++            if (changed)
++                presenter.upload(cmd, picture, shown.width, shown.height);
++            const std::uint64_t ns = ns_since(from);
++            ++menu_passes;
++            if (changed) {
++                ++menu_draws;
++                menu_draw_ns += ns;
++                menu_draw_worst_ns = std::max(menu_draw_worst_ns, ns);
++            }
++        } else {
++            port_canvas.reset();
++            if (show_fps || menu.is_open()) {
++                menu_scratch.assign(source,
++                                    source + static_cast<std::size_t>(shown.width) * shown.height);
++                count(menu_scratch.data(), shown.width, shown.height);
++                // Last, so the screen sits over the counter rather than under it.
++                if (menu.is_open())
++                    menu.draw(menu_scratch.data(), shown.width, shown.width, shown.height,
++                              window.devices());
++                source = menu_scratch.data();
++            }
+             presenter.upload(cmd, source, shown.width, shown.height);
++        }
+         finish_present(image, cmd);
+         return true;
+     }
+@@ -1572,6 +1603,19 @@ struct Live {
+             std::fprintf(stderr, "cannot write the options to %s\n", options_path.c_str());
+     }
+ 
++    // How the port menu ran, once per closing: the time a change took to draw and hand over.
++    void log_menu() {
++        if (menu_passes)
++            std::printf("port menu: %llu passes, %llu drawn, %.1f ms each, worst %.1f ms (%ux%u)\n",
++                        static_cast<unsigned long long>(menu_passes),
++                        static_cast<unsigned long long>(menu_draws),
++                        menu_draws ? static_cast<double>(menu_draw_ns) / 1e6 /
++                                         static_cast<double>(menu_draws) : 0.0,
++                        static_cast<double>(menu_draw_worst_ns) / 1e6, shown.width, shown.height);
++        std::fflush(stdout);
++        menu_passes = menu_draws = menu_draw_ns = menu_draw_worst_ns = 0;
++    }
++
+     void open_port() {
+         port.show_render_ahead = render_overlap;
+         port.show_camera = g_stick_camera.hooked;
+@@ -1591,6 +1635,7 @@ struct Live {
+ 
+     void close_port() {
+         port.close();
++        log_menu();
+         rearm_escape = true;
+         if (port.dirty()) {
+             port.mark_saved();
+@@ -1620,6 +1665,7 @@ struct Live {
+         if (act == A::Close || act == A::Controls || act == A::Quit) {
+             const bool dirty = port.dirty();
+             port.close();
++            log_menu();
+             rearm_escape = true;
+             if (dirty) {
+                 port.mark_saved();
+@@ -1822,6 +1868,16 @@ struct Live {
+     // Drawn into the frame the presenter is about to upload, so its size follows --scale and it
+     // stays the same size relative to the picture however the window is resized.
+     void draw_counter(std::uint32_t* px, std::uint32_t w, std::uint32_t h) {
++        const std::string line = counter_line();
++        dream::render::TextStyle style;
++        // One text pixel per two guest pixels at --scale 1, and the same apparent size at every
++        // scale above it, so the counter neither disappears nor swamps the picture.
++        style.scale = std::max(2u, 2u * (w / kGuestWidth));
++        const int margin = static_cast<int>(4 * style.scale);
++        dream::render::draw_text(px, w, w, h, margin, margin, line, style);
++    }
++
++    std::string counter_line() const {
+         char line[112];
+         std::snprintf(line, sizeof line, "%.1f FPS  %.2fX%s%s%s%s%s%s", fps_shown, speed_shown,
+                       present_ab_s_ > 0 ? (present_ab_wait_ ? "  WAIT" : "  NO WAIT") : "",
+@@ -1834,12 +1890,7 @@ struct Live {
+             const std::size_t used = std::strlen(line);
+             std::snprintf(line + used, sizeof line - used, "  TAG %d", g_tags->hidden);
+         }
+-        dream::render::TextStyle style;
+-        // One text pixel per two guest pixels at --scale 1, and the same apparent size at every
+-        // scale above it, so the counter neither disappears nor swamps the picture.
+-        style.scale = std::max(2u, 2u * (w / kGuestWidth));
+-        const int margin = static_cast<int>(4 * style.scale);
+-        dream::render::draw_text(px, w, w, h, margin, margin, line, style);
++        return line;
+     }
+ 
+     void screenshot() {
+@@ -2150,6 +2201,9 @@ struct Live {
+     std::uint64_t fps_frames_at_mark = 0;
+     double fps_guest_at_mark = 0;
+     double fps_shown = 0, speed_shown = 0;
++    dream::render::MenuCanvas port_canvas;    // SpidermanDC-nx: the port menu's picture
++    std::vector<std::uint32_t> menu_scratch;  // the counter's or the controls screen's
++    std::uint64_t menu_passes = 0, menu_draws = 0, menu_draw_ns = 0, menu_draw_worst_ns = 0;
+     bool writeback = false;       // --framebuffer-writeback
+     bool shot_presented = false;  // --screenshot-presented
+     bool have_frame = false, from_renderer = false, reported_error = false;

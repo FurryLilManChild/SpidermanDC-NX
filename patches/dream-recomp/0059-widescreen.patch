@@ -1,0 +1,840 @@
+diff --git a/render/CMakeLists.txt b/render/CMakeLists.txt
+index 6892c67..66f56bb 100644
+--- a/render/CMakeLists.txt
++++ b/render/CMakeLists.txt
+@@ -17,6 +17,7 @@ add_library(dream_render STATIC
+   src/port_menu.cpp  # SA-nx
+   src/ui_theme.cpp  # DreamBase-NX 0049
+   src/guard_band.cpp  # CT2-nx
++  src/wide_frame.cpp  # SpidermanDC-nx
+ )
+ target_include_directories(dream_render PUBLIC include)
+ target_link_libraries(dream_render PUBLIC dream::runtime)
+@@ -25,7 +26,7 @@ add_library(dream::render ALIAS dream_render)
+ 
+ # The device-independent half is tested on every runner, with or without a GPU.
+ if(DREAM_BUILD_TESTS)
+-  add_executable(dream_render_tests tests/test_display_list.cpp tests/test_texture.cpp tests/test_framebuffer.cpp tests/test_tsp.cpp tests/test_background.cpp tests/test_fog.cpp tests/test_overlay.cpp tests/test_input.cpp tests/test_input_menu.cpp tests/test_port_menu.cpp tests/test_guard_band.cpp ${DREAM_ROOT}/runtime/tests/test_main.cpp)
++  add_executable(dream_render_tests tests/test_display_list.cpp tests/test_texture.cpp tests/test_framebuffer.cpp tests/test_tsp.cpp tests/test_background.cpp tests/test_fog.cpp tests/test_overlay.cpp tests/test_input.cpp tests/test_input_menu.cpp tests/test_port_menu.cpp tests/test_guard_band.cpp tests/test_wide_frame.cpp ${DREAM_ROOT}/runtime/tests/test_main.cpp)
+   target_link_libraries(dream_render_tests PRIVATE dream::render)
+   target_include_directories(dream_render_tests SYSTEM PRIVATE ${DREAM_ROOT}/third_party/doctest)
+   dream_target_defaults(dream_render_tests)
+diff --git a/render/include/dream/render/port_menu.h b/render/include/dream/render/port_menu.h
+index 54c5d30..1b63446 100644
+--- a/render/include/dream/render/port_menu.h
++++ b/render/include/dream/render/port_menu.h
+@@ -88,6 +88,7 @@ public:
+     int snapshots = 0;
+     bool show_render_ahead = false;  // SpidermanDC-nx: the RENDER AHEAD row
+     bool show_camera = false;        // SpidermanDC-nx: the CAMERA section
++    bool offer_wide = false;         // SpidermanDC-nx: 16:9 among the SCREEN row's choices
+ 
+     // `can_set_clock`: whether to show the CPU row.
+     void open(const PortOptions& o, bool can_set_clock);
+diff --git a/render/include/dream/render/vk/offscreen.h b/render/include/dream/render/vk/offscreen.h
+index f8dbb95..a330b44 100644
+--- a/render/include/dream/render/vk/offscreen.h
++++ b/render/include/dream/render/vk/offscreen.h
+@@ -119,6 +119,9 @@ public:
+     // (--letterbox-fill); `letterbox_filled` counts the renders it changed.
+     bool letterbox_fill = false;
+     std::uint64_t letterbox_filled = 0;
++    // SpidermanDC-nx: a frame wider than the game's own (wide_frame.h, geometry.left below 0): its
++    // plain full-width strips are drawn out to the sides. How many the last render changed.
++    std::uint32_t last_extended = 0;
+     std::uint64_t cut_ns = 0;  // CT2-nx (switch-test2): time spent cutting, all renders so far
+     // SA-nx: switches for the capture replayer (switch/replay), to find what makes the per-pixel
+     // pass slow on the Switch. All off in the game.
+@@ -157,6 +160,7 @@ public:
+ 
+ private:
+     Frame letterbox_frame_;  // SpidermanDC-nx: the frame with the bottom bar extended
++    Frame wide_frame_;  // SpidermanDC-nx: the frame with full-width strips drawn to the sides
+     Frame guard_frame_;  // CT2-nx: the frame with its far-reaching strips cut, when any were
+     Context* ctx_ = nullptr;
+     VkExtent2D extent_{};
+diff --git a/render/include/dream/render/wide_frame.h b/render/include/dream/render/wide_frame.h
+new file mode 100644
+index 0000000..7d4e0b9
+--- /dev/null
++++ b/render/include/dream/render/wide_frame.h
+@@ -0,0 +1,59 @@
++#pragma once
++// SpidermanDC-nx: a 16:9 frame round the console's 4:3 one (the port menu's SCREEN: 16:9).
++//
++// The PowerVR takes finished screen coordinates and cuts at x 0 and 640; what a game sends beyond
++// them is drawn here into extra columns on both sides instead. The 640x480 in the middle keeps its
++// place and its size, so what the game composes for its own screen (the HUD, menus, movies) is
++// where it always was, undistorted.
++#include <array>
++#include <cmath>
++#include <cstdint>
++
++#include "dream/render/display_list.h"
++
++namespace dream::render {
++
++struct WideFrame {
++    std::uint32_t width = 0;  // the target's width in pixels, for its height
++    std::uint32_t side = 0;   // whole pixels added on each side
++    float left = 0;           // the guest x of the target's left edge (0 or less)
++    float guest_width = 0;    // guest units across the target
++};
++
++// The smallest frame at least 16:9 that adds whole pixels to each side of a `width` x `height`
++// target showing `guest_width` units across.
++WideFrame wide_frame(std::uint32_t width, std::uint32_t height, float guest_width);
++
++// What a game draws over its whole width in one plain colour (fades, flashes, letterbox bars)
++// stops at its own edges. Flat strips of four, untextured or as good as (one texel, or a texture
++// of 32x32 or less), with their corners on the game's left and right edges and touching its top or
++// bottom are drawn out to `left` and `right`. Not in a frame that holds a full-screen picture (a title, a menu background): that is composed for its own edges.
++// Returns `in` untouched when nothing changed, else `scratch`, which holds the changed copy;
++// `changed` counts the strips.
++const Frame& extend_to_sides(const Frame& in, float guest_width, float guest_height, float left,
++                             float right, Frame& scratch, std::uint32_t* changed = nullptr);
++
++// The left and right planes of a game's own visibility test, turned out from 4:3 to 16:9. In and
++// out: the two normals, 3 words each, 4096 to 1.0, both planes through the eye. Half their
++// difference points across the view and half their sum along it, whatever way the camera looks, so
++// scaling the first by 3/4 widens the view by 4/3.
++inline std::array<std::int16_t, 6> widen_side_planes(const std::int16_t (&n)[6]) {
++    float across[3], along[3], across2 = 0, along2 = 0;
++    for (int i = 0; i < 3; ++i) {
++        across[i] = (static_cast<float>(n[i]) - static_cast<float>(n[i + 3])) * 0.5f * 0.75f;
++        along[i] = (static_cast<float>(n[i]) + static_cast<float>(n[i + 3])) * 0.5f;
++        across2 += across[i] * across[i];
++        along2 += along[i] * along[i];
++    }
++    const float length = std::sqrt(across2 + along2);
++    std::array<std::int16_t, 6> out{n[0], n[1], n[2], n[3], n[4], n[5]};
++    if (length < 1.0f)
++        return out;
++    for (int i = 0; i < 3; ++i) {
++        out[i] = static_cast<std::int16_t>(std::lround((along[i] + across[i]) * 4096.0f / length));
++        out[i + 3] = static_cast<std::int16_t>(std::lround((along[i] - across[i]) * 4096.0f / length));
++    }
++    return out;
++}
++
++}  // namespace dream::render
+diff --git a/render/src/port_menu.cpp b/render/src/port_menu.cpp
+index b967a24..327e6d1 100644
+--- a/render/src/port_menu.cpp
++++ b/render/src/port_menu.cpp
+@@ -54,7 +54,7 @@ int step_index(const int (&steps)[N], int mhz) {
+ std::string PortOptions::to_text() const {
+     std::string s;
+     s += "SHOW_FPS=" + std::string(show_fps ? "1" : "0") + "\n";
+-    s += "SCREEN=" + std::string(screen == 1 ? "stretch" : "4:3") + "\n";
++    s += "SCREEN=" + std::string(screen == 2 ? "16:9" : screen == 1 ? "stretch" : "4:3") + "\n";
+     s += "VOLUME=" + std::to_string(volume) + "\n";
+     s += "CPU_MHZ=" + std::to_string(cpu_mhz) + "\n";
+     s += "GPU_MHZ=" + std::to_string(gpu_mhz) + "\n";
+@@ -100,7 +100,7 @@ PortOptions PortOptions::from_text(std::string_view text) {
+         else if (key == "CAMERA_INVERT_Y" && to_int(value, v))
+             o.camera_invert_y = v != 0;
+         else if (key == "SCREEN")
+-            o.screen = value == "stretch" ? 1 : 0;
++            o.screen = value == "16:9" ? 2 : value == "stretch" ? 1 : 0;
+         else if (key == "VOLUME" && to_int(value, v))
+             o.volume = std::clamp(v / 10 * 10, 0, 100);
+         else if (key == "CPU_MHZ" && to_int(value, v))
+@@ -181,9 +181,16 @@ void PortMenu::adjust(int delta) {
+         case kCameraInvertY:
+             options_.camera_invert_y = !options_.camera_invert_y;
+             break;
+-        case kScreen:
+-            options_.screen = options_.screen == 1 ? 0 : 1;
++        case kScreen: {
++            // 4:3, 16:9 when the launcher offers it, stretch.
++            const int order[] = {0, 2, 1};
++            int at = options_.screen == 1 ? 2 : options_.screen == 2 ? 1 : 0;
++            do
++                at = (at + (delta < 0 ? 2 : 1)) % 3;
++            while (order[at] == 2 && !offer_wide);
++            options_.screen = order[at];
+             break;
++        }
+         case kVolume:
+             options_.volume = std::clamp(options_.volume + delta * 10, 0, 100);
+             break;
+@@ -352,7 +359,9 @@ void PortMenu::draw(std::uint32_t* rgba, unsigned pitch, unsigned width, unsigne
+                     break;
+                 case kScreen:
+                     ui::row(f, m, p, y, sel, "SCREEN");
+-                    ui::value_choice(f, m, p, y, sel, options_.screen == 1 ? "STRETCH" : "4:3");
++                    ui::value_choice(f, m, p, y, sel, options_.screen == 2 && offer_wide ? "16:9"
++                                         : options_.screen == 1            ? "STRETCH"
++                                                                           : "4:3");
+                     break;
+                 case kScale:
+                     ui::row(f, m, p, y, sel, "RESOLUTION IN GAME");
+diff --git a/render/src/vk/offscreen.cpp b/render/src/vk/offscreen.cpp
+index 3db7741..422af66 100644
+--- a/render/src/vk/offscreen.cpp
++++ b/render/src/vk/offscreen.cpp
+@@ -1,5 +1,7 @@
+ // See offscreen.h.
+ #include "dream/render/vk/offscreen.h"
++
++#include "dream/render/wide_frame.h"
+ #include <mutex>
+ 
+ #include <algorithm>
+@@ -513,10 +515,14 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+     const auto cut_from = std::chrono::steady_clock::now();
+     sl.variant = renderer.oit_variant;
+     const Frame* source = &frame_in;
++    // The game's own left and right edge, inside a wider frame's.
++    const bool wide = geometry.left < 0.0f;
++    const float own_left = wide ? 0.0f : band.left;
++    const float own_right = wide ? geometry.width + 2.0f * geometry.left : band.right;
+     if (letterbox_fill) {
+         // A strip in the opaque list, every vertex on the left or right edge, its lowest at
+         // exactly one line above the bottom and its highest within a quarter of the screen of it.
+-        const float bottom = band.bottom, left = band.left, right = band.right;
++        const float bottom = band.bottom, left = own_left, right = own_right;
+         const auto is_bar = [&](const Polygon& p) {
+             if (p.count != 4)
+                 return false;
+@@ -546,6 +552,10 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame_in, const FrameGeo
+             source = &letterbox_frame_;
+         }
+     }
++    last_extended = 0;
++    if (wide)
++        source = &extend_to_sides(*source, own_right, band.bottom, band.left, band.right, wide_frame_,
++                                  &last_extended);
+     const Frame& frame =
+         guard_band ? clip_to_guard_band(*source, band, guard_frame_, &last_cut) : *source;
+     cut_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+diff --git a/render/src/vk/renderer.cpp b/render/src/vk/renderer.cpp
+index 13b6f29..e2fff11 100644
+--- a/render/src/vk/renderer.cpp
++++ b/render/src/vk/renderer.cpp
+@@ -862,6 +862,14 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
+         push.clip[1] = p.clip_y0;
+         push.clip[2] = p.clip_x1;
+         push.clip[3] = p.clip_y1;
++        // SpidermanDC-nx: in a frame wider than the game's own, a clip that starts or ends at the
++        // game's edge starts or ends at the frame's.
++        if (geometry.left < 0.0f) {
++            if (p.clip_x0 == 0)
++                push.clip[0] = geometry.left;
++            if (static_cast<float>(p.clip_x1) >= geometry.width + 2.0f * geometry.left)
++                push.clip[2] = geometry.left + geometry.width;
++        }
+         if (!gather)  // CT2-nx: the comparison and the depth variant, for geometry.frag
+             // DreamBase-NX: bits 16-18 as in the gather pass, the variant in 25-26 (bits 7-9 are fog).
+             push.mode |= static_cast<std::int32_t>((key.depth_mode << 16) | ((depth_variant & 3) << 25));
+diff --git a/render/src/wide_frame.cpp b/render/src/wide_frame.cpp
+new file mode 100644
+index 0000000..033d586
+--- /dev/null
++++ b/render/src/wide_frame.cpp
+@@ -0,0 +1,89 @@
++// SpidermanDC-nx: see wide_frame.h.
++#include "dream/render/wide_frame.h"
++
++#include <algorithm>
++
++namespace dream::render {
++
++WideFrame wide_frame(std::uint32_t width, std::uint32_t height, float guest_width) {
++    WideFrame w;
++    // (height * 16 / 9 - width) / 2, rounded up.
++    const std::int64_t missing = std::int64_t{height} * 16 - std::int64_t{width} * 9;
++    w.side = missing > 0 ? static_cast<std::uint32_t>((missing + 17) / 18) : 0;
++    w.width = width + 2 * w.side;
++    const float unit = width ? guest_width / static_cast<float>(width) : 1.0f;
++    w.left = -static_cast<float>(w.side) * unit;
++    w.guest_width = static_cast<float>(w.width) * unit;
++    return w;
++}
++
++const Frame& extend_to_sides(const Frame& in, float guest_width, float guest_height, float left,
++                             float right, Frame& scratch, std::uint32_t* changed) {
++    constexpr std::uint32_t kTextured = 1u << 3;  // parameter control word
++    constexpr std::uint32_t kSmallTexture = 2;    // TSP size field: 8 << n texels, so up to 32
++    // Games place these by eye, a few units past the edges.
++    constexpr float kSlack = 4.0f;
++    const auto on_left = [](const Vertex& v) { return v.x >= -kSlack && v.x <= 0.5f; };
++    const auto on_right = [&](const Vertex& v) {
++        return v.x >= guest_width - 1.0f && v.x <= guest_width + kSlack;
++    };
++    const auto spans = [&](const Polygon& p) {
++        if (p.count != 4)
++            return false;
++        unsigned l = 0, r = 0;
++        for (std::uint32_t i = 0; i < 4; ++i) {
++            const Vertex& v = in.vertices[p.first + i];
++            l += on_left(v);
++            r += on_right(v);
++            if (v.z != in.vertices[p.first].z)
++                return false;  // part of the scene
++        }
++        return l == 2 && r == 2;
++    };
++    // One colour across: no texture, the same texel at every corner, or a texture so small that
++    // over the whole width it cannot be a picture (Spider-Man draws its bars, fades and other
++    // plain shapes with all of a small white one).
++    const auto plain = [&](const Polygon& p) {
++        if ((p.pcw & kTextured) == 0)
++            return true;
++        if (((p.tsp >> 3) & 7) <= kSmallTexture && (p.tsp & 7) <= kSmallTexture)
++            return true;
++        const Vertex& a = in.vertices[p.first];
++        for (std::uint32_t i = 1; i < 4; ++i)
++            if (in.vertices[p.first + i].u != a.u || in.vertices[p.first + i].v != a.v)
++                return false;
++        return true;
++    };
++    std::uint32_t n = 0;
++    if (changed)
++        *changed = 0;
++    for (const auto& list : in.lists)
++        for (const Polygon& p : list) {
++            if (!spans(p))
++                continue;
++            float top = guest_height, bottom = 0.0f;
++            for (std::uint32_t i = 0; i < 4; ++i) {
++                top = std::min(top, in.vertices[p.first + i].y);
++                bottom = std::max(bottom, in.vertices[p.first + i].y);
++            }
++            const bool at_top = top <= 0.5f, at_bottom = bottom >= guest_height - 1.0f;
++            if (!plain(p)) {
++                if (at_top && at_bottom)
++                    return in;  // a full-screen picture: the screen is composed for its own edges
++                continue;
++            }
++            if (!at_top && !at_bottom)
++                continue;  // a band across a menu, with its own frame round it
++            if (n++ == 0)
++                scratch = in;
++            for (std::uint32_t i = 0; i < 4; ++i) {
++                Vertex& v = scratch.vertices[p.first + i];
++                v.x = on_left(v) ? left : right;
++            }
++        }
++    if (changed)
++        *changed = n;
++    return n ? scratch : in;
++}
++
++}  // namespace dream::render
+diff --git a/render/tests/test_port_menu.cpp b/render/tests/test_port_menu.cpp
+index e813308..5f59aee 100644
+--- a/render/tests/test_port_menu.cpp
++++ b/render/tests/test_port_menu.cpp
+@@ -220,3 +220,36 @@ TEST_CASE("port menu: the themed menu covers the frame") {
+     CHECK(f.px[0] != 0xFF204060u);
+     CHECK(f.px[479 * f.pitch + 639] != 0xFF204060u);
+ }
++
++TEST_CASE("port menu: 16:9 is a choice only where the launcher offers it") {
++    using dream::render::PortOptions;
++    PortOptions o;
++    CHECK(o.screen == 0);
++    o.screen = 2;
++    CHECK(PortOptions::from_text(o.to_text()).screen == 2);
++    CHECK(PortOptions::from_text("SCREEN=16:9\r\n").screen == 2);
++    CHECK(PortOptions::from_text("SCREEN=stretch\n").screen == 1);
++    CHECK(PortOptions::from_text("SCREEN=4:3\n").screen == 0);
++
++    // The row: 4:3, 16:9, stretch and round again, both ways; without the offer, 16:9 is skipped.
++    for (const bool offered : {true, false}) {
++        PortMenu m;
++        m.offer_wide = offered;
++        m.open(PortOptions{}, false);
++        for (int i = 0; i < 12 && m.options().screen == 0; ++i) {
++            m.move(1);
++            m.adjust(1);
++            if (m.options().screen == 0)
++                m.adjust(-1);
++        }
++        CHECK(m.options().screen == (offered ? 2 : 1));
++        m.adjust(1);
++        CHECK(m.options().screen == (offered ? 1 : 0));
++        m.adjust(1);
++        CHECK(m.options().screen == (offered ? 0 : 1));
++        m.adjust(-1);
++        CHECK(m.options().screen == (offered ? 1 : 0));
++        m.adjust(-1);
++        CHECK(m.options().screen == (offered ? 2 : 1));
++    }
++}
+diff --git a/render/tests/test_wide_frame.cpp b/render/tests/test_wide_frame.cpp
+new file mode 100644
+index 0000000..e550174
+--- /dev/null
++++ b/render/tests/test_wide_frame.cpp
+@@ -0,0 +1,131 @@
++// SpidermanDC-nx: the 16:9 frame round a 4:3 one (wide_frame.h).
++#include "dream/render/wide_frame.h"
++
++#include <cmath>
++
++#include "doctest.h"
++
++using namespace dream::render;
++
++namespace {
++
++Frame strip(float x0, float x1, float y0, float y1, std::uint32_t pcw, float du = 0.0f,
++            ListType list = ListType::Opaque, float slope = 0.0f, unsigned size = 5) {
++    Frame f;
++    const float x[4] = {x0, x1, x0, x1}, y[4] = {y0, y0, y1, y1};
++    for (int i = 0; i < 4; ++i) {
++        Vertex v{};
++        v.x = x[i];
++        v.y = y[i];
++        v.z = 7.0f + slope * static_cast<float>(i);
++        v.u = i % 2 ? du : 0.0f;
++        f.vertices.push_back(v);
++    }
++    Polygon p{};
++    p.count = 4;
++    p.pcw = pcw;
++    p.tsp = size << 3 | size;  // 8 << size texels each way
++    f.lists[static_cast<unsigned>(list)].push_back(p);
++    return f;
++}
++
++void append(Frame& f, const Frame& more) {
++    const auto base = static_cast<std::uint32_t>(f.vertices.size());
++    f.vertices.insert(f.vertices.end(), more.vertices.begin(), more.vertices.end());
++    for (std::size_t l = 0; l < f.lists.size(); ++l)
++        for (Polygon p : more.lists[l]) {
++            p.first += base;
++            f.lists[l].push_back(p);
++        }
++}
++
++constexpr std::uint32_t kTextured = 8;
++
++}  // namespace
++
++TEST_CASE("wide frame: whole pixels each side, at least 16:9, the middle kept") {
++    for (const auto& [w, h] : {std::pair{640u, 480u}, {960u, 720u}, {1280u, 960u}, {1920u, 1440u}}) {
++        const WideFrame f = wide_frame(w, h, 640.0f);
++        CHECK(f.width == w + 2 * f.side);
++        CHECK(f.width * 9 >= h * 16);
++        CHECK((f.width - 2) * 9 < h * 16);
++        // The game's 0 and 640 land on whole pixels, the original size apart.
++        const float per_unit = static_cast<float>(f.width) / f.guest_width;
++        CHECK((0.0f - f.left) * per_unit == doctest::Approx(f.side));
++        CHECK((640.0f - f.left) * per_unit == doctest::Approx(f.side + w));
++    }
++    CHECK(wide_frame(640, 480, 640.0f).width == 854);
++    CHECK(wide_frame(960, 720, 640.0f).width == 1280);
++    // Already wider: nothing to add.
++    CHECK(wide_frame(1280, 480, 640.0f).side == 0);
++}
++
++TEST_CASE("wide frame: plain full-width strips reach the sides") {
++    Frame scratch;
++    std::uint32_t n = 9;
++    // A letterbox bar drawn with one texel of a texture, an untextured fade, a menu band.
++    for (const Frame& f : {strip(0, 640, 0, 60, kTextured), strip(0, 640, 0, 480, 0, 1.0f, ListType::Translucent),
++                           strip(-2.5f, 641.25f, 326, 480, kTextured)}) {
++        const Frame& out = extend_to_sides(f, 640, 480, -107, 747, scratch, &n);
++        CHECK(n == 1);
++        CHECK(&out == &scratch);
++        CHECK(out.vertices[0].x == -107);
++        CHECK(out.vertices[1].x == 747);
++        CHECK(out.vertices[2].x == -107);
++        CHECK(out.vertices[3].x == 747);
++        CHECK(out.vertices[2].y == f.vertices[2].y);
++    }
++}
++
++TEST_CASE("wide frame: Spider-Man's letterbox, all of a small white texture on each bar") {
++    Frame bars = strip(0, 640, 0, 60, kTextured, 1.0f, ListType::Opaque, 0.0f, 0);
++    append(bars, strip(0, 640, 419, 480, kTextured, 1.0f, ListType::Opaque, 0.0f, 2));
++    Frame scratch;
++    std::uint32_t n = 0;
++    const Frame& out = extend_to_sides(bars, 640, 480, -107, 747, scratch, &n);
++    CHECK(n == 2);
++    CHECK(out.vertices[4].x == -107);
++    CHECK(out.vertices[7].x == 747);
++    // One size up it may be a picture.
++    const Frame larger = strip(0, 640, 0, 60, kTextured, 1.0f, ListType::Opaque, 0.0f, 3);
++    CHECK(&extend_to_sides(larger, 640, 480, -107, 747, scratch, &n) == &larger);
++}
++
++TEST_CASE("wide frame: a game's side planes turn out to 16:9") {
++    using dream::render::widen_side_planes;
++    // Spider-Man's, looking straight ahead: 256 / (276 * 1.6) across for each unit along.
++    const std::int16_t ahead[6] = {3553, 0, 2060, -3553, 0, 2060};
++    const auto w = widen_side_planes(ahead);
++    CHECK(static_cast<float>(w[2]) / w[0] == doctest::Approx(2060.0f / 3553 * 4 / 3).epsilon(0.001));
++    CHECK(w[3] == -w[0]);
++    CHECK(w[5] == w[2]);
++    CHECK(w[1] == 0);
++    CHECK(std::sqrt(float(w[0]) * w[0] + float(w[2]) * w[2]) == doctest::Approx(4096.0f).epsilon(0.001));
++    // The same view with the camera turned a quarter: the planes turn with it.
++    const std::int16_t turned[6] = {2060, 0, -3553, 2060, 0, 3553};
++    const auto t = widen_side_planes(turned);
++    CHECK(t[0] == w[2]);
++    CHECK(t[2] == -w[0]);
++    CHECK(t[5] == w[0]);
++    const std::int16_t none[6] = {};
++    CHECK(widen_side_planes(none)[0] == 0);
++}
++
++TEST_CASE("wide frame: everything else is left alone") {
++    Frame scratch;
++    std::uint32_t n = 9;
++    for (const Frame& f :
++         {strip(0, 640, 0, 60, kTextured, 1.0f),                          // a picture
++          strip(0, 639, 0, 60, 0, 0, ListType::Opaque, 0.1f),             // part of the scene
++          strip(-2.5f, 641.25f, 146, 326, 0),                               // a menu's band
++          strip(100, 640, 0, 60, 0), strip(0, 320, 0, 60, 0)}) {          // not full width
++        CHECK(&extend_to_sides(f, 640, 480, -107, 747, scratch, &n) == &f);
++        CHECK(n == 0);
++    }
++    // A band over a full-screen picture stays on the picture, whichever comes first.
++    const Frame picture = strip(0, 640, 0, 480, kTextured, 1.0f, ListType::Translucent);
++    Frame a = strip(0, 640, 326, 480, 0);
++    append(a, picture);
++    CHECK(&extend_to_sides(a, 640, 480, -107, 747, scratch, &n) == &a);
++    CHECK(n == 0);
++}
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index c3f2082..d9e1c0b 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -96,6 +96,19 @@ struct StickCameraHook {
+     int logged = 0;
+ };
+ StickCameraHook g_stick_camera;
++
++// SpidermanDC-nx: the 16:9 picture (--widescreen). The renderer draws past both sides of the game's
++// 4:3 frame (render/wide_frame.h); this makes the game keep what belongs there. It drops the
++// objects beyond the left and right planes of its view in one function, which reads the two
++// planes' normals from guest memory; while the option is on they are turned out to 16:9 for that
++// call and put back after it.
++struct WidescreenHook {
++    bool offered = false;
++    bool on = false;  // from the port menu
++    std::uint32_t planes = 0;  // left and right normals, 3 signed 16-bit words each, 4096 to 1.0
++    dream::sh4::GuestFn orig = nullptr;
++};
++WidescreenHook g_widescreen;
+ }  // namespace
+ #ifdef DREAM_DEV_INTERPRETER
+ #include "dream/runtime/devinterp/interpreter.h"
+@@ -112,6 +125,7 @@ StickCameraHook g_stick_camera;
+ #include <thread>
+ 
+ #include "dream/render/background.h"
++#include "dream/render/wide_frame.h"
+ #include "dream/render/display_list.h"
+ #include "dream/render/framebuffer.h"
+ #include "dream/render/input_menu.h"
+@@ -1361,6 +1375,8 @@ struct Live {
+     void apply_options() {
+         show_fps = options.show_fps;
+         presenter.stretch = options.screen == 1;
++        // SpidermanDC-nx: pick_target takes it up with the next render.
++        g_widescreen.on = g_widescreen.offered && dynamic_scale && options.screen == 2;
+         if (volume_out)
+             *volume_out = static_cast<float>(options.volume) / 100.0f;
+         if (options.cpu_mhz != applied_cpu_mhz && dream_port_set_cpu_mhz) {
+@@ -1487,17 +1503,22 @@ struct Live {
+                         in_game ? "gameplay" : "title, menus or none", first);
+         }
+         const int want = in_game ? options.scale : 100;
++        const bool wide = g_widescreen.on;
+         dream::render::vk::Offscreen* t = &base_;
+-        if (want == 150 || want == 200) {
+-            auto& slot = scaled_[want == 150 ? 0 : 1];
++        if (want == 150 || want == 200 || wide) {
++            auto& slot = scaled_[(want == 150 ? 0 : want == 200 ? 1 : 2) + (wide ? 3 : 0)];
+             if (!slot) {
+                 slot = std::make_unique<dream::render::vk::Offscreen>();
+-                const std::uint32_t w = kGuestWidth * static_cast<std::uint32_t>(want) / 100,
+-                                    h = kGuestHeight * static_cast<std::uint32_t>(want) / 100;
++                std::uint32_t w = kGuestWidth * static_cast<std::uint32_t>(want) / 100;
++                const std::uint32_t h = kGuestHeight * static_cast<std::uint32_t>(want) / 100;
++                if (wide)
++                    w = dream::render::wide_frame(w, h, kGuestWidth).width;
+                 if (!slot->create(window.context(), w, h)) {
+                     std::fprintf(stderr, "resolution %ux%u: %s\n", w, h, slot->error().c_str());
+                     slot.reset();
+                     options.scale = 100;  // do not try again every frame
++                    if (wide)
++                        options.screen = 0, g_widescreen.on = false;
+                     return;
+                 }
+                 slot->allow_oit = base_.allow_oit;
+@@ -1510,6 +1531,14 @@ struct Live {
+         off_->finish();  // nothing of the old target's is in flight when its pipelines go
+         t->rebind_oit();
+         off_ = t;
++        geometry.left = 0;
++        geometry.width = kGuestWidth;
++        if (wide) {
++            const std::uint32_t w = kGuestWidth * static_cast<std::uint32_t>(want) / 100;
++            const auto f = dream::render::wide_frame(w, off_->height(), kGuestWidth);
++            geometry.left = f.left;
++            geometry.width = f.guest_width;
++        }
+         target_switched_ = true;  // CTDC-nx: the next present waits for this target's first render
+         target_scale_ = want;
+         // The timing log compares counts; start them over from this target's.
+@@ -1546,6 +1575,7 @@ struct Live {
+     void open_port() {
+         port.show_render_ahead = render_overlap;
+         port.show_camera = g_stick_camera.hooked;
++        port.offer_wide = g_widescreen.offered && dynamic_scale;
+         port.open(options, dream_port_set_cpu_mhz != nullptr);
+         port.show_snapshot = false;  // switch-test26's RAM snapshots (save_ram_snapshot): done
+ #ifdef __SWITCH__
+@@ -1937,7 +1967,7 @@ struct Live {
+     // and 2x targets are made the first time play needs them and kept, and off_ is the one in
+     // use (pick_target). Every use below goes through off_.
+     dream::render::vk::Offscreen base_;
+-    std::unique_ptr<dream::render::vk::Offscreen> scaled_[2];  // 150%, 200%
++    std::unique_ptr<dream::render::vk::Offscreen> scaled_[6];  // 150%, 200%, unused; wide: 150%, 200%, 100%
+     dream::render::vk::Offscreen* off_ = &base_;
+     bool dynamic_scale = false;
+     std::vector<std::uint32_t> play_modules;  // --play-modules: first words of gameplay modules
+@@ -2620,6 +2650,11 @@ void usage(const char* argv0, std::FILE* out) {
+         "  --render-overlap       record the next frame while the GPU draws the last one (needs\n"
+         "                         the render thread), with a RENDER AHEAD row in the port menu to\n"
+         "                         turn it off; without it the two take turns\n"
++        "  --widescreen none|F:P  offer 16:9 in the port menu's SCREEN row: the 3D fills the sides,\n"
++        "                         the 4:3 screen keeps its place in the middle. F is the guest's\n"
++        "                         function that drops objects outside the view, P the address of\n"
++        "                         its left and right plane normals (3 signed 16-bit words each,\n"
++        "                         4096 to 1.0); translate with --call-by-table F\n"
+         "  --oit-ab SECONDS       cycle the per-pixel translucency passes (new, old gather, old\n"
+         "                         resolve, both old) every SECONDS of game time, timed apart\n"
+         "  --letterbox-fill       draw a full-width opaque bar that stops one line above the\n"
+@@ -3094,6 +3129,50 @@ void install_stick_camera(dream::Memory& m, const std::string& spec, dream::mapl
+     std::printf("right stick camera: hooked at 0x%08X\n", fn);
+ }
+ 
++#ifdef DREAM_WITH_RENDERER
++void widescreen_cull(dream::sh4::Ctx& c, dream::Memory& m) {
++    const WidescreenHook& h = g_widescreen;
++    if (!h.on) {
++        h.orig(c, m);
++        return;
++    }
++    std::int16_t narrow[6];
++    for (unsigned i = 0; i < 6; ++i)
++        narrow[i] = static_cast<std::int16_t>(m.read16(h.planes + 2 * i));
++    const auto wide = dream::render::widen_side_planes(narrow);
++    for (unsigned i = 0; i < 6; ++i)
++        m.write16(h.planes + 2 * i, static_cast<std::uint16_t>(wide[i]));
++    h.orig(c, m);
++    for (unsigned i = 0; i < 6; ++i)
++        m.write16(h.planes + 2 * i, static_cast<std::uint16_t>(narrow[i]));
++}
++#endif
++
++// --widescreen none | FUNCTION:PLANES. "none" offers the row for a game that drops nothing at the
++// sides.
++void install_widescreen(dream::Memory& m, const std::string& spec) {
++#ifdef DREAM_WITH_RENDERER
++    WidescreenHook& h = g_widescreen;
++    if (spec != "none") {
++        const auto fn = static_cast<std::uint32_t>(std::strtoul(spec.c_str(), nullptr, 0));
++        const auto colon = spec.find(':');
++        if (colon != std::string::npos)
++            h.planes = static_cast<std::uint32_t>(std::strtoul(spec.c_str() + colon + 1, nullptr, 0));
++        h.orig = h.planes ? dream::sh4::find_function(fn, &m) : nullptr;
++        if (!h.orig) {
++            std::printf("widescreen: --widescreen %s ignored (%s)\n", spec.c_str(),
++                        h.planes ? "no translation there" : "needs FUNCTION:PLANES");
++            return;
++        }
++        dream::sh4::override_function(fn, widescreen_cull);
++    }
++    h.offered = true;
++    std::printf("widescreen: 16:9 offered (%s)\n", spec.c_str());
++#else
++    (void)m, (void)spec;
++#endif
++}
++
+ // Points the six slots of the guest's mwPly table at the functions above, keeping the originals
+ // for what the native player does not take over (and for Destroy, which frees Sofdec's handle).
+ void install_native_sofdec(dream::Memory& m, std::uint32_t table, dream::gdrom::Disc* disc) {
+@@ -3219,6 +3298,7 @@ int main(int argc, char** argv) {
+     int oit_ab_s = 0;                 // SpidermanDC-nx: --oit-ab SECONDS
+     bool render_overlap = false;      // SpidermanDC-nx: --render-overlap
+     std::string stick_camera;         // SpidermanDC-nx: --stick-camera (install_stick_camera)
++    std::string widescreen;           // SpidermanDC-nx: --widescreen (install_widescreen)
+     bool quick_exit = false;          // SA-nx: --quick-exit, no end-of-run report
+     bool ta_tags = false;             // SA-nx Test 2.3: --ta-tags (TaTagDiag)
+     bool render_thread = true;        // SA-nx: --no-render-thread
+@@ -3378,6 +3458,8 @@ int main(int argc, char** argv) {
+             render_overlap = true;
+         else if (!std::strcmp(argv[i], "--stick-camera") && i + 1 < argc)
+             stick_camera = argv[++i];
++        else if (!std::strcmp(argv[i], "--widescreen") && i + 1 < argc)
++            widescreen = argv[++i];
+         else if (!std::strcmp(argv[i], "--oit-ab") && i + 1 < argc)
+             oit_ab_s = std::max(0, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--alt-config") && i + 1 < argc)
+@@ -4402,6 +4484,8 @@ int main(int argc, char** argv) {
+                 install_native_sofdec(sys.memory, sofdec_vtable, disc.get());
+             if (!stick_camera.empty())
+                 install_stick_camera(sys.memory, stick_camera, pad_ptr);
++            if (!widescreen.empty())
++                install_widescreen(sys.memory, widescreen);
+             if (!sofdec_server.empty())
+                 install_sofdec_server(sys.memory, sofdec_server);
+             // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...] (idle_skip.h).
+diff --git a/tests/sh4/CMakeLists.txt b/tests/sh4/CMakeLists.txt
+index f3ab984..5a2d9fd 100644
+--- a/tests/sh4/CMakeLists.txt
++++ b/tests/sh4/CMakeLists.txt
+@@ -100,13 +100,13 @@ dream_target_defaults(dream_sh4_runner)
+ # from every PR/SZ entry mode and requires identical final state and memory. The in-process tests
+ # above only reach the PR=0 SZ=0 path.
+ set(_variant_runners)
+-function(ctdc_variant_runner suffix flag)
++function(ctdc_variant_runner suffix)
+   set(dir ${CMAKE_CURRENT_BINARY_DIR}/gen_${suffix})
+   file(MAKE_DIRECTORY ${dir})
+   set(sources)
+   set(umbrella "// Generated. Do not edit.\n#pragma once\n")
+   set(table)
+-  foreach(prog p5_fpu:fpu p7_fpuedge:fpuedge p15_slotfp:slotfp)
++  foreach(prog p4_calls:calls p5_fpu:fpu p7_fpuedge:fpuedge p15_slotfp:slotfp)
+     string(REPLACE ":" ";" prog "${prog}")
+     list(GET prog 0 name)
+     list(GET prog 1 fn)
+@@ -116,6 +116,11 @@ function(ctdc_variant_runner suffix flag)
+       if(ename STREQUAL name)
+         list(GET entry 2 base)
+         list(GET entry 3 specs)
++        string(REPLACE " " ";" specs "${specs}")
++        set(fn_args)
++        foreach(s IN LISTS specs)
++          list(APPEND fn_args --function ${s})
++        endforeach()
+       endif()
+     endforeach()
+     set(src ${dir}/${name}.cpp)
+@@ -123,10 +128,10 @@ function(ctdc_variant_runner suffix flag)
+     add_custom_command(
+       OUTPUT ${src} ${hdr}
+       COMMAND dream-translate emit --image ${CMAKE_CURRENT_SOURCE_DIR}/programs/${name}.bin
+-              --base ${base} --function ${specs} ${flag} --out ${src} --header ${hdr}
++              --base ${base} ${fn_args} ${ARGN} --out ${src} --header ${hdr}
+       DEPENDS dream-translate ${CMAKE_CURRENT_SOURCE_DIR}/programs/${name}.bin
+               ${CMAKE_CURRENT_SOURCE_DIR}/programs/programs.cmake
+-      COMMENT "Translating ${name} with ${flag}"
++      COMMENT "Translating ${name} with ${ARGN}"
+       VERBATIM)
+     list(APPEND sources ${src})
+     string(APPEND umbrella "#include \"${name}.h\"\n")
+@@ -141,6 +146,8 @@ function(ctdc_variant_runner suffix flag)
+ endfunction()
+ ctdc_variant_runner(nocopies --no-fp-mode-copies)
+ ctdc_variant_runner(nofplocals --no-fp-locals)
++# SpidermanDC-nx: --call-by-table, with p4_calls, whose bsr to inc is a direct C++ call by default.
++ctdc_variant_runner(calltable --call-by-table 0x0c010022)
+ find_package(Python3 COMPONENTS Interpreter)
+ if(Python3_Interpreter_FOUND)
+   add_test(NAME translator.fp_mode_copies
+@@ -148,6 +155,7 @@ if(Python3_Interpreter_FOUND)
+             --with $<TARGET_FILE:dream_sh4_runner>
+             --without $<TARGET_FILE:dream_sh4_runner_nocopies>
+             --without $<TARGET_FILE:dream_sh4_runner_nofplocals>
++            --without $<TARGET_FILE:dream_sh4_runner_calltable>
+             --programs ${CMAKE_CURRENT_SOURCE_DIR}/programs)
+ endif()
+ 
+diff --git a/tests/sh4/fp_mode_copies.py b/tests/sh4/fp_mode_copies.py
+index 2c676ba..a2f9209 100644
+--- a/tests/sh4/fp_mode_copies.py
++++ b/tests/sh4/fp_mode_copies.py
+@@ -14,7 +14,8 @@ import tempfile
+ # (name, binary, base, extra runner arguments); p15 runs both ways into its delay slot.
+ P15 = ["--reg", "r7=0x8c100040", "--freg", "fr0=1.5f", "--freg", "fr1=2.5f", "--freg", "fr2=3.5f",
+        "--freg", "fr3=4.5f"]
+-PROGRAMS = [("p5_fpu", "p5_fpu.bin", "0x8c010000", []),
++PROGRAMS = [("p4_calls", "p4_calls.bin", "0x8c010000", []),
++            ("p5_fpu", "p5_fpu.bin", "0x8c010000", []),
+             ("p7_fpuedge", "p7_fpuedge.bin", "0x8c010000", []),
+             ("p15_slotfp", "p15_slotfp.bin", "0x8c060000", ["--reg", "r5=0"] + P15),
+             ("p15_slotfp", "p15_slotfp.bin", "0x8c060000", ["--reg", "r5=1"] + P15)]
+diff --git a/translator/include/dream/translator/emit.h b/translator/include/dream/translator/emit.h
+index e97ace9..55fa3f8 100644
+--- a/translator/include/dream/translator/emit.h
++++ b/translator/include/dream/translator/emit.h
+@@ -3,6 +3,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <set>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -69,6 +70,10 @@ struct EmitOptions {
+     // unit's callee even when another file, identical in the caller but not in the callee, is
+     // the one in RAM.
+     bool dispatch_calls = false;
++    // SpidermanDC-nx: the same for calls to these functions only (--call-by-table ADDRESS), so a
++    // launcher can put its own function in the table (override_function) and have every caller
++    // reach it. A direct C++ call never looks there. Physical addresses (no segment bits).
++    std::set<std::uint32_t> table_calls;
+     // SA-nx: one program holding several versions of a game (Sonic Adventure PAL and US). The
+     // unit's functions go in namespace dream::gen::<variant> and register with
+     // register_variant_functions, so the boot code can make one version's table the live one
+diff --git a/translator/src/emit/emit.cpp b/translator/src/emit/emit.cpp
+index 86856f4..e8f687b 100644
+--- a/translator/src/emit/emit.cpp
++++ b/translator/src/emit/emit.cpp
+@@ -1111,7 +1111,7 @@ private:
+ 
+     std::string call_target_expr(std::uint32_t target) const {
+         auto it = known_.find(normalise(target));
+-        if (it != known_.end() && !opt_.dispatch_calls)
++        if (it != known_.end() && !opt_.dispatch_calls && !opt_.table_calls.count(it->first & 0x1FFFFFFFu))
+             return it->second + "(c, m);";
+         return "call_indirect(c, m, " + hexu(target) + ");";
+     }
+diff --git a/translator/src/main.cpp b/translator/src/main.cpp
+index e36c674..743cd21 100644
+--- a/translator/src/main.cpp
++++ b/translator/src/main.cpp
+@@ -37,11 +37,11 @@ int usage(int code) {
+                  "                       [--header FILE.h] [--no-fold] [--trace] [--no-irq] [--no-local-regs] "
+                  "[--symbols FILE.tsv]\n"
+                  "                       [--overlay] [--full-signature] [--dispatch-calls]"
+-                 " [--variant NAME]\n"
++                 " [--variant NAME] [--call-by-table ADDR]...\n"
+                  "  dream-translate symbols --ghidra functions.json --out symbols.tsv "
+                  "[--keep-conflicts]\n"
+                  "  dream-translate game --config games/ID/ID.toml --out-dir DIR [--no-fold] "
+-                 "[--trace] [--no-irq] [--no-local-regs]\n",
++                 "[--trace] [--no-irq] [--no-local-regs] [--call-by-table ADDR]...\n",
+                  dream::translator::version().data());
+     return code;
+ }
+@@ -176,6 +176,8 @@ int cmd_emit(int argc, char** argv) {
+             opt.fp_mode_copies = false;
+         else if (!std::strcmp(argv[i], "--no-fp-locals"))
+             opt.fp_locals = false;
++        else if (!std::strcmp(argv[i], "--call-by-table") && i + 1 < argc)
++            opt.table_calls.insert(parse_addr(argv[++i]) & 0x1FFFFFFFu);
+         else if (!std::strcmp(argv[i], "--no-local-regs"))
+             opt.local_regs = false;
+         else if (!std::strcmp(argv[i], "--overlay"))
+@@ -497,6 +499,8 @@ int cmd_game(int argc, char** argv) {
+             opt.fp_mode_copies = false;
+         else if (!std::strcmp(argv[i], "--no-fp-locals"))
+             opt.fp_locals = false;
++        else if (!std::strcmp(argv[i], "--call-by-table") && i + 1 < argc)
++            opt.table_calls.insert(parse_addr(argv[++i]) & 0x1FFFFFFFu);
+         else if (!std::strcmp(argv[i], "--no-local-regs"))
+             opt.local_regs = false;
+         else if (!std::strcmp(argv[i], "--parts") && i + 1 < argc)

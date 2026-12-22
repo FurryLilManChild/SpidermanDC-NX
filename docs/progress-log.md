@@ -4,9 +4,74 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-22 (later): 16:9 option (patch 0059) and a faster port menu (patch 0060), switch-test9
+
+The owner on switch-test8's right-stick camera: "Initial test felt great, start on widescreen". Then:
+"When you get to the next switch build, can you make the port menu faster, too?"
+
+### 16:9 (0059)
+
+**What it does.** The port menu's SCREEN row goes 4:3, 16:9, STRETCH; 4:3 stays the default. In 16:9 the
+3D fills the sides (854x480 at 1x, 1280x720 at 1.5x, 1708x960 at 2x). The HUD, menus and movies
+keep their size and place in the middle. The cutscenes' black bars reach the sides.
+
+**How.** The renderer draws a wider region round the game's 640x480; the game's projection is untouched. The
+game drops objects outside its 4:3 view in 0x0C1756C0, against side planes at 0x8C25B45A (3553:2060, the
+4:3 edge exactly). While 16:9 is on a wrapper turns the two planes out to 16:9 for that call. Direct
+calls went past the override table, so the translator has a new option, `--call-by-table ADDR`.
+
+**Evidence.**
+- Objects vanishing at the sides, not explained by motion, over the same scripted route: 226 before the
+  plane change, 24 after (cullC). Those left are mostly camera cuts, or slivers 8 to 9 pixels wide.
+- Option off: narrow1 equals stickcam_off in 183 of 183 screenshots. narrow2 differs from it in 51, but in the
+  same places as the older build's own second run (stickcam_off2, 46), and from that one in 5: runs fall into
+  a few timings, and the new build falls into the same ones. narrow3, on the final code with both patches:
+  182 of 183 (010, in the boot movies, differs).
+- widepause: the bars stopped at the 4:3 edges. Logged: each bar is drawn with all of a small white texture,
+  which the one-texel test missed. A texture of 32x32 or less over the whole width now counts as plain.
+  wide3: the bars reach the sides, but so did the pause menu's band; strips must now touch the top or
+  bottom. wide4 (2x): both right.
+- wsdbg4: 4:3 to 16:9 and back twice from the menu, in one run, at 1.5x.
+- Tests: menu and wide frame 15 of 15 (200 checks); translator 17 (136 checks); emit 71,510 checks;
+  differential 60 of 60 the same, with the new `calltable` variant.
+
+**Not tested:** the Switch's GPU cost of a picture a third larger, game over in 16:9, later levels, bosses.
+The pause menu darkens only the middle, as the game draws it.
+
+### Port menu (0060)
+
+**Cause, two parts.** Every pass of the paused loop drew the whole menu again, changed or not, by blending in the
+presenter's staging buffer, which is made for the CPU to write and is slow to read on the Switch (the
+last part is from the code, not measured there). And buttons are read once per pass, so a
+quick tap inside one slow pass was never seen (wideswitch2: 5 of 7 presses, with a screenshot saved per pass).
+
+**Fix.** `MenuCanvas`: composed in ordinary memory and copied once; the backdrop and panel are kept, so a
+press redraws only the rows; a pass with no change draws nothing. The look is the same bit for bit (test:
+120 random steps at four sizes against the old drawing).
+
+| PC, ordinary memory | 1x | 1.5x | 2x (4:3) |
+|---|---|---|---|
+| Every pass, before | 3.1 ms | 6.8 ms | 12.0 ms |
+| Opening, now | 1.7 ms | 3.9 ms | 6.8 ms |
+| A press, now | 0.3 ms | 0.8 ms | 1.3 ms |
+| No change, now | 0.003 ms | 0.003 ms | 0.003 ms |
+
+wsdbg4: 30 of 30 quick taps (45 ms) seen. The log has a line per closing: `port menu: 108 passes, 9 drawn,
+2.6 ms each, worst 12.0 ms (960x720)`. The gain on the Switch is not measured yet; that line will show it.
+
+**The PC's vsync stall again.** Runs without `--present-mode immediate` stalled in the driver's
+vkAcquireNextImageKHR or the fence before it (wideswitch4, wsdbg3; stack read from the running game). fifo59, without
+the menu change, stalled too (1.8 fps shown), as dbg1 to dbg4 did on 2026-12-21. PC runs need
+`--present-mode immediate`.
+
+switch-test9: patches 0059 and 0060. NRO 91,979,865 bytes, SHA-256
+c37ee1c60a40bd0dd2bf1f37b56a158d02ad45874e598747947559a41b564750, renderer in (`vkCreateInstance`), both
+changes in, all five calls to the culling function through the table, version 0.1.0, ELF kept in
+`out/builds/switch-test9`. The toml is unchanged since switch-test8. Built in 2 min. Not run on the Switch yet.
 ## 2026-12-22: right-stick camera (patch 0058), PC only so far
 
-The owner: camera control options first, then widescreen, 2x at stock later. Not yet on the Switch.
+The owner: camera control options first, then widescreen, 2x at stock later. switch-test8: the owner,
+"Initial test felt great" (no logs read yet).
 
 **What it does.** The port menu has a CAMERA section: RIGHT STICK CAMERA (off by default), and once it
 is on CAMERA SPEED (1 to 10; 5 is 180 degrees a second), INVERT LEFT/RIGHT and INVERT UP/DOWN. The
