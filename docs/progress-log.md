@@ -26,7 +26,9 @@ PC checks:
 - No speed measure on the PC: its GPU wait is 0.1 to 1.6 ms a render, so there is little to gain, and
   the a/b stretches held different scenes.
 
-switch-test6: patch 0057 with `--overlap-ab 10` for this test only.
+switch-test6: patch 0057 with `--overlap-ab 10` for this test only. Built in 13 steps:
+NRO 91,938,905 bytes, SHA-256 c9280fc70c05a229a74bb8644701c181699a896770e8d8fbb573c2c8fd0a0d4b,
+renderer in; ELF kept in `out/builds/switch-test6`. Not run on the Switch yet.
 
 ## 2026-12-21 (night): switch-test5 read, the new translucency passes kept
 
