@@ -38,6 +38,11 @@ on screen, so up on the d-pad follows the turned view.
 same function), ceilings, web aiming, cutscene changes with the view turned. Fixed cameras (other modes)
 keep the game's view.
 
+switch-test8: patch 0058 (10 steps, 1 min). NRO 91,951,193 bytes, SHA-256
+b54e46c76a0eee1d98bf6d11eb2019a70de04e95c0cd7b80c72de1b6a46b6681, renderer in (`vkCreateInstance`),
+the camera's argument and menu rows in, version 0.1.0, ELF kept in `out/builds/switch-test8`. The toml
+is unchanged since switch-test7. Not run on the Switch yet.
+
 ## 2026-12-22: switch-test7 read, RENDER AHEAD stays on
 
 Owner's log, one launch with the row changed by hand: clocks CPU 1020, GPU 307, memory 1331 MHz in all
