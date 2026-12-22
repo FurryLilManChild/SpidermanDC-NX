@@ -18,12 +18,13 @@ run**, on the PC or the Switch.
   switches are remembered in the options file.
 - **Vibration (0063)**: a vibration pack in the controller's second slot (behaviour from Flycast, GPL-2.0), played on the
   pad's motors. VIBRATION row, on by default.
-- 0063's unit tests (`test_vibration_cheats.cpp`, one menu case) are written but **not compiled**: 1.1 GB of memory
-  was free, under the 1.5 GB line.
+- 0063's unit tests, compiled alone and run: vibration and cheats 4 cases, 42 checks; menu and wide frame 18 cases, 224
+  checks. The launcher and both window layers (PC with the PC build's flags, Switch with devkitA64) pass a syntax
+  check. No game code was compiled and nothing was linked.
 - **60 fps and LSFG**: `docs/framerate-study.md`. The level loop waits for two refreshes a pass; about 215 functions
   use elapsed time, 33 count frames. A spin in the first wait is 12.0% of switch-test7's full-speed samples.
 
-Next, when the PC is free: the unit tests, the PC build, then runs for autosave (save, quit, load; a manual save in slot
+Next, when the PC is free: the PC build, then runs for autosave (save, quit, load; a manual save in slot
 8 kept), each cheat, unlocks against the card file, and vibration; then switch-test11.
 
 ## 2026-12-22 (later still): the HUD at the edges in 16:9 (patch 0061), switch-test10
