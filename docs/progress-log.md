@@ -4,6 +4,36 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-22: switch-test7 read, RENDER AHEAD stays on
+
+Owner's log, one launch with the row changed by hand: clocks CPU 1020, GPU 307, memory 1331 MHz in all
+72 lines. 1.5x, then a short stretch at 2x. The owner: "it feels to me like RENDER AHEAD being on
+performs better". `spiderman.prev.log` has no `--render-overlap` (an older build), so it was not used.
+
+Seconds at 1.5x that hold a spider-sense peak (700,000 fragments or more in one frame), by the
+renders per second in `each second`:
+
+| | Peaks | Renders/s | Heavy renders over 33 ms |
+|---|---|---|---|
+| ON | 724k to 1,350k | 29 to 30 | 0 in play (1 of 1,617, at boot) |
+| OFF | 756k to 1,136k | 26 to 30 | 101 of 232 |
+
+- In the four OFF stretches with the most trouble, heavy renders took 30 to 43 ms on the render thread,
+  18 to 28 ms of it waiting for the GPU, and the game thread waited 5 to 14 ms. ON: 5 to 12 ms, with
+  0.3 to 0.4 ms of waiting. One OFF spot (943k to 986k) also held 30.
+- Render thread time is not the whole frame with ON (the GPU runs beside it), so renders per second is
+  the fair comparison. The spots are not the same frames in both settings, and there are few of them.
+- The ON heavy average in `render ahead totals` includes the title screens and 2x, so the
+  table uses the stretches, not that line.
+- Left out: two OFF seconds of 14 and 15 renders with gaps of 425 and 449 ms, just before the
+  menu and a level restart; not a steady rate.
+- Speed: 0.98x and 0.99x in two OFF stretches with an effect, 0.99x to 1.00x ON.
+- 2x at stock, ON: 30 renders/s except in one effect of 1.87 to 2.03 million fragments: 28, 23 and 21.
+  The render thread was 24% busy there and the game thread 54%, with 33% in present, so the GPU is
+  the limit. GPU 13 to 18 ms a render on average (1.5x: 7 to 13).
+
+Decision: RENDER AHEAD stays on by default. No code changed.
+
 ## 2026-12-21 (late night): RENDER AHEAD menu row (patch 0057 recut), switch-test7
 
 The owner: the spider-sense effect lasts a few seconds, so switch-test6's automatic 10 s turns could
