@@ -4,6 +4,27 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-21 (night): switch-test5 read, the new translucency passes kept
+
+switch-test5 (owner's log), clocks CPU 1020, GPU 307, memory 1331 MHz in all 27 lines, 1.5x in
+play; `translucency lists: slots taken once per subgroup of 32`, `letterbox: the bottom bar drawn
+down to the last line` (no new screenshot of it: the JPGs in the folder are switch-test3's).
+The owner: about four spider-sense spots, down to 27 or 28 fps where they were about 22 before.
+- Lowest 5 s reading in play 0.97x (switch-test4: 0.91x and 0.92x). The three readings under
+  1.00x in play (0.99, 0.97, 0.99) all fell while an old gather was cycling through.
+- Heavy windows (350,000 or more fragments a render), gather plus resolve: both old 6.86 ms at
+  416,000; old gather 5.72 at 355,000; old resolve 6.05 at 357,000; both new 5.01 at 467,000. Per
+  million fragments about 16 to 17 ms for the first three and 10.7 for both new, about 35% less.
+  Only one heavy window ran with both new (peak 788,360, held 1.00x), so this is an indication,
+  short of the three rounds the rules ask for. Light windows show no clear difference. The
+  run-long totals mix different scenes and are not a fair comparison.
+- What is left: the render thread waits for the GPU to finish the last frame before preparing the
+  next (`off_->finish()` in `render_loop`), so CPU and GPU take turns. At 0.97x: GPU wait 8.8 ms,
+  drawing 10.2, decode 1.0, guard band 1.1 (averages; the worst frames are longer), GPU 12.4 ms.
+  Two renders in flight would let them overlap. Not built.
+
+`--oit-ab 10` taken out of `port.cmake`; both new passes stay on. No build made since.
+
 ## 2026-12-21 (evening): switch-test4 read, translucency speedups and letterbox fill (patch 0056)
 
 switch-test4 (owner's logs), clocks CPU 1020, GPU 307, memory 1331 MHz in every line:
