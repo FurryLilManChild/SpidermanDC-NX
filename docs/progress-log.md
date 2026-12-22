@@ -43,6 +43,11 @@ thread switch leaves a `scope_function` function to the interpreter, that ran ou
 is scoped now, which showed it; switch-test11 has the same hole in the autosave's and cheats' functions, though no log shows
 it happening. Fixed in 0068, with a test that fails with the same message without the fix. Both inputs now run to the end.
 
+**switch-test12** built in 2 minutes (24 steps): 92,069,977 bytes, SHA-256
+426bab7d2469d977928e4518229706d2cdc4aefe251028c2543f7307e7d33755, `vkCreateInstance` present, version 0.1.0, renderer ON, the
+toml the same as test11's. ELF in `out/builds/switch-test12`. For the test: AUTOSAVE on, then 60 FPS (TRIAL) off
+and on in the same places, at stock and at 1224 MHz.
+
 **Not done**: webs, particles, effects and the HUD move at 30; fog fades that count drawings may run twice as fast; scripted
 scenes stay as they were. No combat, web swinging or later level has been seen at 60.
 
