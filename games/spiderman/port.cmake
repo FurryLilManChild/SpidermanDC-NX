@@ -96,6 +96,10 @@ set(PORT_STICK_SQUARE ON)
 # SPIDRMAN.DAT is the 2,596 bytes at 0x8C28040C: 512 of header, eight such slots, and the high
 # scores of 0x8C20F290. 0x8C20F648 is set in the demo; 0x8C20F64C from one main menu entry
 # that is not the story. 0x0C18FFA0 looks at the card, 0x0C18F800 is the game's Card_Save.
+# --refresh-wait: 0x0C0B12A0 spins until 0x8C202D98, the refresh counter, has gone up by R4 (12% of
+# the console's samples in switch-test7). The three returns are its calls at the end of a pass of the
+# level loop 0x0C062780; the picture flip waits for a refresh of its own, so a pass takes two. The 60
+# FPS row (a trial, off by default: docs/framerate-study.md) drops those three.
 # --vibration: a vibration pack in the controller's second slot; the game drives it through Sega's
 # library (0x0C045E92) and has a VIBRATION row of its own in its options.
 # --cheats: the game's cheat codes as switches (the owner, 2026-12-22). 0x0C0C7CE0 looks a typed code
@@ -113,6 +117,7 @@ set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E
     --widescreen 0x0C1756C0:0x8C25B45A
     --hud 0x0C0BD400:0x0C18ADC0:0x0C18AF60:0x0C0B8140
     --autosave tick=0x0C062060,done=0x0C0C73A0,block=0x8C20F88C,size=188,key=4,keysize=59,name=63,file=SPIDRMAN.DAT,slots=512,slot=7,first=l1a1_t,skip=0x8C20F648,skip=0x8C20F64C,check=0x0C18FFA0,save=0x0C18F800,buffer=0x8C28040C,copy=0x8C20F290:0x8C280BEC:578
+    --refresh-wait 0x0C0B12A0:0x8C202D98:0x0C062936,0x0C062980,0x0C062A6E
     --vibration
     --cheats INVULNERABLE=0x8C1CB830,UNLIMITED_WEBBING=0x8C1CB85C,PULSATING_HEAD=0x8C1CB868,J_JAMES_JEWETT=0x8C1CB87C,WHAT_IF_CONTEST=@0x8C1CB820,STICK_SPIDEY=^0x8C21B59C,TOON_SPIDEY=^0x8C21B5A0,LEVEL_SELECT=0x8C1CB844,ALL_COSTUMES=+0x8C20F90C,ALL_GALLERIES=+0x8C20F910+0x8C20F914+0x8C20F918+0x8C20F91C+b0x8C20F8E1,menus=0x0C0E8EA0,done=0x0C0C73A0,real=0x0C0E69C0,real=0x0C0E5FC0,real=0x0C190200,real=0x0C0E4CA0)
 
@@ -131,6 +136,6 @@ set(PORT_TRANSLATE_FLAGS --stable-parts --part-bytes 1572864 --call-by-table 0x0
     --call-by-table 0x0C0BD400 --call-by-table 0x0C18ADC0 --call-by-table 0x0C18AF60
     --call-by-table 0x0C0B8140 --call-by-table 0x0C062060 --call-by-table 0x0C0C73A0
     --call-by-table 0x0C0E8EA0 --call-by-table 0x0C0E69C0 --call-by-table 0x0C0E5FC0
-    --call-by-table 0x0C190200 --call-by-table 0x0C0E4CA0)
+    --call-by-table 0x0C190200 --call-by-table 0x0C0E4CA0 --call-by-table 0x0C0B12A0)
 set(PORT_PARTS_SWITCH 256)
 set(PORT_PARTS_PC 256)

@@ -56,8 +56,10 @@ should fall back to 30, as the library already does.
 
 ## The trial (small, PC first)
 
+Steps 1 and 2 are written (patch 0064, `--refresh-wait`), not compiled or run.
+
 1. Skip the clock over wait 1 (always; no change in what is shown).
-2. A 60 FPS row, off by default, `--sixty` with the loop's addresses in port.cmake: drop wait 1 in levels only.
+2. A 60 FPS row, off by default, with the loop's addresses in port.cmake: drop wait 1 in levels only.
 3. Same recorded input at 30 and 60: the distance walked, a jump's height, the timer, enemy timing, web swinging,
    the camera. Correct the frame counters by what differs.
 4. Then the Switch, at 1.5x.

@@ -24,7 +24,11 @@ run**, on the PC or the Switch.
 - **60 fps and LSFG**: `docs/framerate-study.md`. The level loop waits for two refreshes a pass; about 215 functions
   use elapsed time, 33 count frames. A spin in the first wait is 12.0% of switch-test7's full-speed samples.
 
-Next, when the PC is free: the PC build, then runs for autosave (save, quit, load; a manual save in slot
+- **60 fps trial (0064)**, added at the owner's yes: a 60 FPS (TRIAL) row, off by default, drops the level loop's own
+  wait; the wait's spin itself is now a clock jump, always. **Not compiled at all**, tests included: the owner asked to
+  hold off the PC. Frame-counted code is not corrected yet; the trial is to show how much of it matters.
+
+Next, when the PC is free: 0064's tests, the PC build, the same recorded input at 30 and 60, then runs for autosave (save, quit, load; a manual save in slot
 8 kept), each cheat, unlocks against the card file, and vibration; then switch-test11.
 
 ## 2026-12-22 (later still): the HUD at the edges in 16:9 (patch 0061), switch-test10

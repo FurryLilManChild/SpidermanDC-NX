@@ -1,0 +1,414 @@
+diff --git a/render/include/dream/render/port_menu.h b/render/include/dream/render/port_menu.h
+index f83d01d..bb04ff1 100644
+--- a/render/include/dream/render/port_menu.h
++++ b/render/include/dream/render/port_menu.h
+@@ -61,6 +61,8 @@ struct PortOptions {
+     // SpidermanDC-nx: save progress by itself. Counts only where the launcher offers it
+     // (--autosave, which also shows the row).
+     bool autosave = false;
++    // SpidermanDC-nx: a pass of the game's loop per refresh where it fits (--refresh-wait).
++    bool sixty = false;
+     // SpidermanDC-nx: the guest's rumble on the host's pad. Counts only where the launcher offers
+     // it (--vibration).
+     bool vibration = true;
+@@ -75,7 +77,7 @@ struct PortOptions {
+                translucency == o.translucency && scale == o.scale && pacing == o.pacing &&
+                render_ahead == o.render_ahead && camera_stick == o.camera_stick &&
+                camera_speed == o.camera_speed && camera_invert_x == o.camera_invert_x &&
+-               camera_invert_y == o.camera_invert_y && autosave == o.autosave &&
++               camera_invert_y == o.camera_invert_y && autosave == o.autosave && sixty == o.sixty &&
+                vibration == o.vibration && cheats == o.cheats;
+     }
+ };
+@@ -97,6 +99,7 @@ public:
+     int snapshots = 0;
+     bool show_render_ahead = false;  // SpidermanDC-nx: the RENDER AHEAD row
+     bool show_camera = false;        // SpidermanDC-nx: the CAMERA section
++    bool show_sixty = false;         // SpidermanDC-nx: the 60 FPS row
+     bool show_autosave = false;      // SpidermanDC-nx: the AUTOSAVE row
+     bool show_vibration = false;     // SpidermanDC-nx: the VIBRATION row
+     // SpidermanDC-nx: the CHEATS page, behind a row of its own when there are any.
+@@ -147,6 +150,7 @@ private:
+         kResume = 0,
+         kControls,
+         kAutosave,
++        kSixty,
+         kVibration,
+         kCheats,
+         kFps,
+@@ -191,6 +195,8 @@ private:
+             return show_snapshot;
+         if (row == kRenderAhead)
+             return show_render_ahead;
++        if (row == kSixty)
++            return show_sixty;
+         if (row == kAutosave)
+             return show_autosave;
+         if (row == kVibration)
+diff --git a/render/src/port_menu.cpp b/render/src/port_menu.cpp
+index 80f8800..516f587 100644
+--- a/render/src/port_menu.cpp
++++ b/render/src/port_menu.cpp
+@@ -66,6 +66,7 @@ std::string PortOptions::to_text() const {
+     s += "CAMERA_SPEED=" + std::to_string(camera_speed) + "\n";
+     s += "CAMERA_INVERT_X=" + std::string(camera_invert_x ? "1" : "0") + "\n";
+     s += "CAMERA_INVERT_Y=" + std::string(camera_invert_y ? "1" : "0") + "\n";
++    s += "SIXTY=" + std::string(sixty ? "1" : "0") + "\n";
+     s += "AUTOSAVE=" + std::string(autosave ? "1" : "0") + "\n";
+     s += "VIBRATION=" + std::string(vibration ? "1" : "0") + "\n";
+     s += "CHEATS=" + std::to_string(cheats) + "\n";
+@@ -104,6 +105,8 @@ PortOptions PortOptions::from_text(std::string_view text) {
+             o.camera_invert_y = v != 0;
+         else if (key == "AUTOSAVE" && to_int(value, v))
+             o.autosave = v != 0;
++        else if (key == "SIXTY" && to_int(value, v))
++            o.sixty = v != 0;
+         else if (key == "VIBRATION" && to_int(value, v))
+             o.vibration = v != 0;
+         else if (key == "CHEATS" && to_int(value, v))
+@@ -143,7 +146,7 @@ const PortMenu::Item PortMenu::kLayout[] = {
+     {-1, "GAME"},      {kResume, nullptr},       {kControls, nullptr},
+     {kAutosave, nullptr}, {kVibration, nullptr}, {kCheats, nullptr}, {-1, "CAMERA"},
+     {kCameraStick, nullptr}, {kCameraSpeed, nullptr}, {kCameraInvertX, nullptr},
+-    {kCameraInvertY, nullptr}, {-1, "DISPLAY"},
++    {kCameraInvertY, nullptr}, {-1, "DISPLAY"}, {kSixty, nullptr},
+     {kFps, nullptr},   {kScreen, nullptr},       {kScale, nullptr},    {kTranslucency, nullptr},
+     {kRenderAhead, nullptr},
+     {kPacing, nullptr}, {-1, "SOUND"},           {kVolume, nullptr},   {-1, "SYSTEM"},
+@@ -198,6 +201,9 @@ void PortMenu::adjust(int delta) {
+                     options_.cheats &= ~(1u << j);
+     }
+     switch (row_) {
++        case kSixty:
++            options_.sixty = !options_.sixty;
++            break;
+         case kVibration:
+             options_.vibration = !options_.vibration;
+             break;
+@@ -372,7 +378,7 @@ std::string PortMenu::panel_look(unsigned width, unsigned height) const {
+ std::string PortMenu::rows_look() const {
+     std::string look = options_.to_text() + std::to_string(row_) + ' ' + std::to_string(snapshots);
+     for (const Cheat& c : cheats) look += c.name + (c.unlock ? "+" : ",");
+-    for (const bool b : {show_snapshot, show_render_ahead, show_camera, show_autosave, show_vibration, cheat_page_, offer_wide,
++    for (const bool b : {show_snapshot, show_render_ahead, show_camera, show_autosave, show_vibration, show_sixty, cheat_page_, offer_wide,
+                          clock_})
+         look += b ? '1' : '0';
+     return look;
+@@ -444,6 +450,10 @@ void PortMenu::draw_rows(std::uint32_t* rgba, unsigned pitch, unsigned width, un
+                     ui::row(f, m, p, y, sel, "CONTROLS");
+                     ui::value_text(f, m, p, y, sel, "...");
+                     break;
++                case kSixty:
++                    ui::row(f, m, p, y, sel, "60 FPS (TRIAL)");
++                    ui::value_toggle(f, m, p, y, sel, options_.sixty);
++                    break;
+                 case kVibration:
+                     ui::row(f, m, p, y, sel, "VIBRATION");
+                     ui::value_toggle(f, m, p, y, sel, options_.vibration);
+diff --git a/render/tests/test_port_menu.cpp b/render/tests/test_port_menu.cpp
+index 700e978..da2141e 100644
+--- a/render/tests/test_port_menu.cpp
++++ b/render/tests/test_port_menu.cpp
+@@ -149,6 +149,21 @@ TEST_CASE("port menu: the autosave row") {
+     }
+ }
+ 
++// SpidermanDC-nx: the 60 FPS row.
++TEST_CASE("port menu: 60 fps is off, and hidden unless offered") {
++    CHECK_FALSE(PortOptions::from_text("").sixty);
++    PortOptions on;
++    on.sixty = true;
++    CHECK(PortOptions::from_text(on.to_text()) == on);
++    PortMenu m;
++    m.show_sixty = true;
++    m.open(PortOptions{}, false);
++    m.move(1);  // controls
++    m.move(1);  // 60 fps
++    m.adjust(1);
++    CHECK(m.options().sixty);
++}
++
+ // SpidermanDC-nx: the CHEATS page.
+ TEST_CASE("port menu: the cheats page") {
+     CHECK(PortOptions::from_text("").vibration);
+@@ -327,7 +342,7 @@ TEST_CASE("port menu: the canvas shows exactly what draw() draws, and draws only
+         };
+         PortMenu m;
+         m.cheats = {{"A", false, false}, {"B", false, true}};
+-        m.show_camera = m.show_vibration = m.show_autosave = m.show_render_ahead = m.offer_wide = m.show_snapshot = true;
++        m.show_camera = m.show_sixty = m.show_vibration = m.show_autosave = m.show_render_ahead = m.offer_wide = m.show_snapshot = true;
+         m.open(PortOptions{}, true);
+         MenuCanvas canvas;
+         unsigned rng = 1;
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index e76322a..607a1c4 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -974,6 +974,18 @@ struct Live {
+                         skipped_s * 1000.0, guest_s > 0 ? 100.0 * skipped_s / guest_s : 0.0);
+             perf_idle_last = is;
+         }
++        // SpidermanDC-nx: --refresh-wait.
++        if (const auto& w = dream::sh4::refresh_wait(); w.stats.calls != perf_refresh_calls) {
++            std::printf("refresh wait: %llu waits, %.0f ms of guest time not run, %llu dropped "
++                        "(60 fps %s)\n",
++                        static_cast<unsigned long long>(w.stats.calls - perf_refresh_calls),
++                        static_cast<double>(w.stats.cycles - perf_refresh_cycles) / 200e3,
++                        static_cast<unsigned long long>(w.dropped - perf_refresh_dropped),
++                        w.drop ? "on" : "off");
++            perf_refresh_calls = w.stats.calls;
++            perf_refresh_cycles = w.stats.cycles;
++            perf_refresh_dropped = w.dropped;
++        }
+         // CTDC-nx: refreshes that showed the frame before the one still being rendered.
+         if (presents_unwaited != perf_unwaited_at) {
+             std::printf("pacing: %llu refreshes did not wait for the render in flight\n",
+@@ -1018,7 +1030,7 @@ struct Live {
+         // game run on, instead of waiting here for the frame in flight (switch-test23: 13% of the
+         // game thread at stock clocks in Emerald Coast, over half at the title screen). At most one
+         // refresh in a row, so a render thread that is always busy still gets its frames shown.
+-        if (options.pacing == 0 && render_threaded && !paused() && !menu.is_open() &&
++        if (options.pacing == 0 && !options.sixty && render_threaded && !paused() && !menu.is_open() &&
+             !port.is_open() && !skipped_last_present_ && render_in_flight()) {
+             skipped_last_present_ = true;
+             ++presents_skipped;
+@@ -1492,6 +1504,10 @@ struct Live {
+                     std::printf(" [%s]", g_cheats.cheats.items[i].name.c_str());
+             std::printf("%s\n", options.cheats ? "" : " none");
+         }
++        if (auto& w = dream::sh4::refresh_wait(); w.function && w.drop != options.sixty) {
++            w.drop = options.sixty;
++            std::printf("60 fps: %s\n", options.sixty ? "on" : "off");
++        }
+         if (g_autosave.tick && g_autosave.on != options.autosave) {
+             g_autosave.on = options.autosave;
+             g_autosave.clock.reset();
+@@ -1680,6 +1696,7 @@ struct Live {
+     void open_port() {
+         port.show_render_ahead = render_overlap;
+         port.show_camera = g_stick_camera.hooked;
++        port.show_sixty = !dream::sh4::refresh_wait().droppable.empty();
+         port.show_autosave = g_autosave.tick != nullptr;
+         port.show_vibration = g_vibration != nullptr;
+         port.cheats.clear();
+@@ -2229,6 +2246,7 @@ struct Live {
+     std::uint64_t perf_gpu_at = 0, perf_presented_at = 0, perf_rendered_at = 0, perf_cycles_at = 0;
+     std::chrono::steady_clock::time_point slow_from{};  // SA-nx: dream_port_slow's window
+     dream::sh4::IdleSkipStats perf_idle_last;
++    std::uint64_t perf_refresh_calls = 0, perf_refresh_cycles = 0, perf_refresh_dropped = 0;
+     const std::uint64_t* stretched_out = nullptr;  // SA-nx: the sink's stretched frames
+     std::uint64_t perf_stretched_at = 0, perf_yuv_at = 0;
+     std::uint64_t slow_cycles = 0;
+@@ -2776,6 +2794,10 @@ void usage(const char* argv0, std::FILE* out) {
+         "                         function that drops objects outside the view, P the address of\n"
+         "                         its left and right plane normals (3 signed 16-bit words each,\n"
+         "                         4096 to 1.0); translate with --call-by-table F\n"
++        "  --refresh-wait F:C[:PR,PR]  F is a guest function that spins until the refresh counter at\n"
++        "                         C has gone up by R4: jump the clock instead. With PRs (return\n"
++        "                         addresses in the game's loop), a 60 FPS row that drops those waits.\n"
++        "                         Translate with --call-by-table F\n"
+         "  --vibration            a vibration pack in the controller's second slot, played on the\n"
+         "                         host's pad, with a VIBRATION row in the port menu\n"
+         "  --cheats K=V,...       the guest's own cheats as a page of the port menu (the keys:\n"
+@@ -3761,6 +3783,7 @@ int main(int argc, char** argv) {
+     int oit_ab_s = 0;                 // SpidermanDC-nx: --oit-ab SECONDS
+     bool render_overlap = false;      // SpidermanDC-nx: --render-overlap
+     std::string stick_camera;         // SpidermanDC-nx: --stick-camera (install_stick_camera)
++    std::string refresh_wait;         // SpidermanDC-nx: --refresh-wait
+     std::string cheats_arg;           // SpidermanDC-nx: --cheats (install_cheats)
+     bool vibration = false;           // SpidermanDC-nx: --vibration
+     std::string autosave;             // SpidermanDC-nx: --autosave (install_autosave)
+@@ -3927,6 +3950,8 @@ int main(int argc, char** argv) {
+             stick_camera = argv[++i];
+         else if (!std::strcmp(argv[i], "--widescreen") && i + 1 < argc)
+             widescreen = argv[++i];
++        else if (!std::strcmp(argv[i], "--refresh-wait") && i + 1 < argc)
++            refresh_wait = argv[++i];
+         else if (!std::strcmp(argv[i], "--vibration"))
+             vibration = true;
+         else if (!std::strcmp(argv[i], "--cheats") && i + 1 < argc)
+@@ -4971,6 +4996,13 @@ int main(int argc, char** argv) {
+                 install_hud(sys.memory, hud);
+             if (!autosave.empty())
+                 install_autosave(sys.memory, autosave, card_ptr);
++            if (!refresh_wait.empty()) {
++                dream::sh4::RefreshWait w;
++                const bool ok = dream::sh4::parse_refresh_wait(refresh_wait, w) &&
++                                dream::sh4::enable_refresh_wait(sys.memory, w);
++                std::printf("refresh wait: %s, %zu can be dropped for 60 fps\n",
++                            ok ? "native" : "not enabled (--refresh-wait)", w.droppable.size());
++            }
+             if (!cheats_arg.empty())
+                 install_cheats(sys.memory, cheats_arg);
+             if (!sofdec_server.empty())
+diff --git a/runtime/include/dream/runtime/sh4/idle_skip.h b/runtime/include/dream/runtime/sh4/idle_skip.h
+index 5a4c535..61ae2b4 100644
+--- a/runtime/include/dream/runtime/sh4/idle_skip.h
++++ b/runtime/include/dream/runtime/sh4/idle_skip.h
+@@ -45,4 +45,22 @@ bool enable_idle_skip(::dream::Memory& m, std::uint32_t function,
+ bool parse_idle_callers(const std::string& text, std::vector<IdleCaller>& out);
+ const IdleSkipStats& idle_skip_stats() noexcept;
+ 
++// SpidermanDC-nx: a guest function that spins until a counter, moved by the vertical blank's
++// interrupt, has gone up by R4 (`counter + r4 <= counter` as unsigned numbers). Done natively: the
++// clock jumps from event to event instead. The guest function must do nothing else. With `drop`
++// on, the calls that return to one of `droppable` do not wait at all: a game loop that waits here
++// and again in its picture flip then runs at one refresh a pass when its work fits.
++struct RefreshWait {
++    std::uint32_t function = 0, counter = 0;
++    std::vector<std::uint32_t> droppable;
++    bool drop = false;
++    IdleSkipStats stats;       // skips and cycles: clock jumps
++    std::uint64_t dropped = 0;
++};
++// FUNCTION:COUNTER[:PR,PR,...] in C notation.
++bool parse_refresh_wait(const std::string& text, RefreshWait& out);
++// False when the function has no translation. The one in force is refresh_wait().
++bool enable_refresh_wait(::dream::Memory& m, const RefreshWait& w);
++RefreshWait& refresh_wait() noexcept;
++
+ }  // namespace dream::sh4
+diff --git a/runtime/src/sh4/abi_bare.cpp b/runtime/src/sh4/abi_bare.cpp
+index 5bdefc5..b7e8111 100644
+--- a/runtime/src/sh4/abi_bare.cpp
++++ b/runtime/src/sh4/abi_bare.cpp
+@@ -329,6 +329,75 @@ bool parse_idle_callers(const std::string& text, std::vector<IdleCaller>& out) {
+     return !out.empty();
+ }
+ 
++namespace {
++RefreshWait g_refresh_wait;
++
++void refresh_wait_fn(Ctx& c, ::dream::Memory& m) {
++    RefreshWait& w = g_refresh_wait;
++    const std::uint32_t entry_pr = take_entry_pr(c, w.function);
++    const std::uint32_t target = m.read32(w.counter) + c.r[4];
++    ++w.stats.calls;
++    c.cycles += 12;
++    bool wait = true;
++    if (w.drop)
++        for (const std::uint32_t pr : w.droppable)
++            if ((c.pr & 0x1FFFFFFFu) == pr) {
++                wait = false;
++                ++w.dropped;
++            }
++    for (;;) {
++        if (c.cycles >= c.next_event) {
++            c.pc = w.function;
++            deliver_irq(c, m);
++        }
++        if (!wait || m.read32(w.counter) >= target)
++            break;
++        if (c.next_event > c.cycles && c.next_event != ~std::uint64_t{0}) {
++            ++w.stats.skips;
++            w.stats.cycles += c.next_event - c.cycles;
++            c.cycles = c.next_event;
++        } else {
++            c.cycles += 8;  // an event is due but held back: time passes as in the loop
++        }
++    }
++    if (c.pr != entry_pr)
++        nonlocal_return(c, m, c.pr);
++}
++}  // namespace
++
++bool parse_refresh_wait(const std::string& text, RefreshWait& out) {
++    out = RefreshWait{};
++    const char* at = text.c_str();
++    const auto number = [&at](std::uint32_t& v) {
++        char* after = nullptr;
++        v = static_cast<std::uint32_t>(std::strtoul(at, &after, 0));
++        const bool ok = after != at && v != 0;
++        at = after;
++        return ok;
++    };
++    if (!number(out.function) || *at++ != ':' || !number(out.counter))
++        return false;
++    for (char next = ':'; *at; next = ',') {
++        std::uint32_t pr = 0;
++        if (*at++ != next || !number(pr))
++            return false;
++        out.droppable.push_back(pr & 0x1FFFFFFFu);
++    }
++    return true;
++}
++
++bool enable_refresh_wait(::dream::Memory& m, const RefreshWait& w) {
++    if (!find_function(w.function, &m))
++        return false;
++    g_refresh_wait = w;
++    override_function(w.function, refresh_wait_fn);
++    return true;
++}
++
++RefreshWait& refresh_wait() noexcept {
++    return g_refresh_wait;
++}
++
+ const IdleSkipStats& idle_skip_stats() noexcept {
+     return g_idle_stats;
+ }
+diff --git a/runtime/tests/test_idle_skip.cpp b/runtime/tests/test_idle_skip.cpp
+index 57330f7..57cbc58 100644
+--- a/runtime/tests/test_idle_skip.cpp
++++ b/runtime/tests/test_idle_skip.cpp
+@@ -61,3 +61,59 @@ TEST_CASE("idle skip: through a dispatcher, only the wait loop's call skips") {
+     m.write16(0x8C0F5000u, 0x0009);
+     CHECK_FALSE(sh4::enable_idle_skip(m, 0x8C0F5000u, callers, error));
+ }
++
++namespace {
++void spin_stand_in(sh4::Ctx&, Memory&) {}
++const sh4::FunctionEntry kSpin[] = {{0x0C0F6000u, spin_stand_in}};
++
++// A refresh every 1000 cycles.
++struct Refresh final : sh4::Hooks {
++    std::uint32_t counter = 0;
++    void on_poll(sh4::Ctx& c, Memory& m) override {
++        m.write32(counter, m.read32(counter) + 1);
++        c.next_event += 1000;
++    }
++    void on_trapa(sh4::Ctx&, Memory&, std::uint32_t) override {}
++    void on_rte(sh4::Ctx&, Memory&) override {}
++    void on_untranslated(sh4::Ctx&, Memory&, std::uint32_t) override {}
++};
++}  // namespace
++
++TEST_CASE("refresh wait: the clock jumps, and only the loop's calls can be dropped") {
++    sh4::RefreshWait w;
++    CHECK_FALSE(sh4::parse_refresh_wait("", w));
++    CHECK_FALSE(sh4::parse_refresh_wait("0x0C0F6000", w));
++    CHECK_FALSE(sh4::parse_refresh_wait("0x0C0F6000:0x8C0F7000,1", w));
++    REQUIRE(sh4::parse_refresh_wait("0x0C0F6000:0x8C0F7000", w));
++    CHECK(w.droppable.empty());
++    REQUIRE(sh4::parse_refresh_wait("0x0C0F6000:0x8C0F7000:0x0C0F8004,0x8C0F8010", w));
++    REQUIRE(w.droppable.size() == 2);
++    CHECK(w.droppable[1] == 0x0C0F8010u);
++
++    sh4::register_functions(kSpin, 1);
++    BareMemory m;
++    Refresh hooks;
++    hooks.counter = w.counter;
++    sh4::Hooks* before = sh4::hooks();
++    sh4::set_hooks(&hooks);
++    REQUIRE(sh4::enable_refresh_wait(m, w));
++    sh4::Ctx c{};
++    c.pr = 0x8C0F8004u;
++    c.r[4] = 2;
++    c.cycles = 100;
++    c.next_event = 1000;
++    m.write32(w.counter, 7);
++    sh4::call_indirect(c, m, 0x8C0F6000u);
++    CHECK(m.read32(w.counter) == 9);
++    CHECK(c.cycles == 2000);
++    CHECK(sh4::refresh_wait().stats.skips == 2);
++
++    sh4::refresh_wait().drop = true;
++    sh4::call_indirect(c, m, 0x8C0F6000u);
++    CHECK(m.read32(w.counter) == 9);
++    CHECK(sh4::refresh_wait().dropped == 1);
++    c.pr = 0x8C0F9000u;  // a menu's wait still waits
++    sh4::call_indirect(c, m, 0x8C0F6000u);
++    CHECK(m.read32(w.counter) == 11);
++    sh4::set_hooks(before);
++}
