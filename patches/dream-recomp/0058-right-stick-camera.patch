@@ -1,0 +1,738 @@
+diff --git a/render/include/dream/render/port_menu.h b/render/include/dream/render/port_menu.h
+index 328e833..54c5d30 100644
+--- a/render/include/dream/render/port_menu.h
++++ b/render/include/dream/render/port_menu.h
+@@ -52,6 +52,12 @@ struct PortOptions {
+     // SpidermanDC-nx: prepare the next frame while the GPU draws the last one. Counts only where
+     // the launcher offers it (--render-overlap, which also shows the row).
+     bool render_ahead = true;
++    // SpidermanDC-nx: the right stick turns the game's camera. Counts only where the launcher
++    // offers it (--stick-camera, which also shows the rows). speed: 1 to 10.
++    bool camera_stick = false;
++    int camera_speed = 5;
++    bool camera_invert_x = false;
++    bool camera_invert_y = false;
+ 
+     std::string to_text() const;
+     static PortOptions from_text(std::string_view text);
+@@ -59,7 +65,9 @@ struct PortOptions {
+         return show_fps == o.show_fps && screen == o.screen && volume == o.volume &&
+                cpu_mhz == o.cpu_mhz && gpu_mhz == o.gpu_mhz && mem_mhz == o.mem_mhz &&
+                translucency == o.translucency && scale == o.scale && pacing == o.pacing &&
+-               render_ahead == o.render_ahead;
++               render_ahead == o.render_ahead && camera_stick == o.camera_stick &&
++               camera_speed == o.camera_speed && camera_invert_x == o.camera_invert_x &&
++               camera_invert_y == o.camera_invert_y;
+     }
+ };
+ 
+@@ -79,6 +87,7 @@ public:
+     bool show_snapshot = false;
+     int snapshots = 0;
+     bool show_render_ahead = false;  // SpidermanDC-nx: the RENDER AHEAD row
++    bool show_camera = false;        // SpidermanDC-nx: the CAMERA section
+ 
+     // `can_set_clock`: whether to show the CPU row.
+     void open(const PortOptions& o, bool can_set_clock);
+@@ -115,6 +124,10 @@ private:
+         kScale,
+         kPacing,
+         kRenderAhead,
++        kCameraStick,
++        kCameraSpeed,
++        kCameraInvertX,
++        kCameraInvertY,
+         kCpu,
+         kGpu,
+         kMem,
+@@ -136,6 +149,10 @@ private:
+             return show_snapshot;
+         if (row == kRenderAhead)
+             return show_render_ahead;
++        if (row == kCameraStick)
++            return show_camera;
++        if (row == kCameraSpeed || row == kCameraInvertX || row == kCameraInvertY)
++            return show_camera && options_.camera_stick;  // they mean nothing with it off
+         if (row == kPacing)
+             return DREAM_PORT_PACING_CHOICE != 0;  // CTDC-nx: none for 60 fps games
+         if (row == kTranslucency)
+diff --git a/render/include/dream/render/vk/window.h b/render/include/dream/render/vk/window.h
+index 4133b49..c200e40 100644
+--- a/render/include/dream/render/vk/window.h
++++ b/render/include/dream/render/vk/window.h
+@@ -106,6 +106,9 @@ public:
+     // rises over about 150 ms, because a keyboard accelerator that is only ever fully down or
+     // fully up is most of why a driving game needs a pad.
+     float pad_value(PadControl c) const noexcept;
++    // SpidermanDC-nx: the right stick as it is, -1 to 1, right and down positive, with no dead
++    // zone; the first pad that is off centre. Zero while a binding is being captured.
++    void right_stick(float& x, float& y) const noexcept;
+ 
+     // "KEYBOARD" first, then one row per connected pad. Rebuilt on hot-plug.
+     const std::vector<std::string>& devices() const noexcept { return devices_; }
+diff --git a/render/src/port_menu.cpp b/render/src/port_menu.cpp
+index dabe3ce..b967a24 100644
+--- a/render/src/port_menu.cpp
++++ b/render/src/port_menu.cpp
+@@ -62,6 +62,10 @@ std::string PortOptions::to_text() const {
+     s += "SCALE=" + std::string(scale == 200 ? "2" : scale == 150 ? "1.5" : "1") + "\n";
+     s += "PACING=" + std::string(pacing == 1 ? "latency" : "smooth") + "\n";
+     s += "RENDER_AHEAD=" + std::string(render_ahead ? "1" : "0") + "\n";
++    s += "CAMERA_STICK=" + std::string(camera_stick ? "1" : "0") + "\n";
++    s += "CAMERA_SPEED=" + std::to_string(camera_speed) + "\n";
++    s += "CAMERA_INVERT_X=" + std::string(camera_invert_x ? "1" : "0") + "\n";
++    s += "CAMERA_INVERT_Y=" + std::string(camera_invert_y ? "1" : "0") + "\n";
+     s += "TRANSLUCENCY=" +
+          std::string(translucency == 1   ? "fast"
+                      : translucency == 3 ? "triangle"
+@@ -87,6 +91,14 @@ PortOptions PortOptions::from_text(std::string_view text) {
+             o.show_fps = v != 0;
+         else if (key == "RENDER_AHEAD" && to_int(value, v))
+             o.render_ahead = v != 0;
++        else if (key == "CAMERA_STICK" && to_int(value, v))
++            o.camera_stick = v != 0;
++        else if (key == "CAMERA_SPEED" && to_int(value, v))
++            o.camera_speed = std::clamp(v, 1, 10);
++        else if (key == "CAMERA_INVERT_X" && to_int(value, v))
++            o.camera_invert_x = v != 0;
++        else if (key == "CAMERA_INVERT_Y" && to_int(value, v))
++            o.camera_invert_y = v != 0;
+         else if (key == "SCREEN")
+             o.screen = value == "stretch" ? 1 : 0;
+         else if (key == "VOLUME" && to_int(value, v))
+@@ -118,7 +130,9 @@ void PortMenu::open(const PortOptions& o, bool can_set_clock) {
+ }
+ 
+ const PortMenu::Item PortMenu::kLayout[] = {
+-    {-1, "GAME"},      {kResume, nullptr},       {kControls, nullptr}, {-1, "DISPLAY"},
++    {-1, "GAME"},      {kResume, nullptr},       {kControls, nullptr}, {-1, "CAMERA"},
++    {kCameraStick, nullptr}, {kCameraSpeed, nullptr}, {kCameraInvertX, nullptr},
++    {kCameraInvertY, nullptr}, {-1, "DISPLAY"},
+     {kFps, nullptr},   {kScreen, nullptr},       {kScale, nullptr},    {kTranslucency, nullptr},
+     {kRenderAhead, nullptr},
+     {kPacing, nullptr}, {-1, "SOUND"},           {kVolume, nullptr},   {-1, "SYSTEM"},
+@@ -155,6 +169,18 @@ void PortMenu::adjust(int delta) {
+         case kRenderAhead:
+             options_.render_ahead = !options_.render_ahead;
+             break;
++        case kCameraStick:
++            options_.camera_stick = !options_.camera_stick;
++            break;
++        case kCameraSpeed:
++            options_.camera_speed = std::clamp(options_.camera_speed + delta, 1, 10);
++            break;
++        case kCameraInvertX:
++            options_.camera_invert_x = !options_.camera_invert_x;
++            break;
++        case kCameraInvertY:
++            options_.camera_invert_y = !options_.camera_invert_y;
++            break;
+         case kScreen:
+             options_.screen = options_.screen == 1 ? 0 : 1;
+             break;
+@@ -346,6 +372,23 @@ void PortMenu::draw(std::uint32_t* rgba, unsigned pitch, unsigned width, unsigne
+                     ui::row(f, m, p, y, sel, "RENDER AHEAD");
+                     ui::value_toggle(f, m, p, y, sel, options_.render_ahead);
+                     break;
++                case kCameraStick:
++                    ui::row(f, m, p, y, sel, "RIGHT STICK CAMERA");
++                    ui::value_toggle(f, m, p, y, sel, options_.camera_stick);
++                    break;
++                case kCameraSpeed:
++                    ui::row(f, m, p, y, sel, "CAMERA SPEED");
++                    ui::value_bar(f, m, p, y, sel, options_.camera_speed, 10,
++                                  std::to_string(options_.camera_speed));
++                    break;
++                case kCameraInvertX:
++                    ui::row(f, m, p, y, sel, "INVERT LEFT/RIGHT");
++                    ui::value_toggle(f, m, p, y, sel, options_.camera_invert_x);
++                    break;
++                case kCameraInvertY:
++                    ui::row(f, m, p, y, sel, "INVERT UP/DOWN");
++                    ui::value_toggle(f, m, p, y, sel, options_.camera_invert_y);
++                    break;
+                 case kPacing:
+                     ui::row(f, m, p, y, sel, "FRAME PACING");
+                     ui::value_choice(f, m, p, y, sel,
+diff --git a/render/src/vk/window.cpp b/render/src/vk/window.cpp
+index 40c24c5..f724966 100644
+--- a/render/src/vk/window.cpp
++++ b/render/src/vk/window.cpp
+@@ -538,6 +538,22 @@ bool Window::pad_pressed(PadControl c) const noexcept {
+     return pad_pressed_[static_cast<unsigned>(c)];
+ }
+ 
++void Window::right_stick(float& x, float& y) const noexcept {
++    x = y = 0.0f;
++    if (capturing_)
++        return;
++    for (SDL_Gamepad* g : pads_) {
++        if (!g)
++            continue;
++        const float gx = static_cast<float>(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX)) / 32767.0f;
++        const float gy = static_cast<float>(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY)) / 32767.0f;
++        if (gx * gx + gy * gy > x * x + y * y) {
++            x = gx;
++            y = gy;
++        }
++    }
++}
++
+ float Window::pad_value(PadControl c) const noexcept {
+     return pad_value_[static_cast<unsigned>(c)];
+ }
+diff --git a/render/src/vk/window_switch.cpp b/render/src/vk/window_switch.cpp
+index 9e66ec1..ac319f6 100644
+--- a/render/src/vk/window_switch.cpp
++++ b/render/src/vk/window_switch.cpp
+@@ -467,6 +467,11 @@ bool Window::pad_pressed(PadControl c) const noexcept {
+     return pad_pressed_[static_cast<unsigned>(c)];
+ }
+ 
++void Window::right_stick(float& x, float& y) const noexcept {
++    x = capturing_ ? 0.0f : axis_value(kRightX, 0);
++    y = capturing_ ? 0.0f : axis_value(kRightY, 0);
++}
++
+ float Window::pad_value(PadControl c) const noexcept {
+     return pad_value_[static_cast<unsigned>(c)];
+ }
+diff --git a/render/tests/test_port_menu.cpp b/render/tests/test_port_menu.cpp
+index 4e162f6..e813308 100644
+--- a/render/tests/test_port_menu.cpp
++++ b/render/tests/test_port_menu.cpp
+@@ -19,6 +19,10 @@ TEST_CASE("port menu: options round-trip through their text") {
+     o.mem_mhz = 1600;
+     o.translucency = 1;
+     o.render_ahead = false;
++    o.camera_stick = true;
++    o.camera_speed = 8;
++    o.camera_invert_x = true;
++    o.camera_invert_y = true;
+     const PortOptions back = PortOptions::from_text(o.to_text());
+     CHECK(back == o);
+ }
+@@ -121,6 +125,39 @@ TEST_CASE("port menu: the render ahead row") {
+     }
+ }
+ 
++// SpidermanDC-nx: the CAMERA rows appear only when the launcher offers them, the stick off by
++// default, and the three settings only once it is on.
++TEST_CASE("port menu: the camera rows") {
++    CHECK_FALSE(PortOptions::from_text("").camera_stick);
++    CHECK(PortOptions::from_text("").camera_speed == 5);
++    CHECK(PortOptions::from_text("CAMERA_SPEED=99\n").camera_speed == 10);
++    CHECK(PortOptions::from_text("CAMERA_SPEED=0\n").camera_speed == 1);
++    for (const bool offered : {false, true})
++        for (const bool on : {false, true}) {
++            PortMenu m;
++            m.show_camera = offered;
++            PortOptions o;
++            o.camera_stick = on;
++            m.open(o, false);
++            bool toggled = false, others = false;
++            for (int i = 0; i < 20; ++i) {
++                m.move(1);
++                const PortOptions b = m.options();
++                m.adjust(1);
++                const PortOptions a = m.options();
++                if (a.camera_stick != b.camera_stick) {
++                    toggled = true;
++                    m.adjust(1);  // back as it was
++                }
++                others = others || a.camera_speed != b.camera_speed ||
++                         a.camera_invert_x != b.camera_invert_x ||
++                         a.camera_invert_y != b.camera_invert_y;
++            }
++            CHECK(toggled == offered);
++            CHECK(others == (offered && on));
++        }
++}
++
+ TEST_CASE("port menu: draws inside the frame") {
+     PortMenu m;
+     m.open(PortOptions{}, true);
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 3fd00cc..c3f2082 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -66,6 +66,7 @@ void (*dream_port_on_thread)(const char* name) = nullptr;
+ #include "dream/runtime/pvr/core.h"
+ #include "dream/runtime/sh4/abi.h"
+ #include "dream/runtime/sh4/idle_skip.h"
++#include "dream/runtime/input/stick_camera.h"
+ #include "dream/runtime/sh4/native_override.h"
+ #include "dream/runtime/movie/movie.h"
+ #include "dream/runtime/sh4/dmac.h"
+@@ -79,6 +80,22 @@ namespace {
+ dream::movie::Player g_movie;
+ bool g_movie_hooked = false;
+ std::vector<std::uint32_t> g_movie_rgba;
++
++// SpidermanDC-nx: the right-stick camera (--stick-camera, stick_camera_update).
++struct StickCameraHook {
++    bool hooked = false;
++    dream::input::StickCameraSettings settings;  // from the port menu
++    dream::input::StickCamera view;
++    dream::sh4::GuestFn orig = nullptr;
++    const dream::maple::Controller* pad = nullptr;
++    std::uint32_t yaw = 0, pitch = 0, ticks = 0, target = 0;  // see install_stick_camera
++    float sign_x = 1.0f, sign_y = 1.0f;
++    std::uint32_t camera = 0;  // the last camera object, when it was updated, where it looked
++    std::uint64_t at = 0;
++    std::int32_t last[3]{};
++    int logged = 0;
++};
++StickCameraHook g_stick_camera;
+ }  // namespace
+ #ifdef DREAM_DEV_INTERPRETER
+ #include "dream/runtime/devinterp/interpreter.h"
+@@ -1321,6 +1338,16 @@ struct Live {
+                                             window.pad_value(PadControl::StickDown));
+         pad.ltrigger = dream::maple::trigger_byte(window.pad_value(PadControl::LeftTrigger));
+         pad.rtrigger = dream::maple::trigger_byte(window.pad_value(PadControl::RightTrigger));
++        // SpidermanDC-nx: the right stick goes in the pad's second stick, which the camera hook
++        // reads, so that recorded input holds it too.
++        if (g_stick_camera.hooked && g_stick_camera.settings.on) {
++            float x = 0.0f, y = 0.0f;
++            window.right_stick(x, y);
++            pad.joy2_x = dream::maple::axis_byte(std::max(0.0f, -x), std::max(0.0f, x));
++            pad.joy2_y = dream::maple::axis_byte(std::max(0.0f, -y), std::max(0.0f, y));
++        } else {
++            pad.joy2_x = pad.joy2_y = 0x80;
++        }
+     }
+ 
+     // --- the binding screen --------------------------------------------------------------------
+@@ -1353,6 +1380,15 @@ struct Live {
+             logged_render_ahead_ = options.render_ahead ? 1 : 0;
+             std::printf("render ahead: %s (port menu)\n", options.render_ahead ? "on" : "off");
+         }
++        const dream::input::StickCameraSettings cam{options.camera_stick, options.camera_speed,
++                                                    options.camera_invert_x, options.camera_invert_y};
++        g_stick_camera.settings = cam;
++        if (g_stick_camera.hooked && (cam.on ? 1 : 0) != logged_camera_) {
++            logged_camera_ = cam.on ? 1 : 0;
++            std::printf("right stick camera: %s, speed %d%s%s\n", cam.on ? "on" : "off", cam.speed,
++                        cam.invert_x ? ", left/right inverted" : "",
++                        cam.invert_y ? ", up/down inverted" : "");
++        }
+         if (options.translucency != logged_translucency_) {
+             logged_translucency_ = options.translucency;
+             std::printf("translucency: %s\n", options.translucency == 1   ? "per strip"
+@@ -1509,6 +1545,7 @@ struct Live {
+ 
+     void open_port() {
+         port.show_render_ahead = render_overlap;
++        port.show_camera = g_stick_camera.hooked;
+         port.open(options, dream_port_set_cpu_mhz != nullptr);
+         port.show_snapshot = false;  // switch-test26's RAM snapshots (save_ram_snapshot): done
+ #ifdef __SWITCH__
+@@ -1944,6 +1981,7 @@ struct Live {
+     bool render_overlap = false;         // SpidermanDC-nx: --render-overlap (Offscreen::set_in_flight)
+     std::atomic<bool> render_ahead_on_{true};  // SpidermanDC-nx: the RENDER AHEAD row
+     int logged_render_ahead_ = -1;
++    int logged_camera_ = -1;             // SpidermanDC-nx: the RIGHT STICK CAMERA row
+     struct OverlapTotals {               // SpidermanDC-nx: since start
+         std::uint64_t renders = 0, job_ns = 0, wait_ns = 0, worst_ns = 0, over_33 = 0,
+                       game_wait_ns = 0;
+@@ -2939,6 +2977,123 @@ void install_sofdec_server(dream::Memory& m, const std::string& spec) {
+                 fn, g_sofdec_server_caller);
+ }
+ 
++// --stick-camera: the game's own camera update, run as always, then once more with the player's
++// view in place of the game's when the right stick has turned it. What the game keeps for its next
++// update is what its own pass left, until the player moves on and it is given their heading. With
++// the stick never touched the second pass never runs. Everything the game does after this function (easing,
++// keeping out of walls, fading what stands in the way) works on the player's view as on its own.
++void stick_camera_update(dream::sh4::Ctx& c, dream::Memory& m) {
++    StickCameraHook& h = g_stick_camera;
++    const std::uint32_t cam = c.r[4];
++    const int base_yaw = static_cast<std::int16_t>(m.read16(cam + h.yaw)) & 0xFFF;
++    const int base_pitch = static_cast<std::int32_t>(m.read32(h.pitch));
++    if (!h.settings.on) {
++        h.view.reset();
++        h.orig(c, m);
++        return;
++    }
++    // The target's position is 20.12 fixed point; a unit or more a tick is walking.
++    float ticks = static_cast<float>(m.read32(cam + h.ticks));
++    if (!(ticks >= 0.0f && ticks <= 15.0f))
++        ticks = 2.0f;
++    float moved = 0.0f;
++    for (unsigned i = 0; i < 3; ++i) {
++        const auto p = static_cast<std::int32_t>(m.read32(cam + h.target + 4 * i));
++        moved += std::fabs(static_cast<float>(p - h.last[i])) / 4096.0f;
++        h.last[i] = p;
++    }
++    // After a cutscene, a load or another camera the player's view does not carry over; after a
++    // pause, with the player where they were, it does.
++    if (cam != h.camera || (c.cycles - h.at > 200'000'000 / 4 && moved > ticks))
++        h.view.reset();
++    h.camera = cam;
++    h.at = c.cycles;
++    const float x = (static_cast<float>(h.pad->state.joy2_x) - 128.0f) / 127.0f;
++    const float y = (static_cast<float>(h.pad->state.joy2_y) - 128.0f) / 127.0f;
++    const bool was = h.view.active();
++    const bool replace = h.view.step(x * h.sign_x, y * h.sign_y, ticks, moved > ticks, base_yaw,
++                                     base_pitch, h.settings);
++    static const bool trace = std::getenv("DREAM_TRACE_CAMERA") != nullptr;
++    static unsigned updates = 0;
++    if (trace && updates++ % 10 == 0)
++        std::printf("camera: %.2f s mode %u ticks %.0f moved %.2f stick %.2f %.2f game %d %d "
++                    "tilt %d %d view %d %d %s\n",
++                    static_cast<double>(c.cycles) / 200e6, m.read32(cam + 0x2A0), ticks, moved, x, y,
++                    base_yaw, base_pitch, static_cast<std::int16_t>(m.read16(cam + h.yaw - 2)),
++                    static_cast<std::int16_t>(m.read16(cam + h.yaw + 2)), h.view.yaw(),
++                    h.view.pitch(), replace ? "player" : "game");
++    if (was != replace && h.logged < 200) {
++        ++h.logged;
++        std::printf("right stick camera: %s (game's view %d, %d; player's %d, %d)\n",
++                    replace ? "the player has it" : "back to the game", base_yaw, base_pitch,
++                    h.view.yaw(), h.view.pitch());
++    }
++    if (h.view.hand_over())
++        m.write16(cam + h.yaw, static_cast<std::uint16_t>(h.view.yaw()));
++    std::uint32_t regs[16];
++    std::copy(std::begin(c.r), std::begin(c.r) + 16, regs);
++    const std::uint32_t back = c.pr;
++    h.orig(c, m);
++    if (!replace)
++        return;
++    const std::uint16_t yaw_after = m.read16(cam + h.yaw);
++    const std::uint32_t pitch_after = m.read32(h.pitch);
++    m.write16(cam + h.yaw, static_cast<std::uint16_t>(h.view.yaw()));
++    m.write32(h.pitch, static_cast<std::uint32_t>(h.view.pitch()));
++    std::copy(std::begin(regs), std::end(regs), std::begin(c.r));
++    c.pr = back;
++    h.orig(c, m);
++    m.write16(cam + h.yaw, yaw_after);
++    m.write32(h.pitch, pitch_after);
++}
++
++// SPEC: FUNCTION:key=value,... The function gets the camera object in r4. yaw, ticks and target
++// are offsets into it (a 16-bit angle, the update's length in 1/60 s, a 20.12 x y z position),
++// pitch is an address (a 32-bit angle); 4096 to a turn. min
++// and max limit the pitch the stick can reach. flipx and flipy turn the stick round.
++void install_stick_camera(dream::Memory& m, const std::string& spec, dream::maple::Controller* pad) {
++    StickCameraHook& h = g_stick_camera;
++    const auto fn = static_cast<std::uint32_t>(std::strtoul(spec.c_str(), nullptr, 0));
++    std::size_t at = spec.find(':');
++    unsigned seen = 0;
++    while (at != std::string::npos) {
++        const std::size_t from = at + 1;
++        at = spec.find(',', from);
++        const std::string one = spec.substr(from, at == std::string::npos ? at : at - from);
++        const auto eq = one.find('=');
++        const std::string key = one.substr(0, eq);
++        const auto v = eq == std::string::npos ? 0u
++                                               : static_cast<std::uint32_t>(std::strtoll(
++                                                     one.c_str() + eq + 1, nullptr, 0));
++        if (key == "yaw")
++            h.yaw = v, seen |= 1;
++        else if (key == "pitch")
++            h.pitch = v, seen |= 2;
++        else if (key == "ticks")
++            h.ticks = v, seen |= 4;
++        else if (key == "target")
++            h.target = v, seen |= 8;
++        else if (key == "min")
++            h.view.pitch_min = static_cast<float>(static_cast<std::int32_t>(v));
++        else if (key == "max")
++            h.view.pitch_max = static_cast<float>(static_cast<std::int32_t>(v));
++        else if (key == "flipx")
++            h.sign_x = -1.0f;
++        else if (key == "flipy")
++            h.sign_y = -1.0f;
++    }
++    h.orig = seen == 15 && pad ? dream::sh4::find_function(fn, &m) : nullptr;
++    if (!h.orig) {
++        std::printf("right stick camera: --stick-camera %s ignored (%s)\n", spec.c_str(),
++                    seen != 15 ? "needs yaw, pitch, ticks and target" : "no translation there");
++        return;
++    }
++    h.pad = pad;
++    dream::sh4::override_function(fn, stick_camera_update);
++    h.hooked = true;
++    std::printf("right stick camera: hooked at 0x%08X\n", fn);
++}
++
+ // Points the six slots of the guest's mwPly table at the functions above, keeping the originals
+ // for what the native player does not take over (and for Destroy, which frees Sofdec's handle).
+ void install_native_sofdec(dream::Memory& m, std::uint32_t table, dream::gdrom::Disc* disc) {
+@@ -3063,6 +3218,7 @@ int main(int argc, char** argv) {
+     bool letterbox_fill = false;      // SpidermanDC-nx: --letterbox-fill
+     int oit_ab_s = 0;                 // SpidermanDC-nx: --oit-ab SECONDS
+     bool render_overlap = false;      // SpidermanDC-nx: --render-overlap
++    std::string stick_camera;         // SpidermanDC-nx: --stick-camera (install_stick_camera)
+     bool quick_exit = false;          // SA-nx: --quick-exit, no end-of-run report
+     bool ta_tags = false;             // SA-nx Test 2.3: --ta-tags (TaTagDiag)
+     bool render_thread = true;        // SA-nx: --no-render-thread
+@@ -3220,6 +3376,8 @@ int main(int argc, char** argv) {
+             letterbox_fill = true;
+         else if (!std::strcmp(argv[i], "--render-overlap"))
+             render_overlap = true;
++        else if (!std::strcmp(argv[i], "--stick-camera") && i + 1 < argc)
++            stick_camera = argv[++i];
+         else if (!std::strcmp(argv[i], "--oit-ab") && i + 1 < argc)
+             oit_ab_s = std::max(0, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--alt-config") && i + 1 < argc)
+@@ -4242,6 +4400,8 @@ int main(int argc, char** argv) {
+             (void)entry;
+             if (sofdec_vtable)
+                 install_native_sofdec(sys.memory, sofdec_vtable, disc.get());
++            if (!stick_camera.empty())
++                install_stick_camera(sys.memory, stick_camera, pad_ptr);
+             if (!sofdec_server.empty())
+                 install_sofdec_server(sys.memory, sofdec_server);
+             // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...] (idle_skip.h).
+diff --git a/runtime/include/dream/runtime/input/stick_camera.h b/runtime/include/dream/runtime/input/stick_camera.h
+new file mode 100644
+index 0000000..2a25a16
+--- /dev/null
++++ b/runtime/include/dream/runtime/input/stick_camera.h
+@@ -0,0 +1,106 @@
++// SpidermanDC-nx: a right-stick camera for games that only have an automatic one.
++//
++// The arithmetic only, with no guest memory in it, so it can be tested on its own. The launcher's
++// --stick-camera hook feeds it the view the game chose and puts the answer in its place.
++//
++// Angles are the guest's: 4096 to a turn. The player's view is held as a direction in the world,
++// not as an offset from the game's camera: a follow camera swings round behind the player, who
++// runs toward the view, so an offset would chase itself in a circle. Easing the view back to the
++// game's would bend the run the same way, so the game's camera is given the player's direction
++// instead (hand_over) and follows on from there.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++
++namespace dream::input {
++
++struct StickCameraSettings {
++    bool on = false;
++    int speed = 5;  // 1 to 10; 5 is 180 degrees a second at full tilt
++    bool invert_x = false;
++    bool invert_y = false;
++};
++
++class StickCamera {
++public:
++    static constexpr float kTurn = 4096.0f;
++    static constexpr float kDead = 0.15f;        // of the stick's travel, one circle for both axes
++    static constexpr float kHoldTicks = 30.0f;   // on the move after letting go, before handing over
++    static constexpr float kReturnTicks = 30.0f; // the pitch's way back: the time constant
++
++    float pitch_min = -800.0f, pitch_max = 800.0f;  // about 70 degrees each way
++
++    bool active() const noexcept { return active_; }
++    int yaw() const noexcept { return static_cast<int>(std::lround(yaw_)) & 0xFFF; }
++    int pitch() const noexcept { return static_cast<int>(std::lround(pitch_)); }
++    void reset() noexcept { active_ = returning_ = hand_over_ = false; }
++    // True for the one update in which the game's own heading must be set to yaw().
++    bool hand_over() const noexcept { return hand_over_; }
++
++    // The shortest way from one direction to another, -2048 to 2048.
++    static float wrap(float a) noexcept {
++        a = std::fmod(a, kTurn);
++        if (a > kTurn / 2)
++            a -= kTurn;
++        if (a < -kTurn / 2)
++            a += kTurn;
++        return a;
++    }
++
++    // One camera update. x and y: the stick, -1 to 1, right and down positive. ticks: 1/60 s
++    // since the last one. moving: whether the player is going anywhere. base_*: the game's own
++    // view. Returns whether the player's view replaces it; false leaves the game's untouched.
++    bool step(float x, float y, float ticks, bool moving, int base_yaw, int base_pitch,
++              const StickCameraSettings& s) noexcept {
++        hand_over_ = false;
++        if (!s.on) {
++            active_ = returning_ = false;
++            return false;
++        }
++        const float tilt = std::min(1.0f, std::sqrt(x * x + y * y));
++        const float byaw = static_cast<float>(base_yaw), bpitch = static_cast<float>(base_pitch);
++        if (tilt > kDead) {
++            if (!active_) {
++                active_ = true;
++                yaw_ = byaw;
++                pitch_ = bpitch;
++            }
++            released_ = 0.0f;
++            returning_ = false;
++            // Slow near the centre for aiming, full speed at the edge.
++            const float t = (tilt - kDead) / (1.0f - kDead);
++            const float rate = t * std::sqrt(t) / tilt * (static_cast<float>(s.speed) / 5.0f) *
++                               (kTurn / 120.0f) * ticks;
++            yaw_ = wrap(yaw_ + (s.invert_x ? -x : x) * rate);
++            // Never past the limits, but a view the game itself put past them is not yanked back.
++            const float lo = std::min(pitch_min, pitch_), hi = std::max(pitch_max, pitch_);
++            pitch_ = std::clamp(pitch_ + (s.invert_y ? -y : y) * rate * 0.6f, lo, hi);
++            return true;
++        }
++        if (!active_)
++            return false;
++        // Standing still, the view stays where it was put. On the move, the game's camera takes
++        // over after a moment, from the direction the player chose.
++        if (moving)
++            released_ += ticks;
++        if (!returning_ && released_ > kHoldTicks) {
++            returning_ = hand_over_ = true;
++            return true;
++        }
++        if (returning_) {
++            yaw_ = wrap(byaw);
++            const float dp = bpitch - pitch_;
++            pitch_ += dp * (1.0f - std::exp(-ticks / kReturnTicks));
++            if (std::fabs(dp) < 8.0f)
++                active_ = returning_ = false;
++        }
++        return active_;
++    }
++
++private:
++    bool active_ = false, returning_ = false, hand_over_ = false;
++    float yaw_ = 0.0f, pitch_ = 0.0f, released_ = 0.0f;
++};
++
++}  // namespace dream::input
+diff --git a/runtime/tests/CMakeLists.txt b/runtime/tests/CMakeLists.txt
+index f785f25..c460dbc 100644
+--- a/runtime/tests/CMakeLists.txt
++++ b/runtime/tests/CMakeLists.txt
+@@ -17,6 +17,7 @@ add_executable(dream_runtime_tests
+   test_rtc.cpp
+   test_overlay.cpp
+   test_movie.cpp
++  test_stick_camera.cpp
+ )
+ target_include_directories(dream_runtime_tests SYSTEM PRIVATE ${DREAM_ROOT}/third_party/doctest)
+ target_link_libraries(dream_runtime_tests PRIVATE dream::runtime)
+diff --git a/runtime/tests/test_stick_camera.cpp b/runtime/tests/test_stick_camera.cpp
+new file mode 100644
+index 0000000..059413b
+--- /dev/null
++++ b/runtime/tests/test_stick_camera.cpp
+@@ -0,0 +1,120 @@
++// SpidermanDC-nx: the right-stick camera's arithmetic (stick_camera.h).
++#include "doctest.h"
++
++#include "dream/runtime/input/stick_camera.h"
++
++using dream::input::StickCamera;
++using dream::input::StickCameraSettings;
++
++namespace {
++StickCameraSettings on() {
++    StickCameraSettings s;
++    s.on = true;
++    return s;
++}
++}  // namespace
++
++TEST_CASE("stick camera: off, or a stick at rest, leaves the game's view alone") {
++    StickCamera c;
++    CHECK_FALSE(c.step(1.0f, 0.0f, 2.0f, false, 100, 50, StickCameraSettings{}));
++    for (int i = 0; i < 100; ++i)
++        CHECK_FALSE(c.step(0.1f, -0.1f, 2.0f, i & 1, i * 40, 50, on()));  // inside the dead zone
++}
++
++TEST_CASE("stick camera: full tilt turns half a circle a second at the middle speed") {
++    StickCamera c;
++    for (int i = 0; i < 30; ++i)
++        CHECK(c.step(1.0f, 0.0f, 2.0f, false, 1000, 0, on()));
++    CHECK(c.yaw() == doctest::Approx(1000 + 2048).epsilon(0.01));
++    CHECK(c.pitch() == 0);
++    // The same time in longer updates turns as far.
++    StickCamera d;
++    for (int i = 0; i < 15; ++i)
++        d.step(1.0f, 0.0f, 4.0f, false, 1000, 0, on());
++    CHECK(d.yaw() == doctest::Approx(c.yaw()).epsilon(0.01));
++}
++
++TEST_CASE("stick camera: inverting turns the other way") {
++    StickCameraSettings s = on();
++    s.invert_x = s.invert_y = true;
++    StickCamera a, b;
++    a.step(0.7f, 0.7f, 2.0f, false, 2000, 0, on());
++    b.step(0.7f, 0.7f, 2.0f, false, 2000, 0, s);
++    CHECK(a.yaw() - 2000 == 2000 - b.yaw());
++    CHECK(a.pitch() == -b.pitch());
++    CHECK(a.pitch() > 0);
++}
++
++TEST_CASE("stick camera: the pitch stops at its limits, and a view past them is not yanked") {
++    StickCamera c;
++    for (int i = 0; i < 300; ++i)
++        c.step(0.0f, 1.0f, 2.0f, false, 0, 0, on());
++    CHECK(c.pitch() == 800);
++    StickCamera d;
++    d.step(0.0f, 1.0f, 2.0f, false, 0, 900, on());
++    CHECK(d.pitch() == 900);
++    d.step(0.0f, -1.0f, 2.0f, false, 0, 900, on());
++    CHECK(d.pitch() < 900);
++    CHECK(d.pitch() > 800);
++}
++
++TEST_CASE("stick camera: the view holds at a standstill and is handed over on the move") {
++    StickCamera c;
++    for (int i = 0; i < 30; ++i)
++        c.step(1.0f, 1.0f, 2.0f, false, 4000, 180, on());
++    const int put = c.yaw(), tilt = c.pitch();
++    CHECK(tilt > 180);
++    for (int i = 0; i < 600; ++i) {
++        CHECK(c.step(0.0f, 0.0f, 2.0f, false, 4000, 180, on()));
++        CHECK_FALSE(c.hand_over());
++    }
++    CHECK(c.yaw() == put);
++    CHECK(c.pitch() == tilt);
++    int n = 0, game = 4000, handed = 0, last = tilt;
++    while (c.step(0.0f, 0.0f, 2.0f, true, game, 180, on()) && n < 1000) {
++        CHECK(c.yaw() == put);  // no jump, no swing
++        if (c.hand_over()) {
++            ++handed;
++            CHECK(n >= 10);  // not at once
++            game = c.yaw();
++        }
++        CHECK(c.pitch() <= last);
++        last = c.pitch();
++        ++n;
++    }
++    CHECK(handed == 1);
++    CHECK(n < 200);
++    CHECK(last < 200);
++}
++
++TEST_CASE("stick camera: after the handover the game's own turns show, and the stick takes over") {
++    StickCamera c;
++    c.step(1.0f, 1.0f, 15.0f, false, 0, 180, on());
++    while (!c.hand_over())
++        c.step(0.0f, 0.0f, 2.0f, true, 0, 180, on());
++    CHECK(c.step(0.0f, 0.0f, 2.0f, true, 700, 180, on()));
++    CHECK(c.yaw() == 700);
++    CHECK(c.step(-1.0f, 0.0f, 2.0f, true, 700, 180, on()));
++    CHECK(c.yaw() < 700);
++    CHECK(c.step(0.0f, 0.0f, 2.0f, true, 900, 180, on()));
++    CHECK(c.yaw() < 700);  // held again
++}
++
++TEST_CASE("stick camera: running toward the view keeps going the way it points") {
++    // The player runs where the view points; the game's camera swings round behind them, slowly.
++    StickCamera c;
++    for (int i = 0; i < 30; ++i)
++        c.step(1.0f, 0.0f, 2.0f, false, 0, 180, on());
++    const int put = c.yaw();
++    float game = 0.0f;
++    bool mine = true;
++    for (int i = 0; i < 600; ++i) {
++        const float run = mine ? static_cast<float>(c.yaw()) : game;
++        CHECK(std::fabs(StickCamera::wrap(run - static_cast<float>(put))) < 2.0f);
++        game += StickCamera::wrap(run - game) * 0.02f;
++        mine = c.step(0.0f, 0.0f, 2.0f, true, static_cast<int>(std::lround(game)) & 0xFFF, 180, on());
++        if (c.hand_over())
++            game = static_cast<float>(c.yaw());
++    }
++    CHECK_FALSE(mine);
++}

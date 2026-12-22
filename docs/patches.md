@@ -188,3 +188,9 @@ A port still on 51a148c compares against the base's commit before b50786c.
 | Patch | What |
 |---|---|
 | 0057 | `--render-overlap`: the render thread records the next frame while the GPU draws the last one. Command buffer, fence, timestamps, fragment count, vertices and fog are kept per frame (`Offscreen::Slot`, `Renderer::begin_frame`); the images and per-pixel lists stay one set, with a barrier at the start of each frame. Dropped textures are freed once the frames that may read them are done, instead of a device-wide wait. It also shows a RENDER AHEAD on/off row in the port menu (`RENDER_AHEAD=` in the options file, on by default). The log gains the slowest render, the count over 33 ms, one entry per second (renders, longest gap, translucent fragments) and totals apart for on and off, light and heavy frames. Off by default, except the texture freeing, which applies to every port. |
+
+## Right-stick camera (0058, SpidermanDC-nx, 2026-12-22)
+
+| Patch | What |
+|---|---|
+| 0058 | `--stick-camera FUNCTION:yaw=,pitch=,ticks=,target=[,min=,max=,flipx,flipy]`: replaces the game's follow-camera function with one that calls it, then calls it again with the player's heading and pitch when the right stick has turned the view. The arithmetic is in `runtime/input/stick_camera.h` (tested by `test_stick_camera.cpp`). The right stick reaches the pad's second stick only while the option is on, so recorded input holds it. A CAMERA section in the port menu: on/off, speed, two inversions (`CAMERA_STICK=`, `CAMERA_SPEED=`, `CAMERA_INVERT_X=`, `CAMERA_INVERT_Y=`). `DREAM_TRACE_CAMERA=1` logs the view. Without the argument nothing changes and the rows are hidden. |

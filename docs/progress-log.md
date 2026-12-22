@@ -4,6 +4,40 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-22: right-stick camera (patch 0058), PC only so far
+
+The owner: camera control options first, then widescreen, 2x at stock later. Not yet on the Switch.
+
+**What it does.** The port menu has a CAMERA section: RIGHT STICK CAMERA (off by default), and once it
+is on CAMERA SPEED (1 to 10; 5 is 180 degrees a second), INVERT LEFT/RIGHT and INVERT UP/DOWN. The
+view stays where the player puts it while Spider-Man stands. Once he moves on with the stick let go,
+the game's camera takes over after half a second from the direction the view had.
+
+**How.** The game's follow camera, 0x0C0CA760, runs once with its own values, then again with the
+player's heading and pitch, so the game's easing and wall checks (0x0C0C8800, after it) act on the
+player's view. Found in the disassembly: heading at camera + 0x236, pitch at 0x8C20F948, focus at
++ 0x104, ticks at + 0x80, mode at + 0x2A0 (3 in play). Movement reads + 0x23A, the heading of the view
+on screen, so up on the d-pad follows the turned view.
+
+**Runs** (scripted right stick, inputs `camera_*.txt` in `out\inputs`; `DREAM_TRACE_CAMERA=1` logs the view):
+
+- stickcam1, 2: turns, holds, stops at the pitch limits. Stick right turns right, up looks up.
+  Pitch below about -250 put the ground between camera and player (an empty dark view), so the lowest is -100.
+- stickcam3: a bug. The view eased back to the game's camera, which was still swinging round, and that
+  bent the run off the roof. Now the game's heading is set to the player's view instead.
+  stickcam4: heading 2116 held through the run and two jumps.
+- stickcam5: a wall behind the view, the camera moves in over the shoulder. stickcam6: jumps to a wall,
+  climbs over the top. stickcam7: all four stick directions while clinging to the wall.
+- stickcam8: the view survives the game's pause.
+- Off or untouched changes nothing: stickcam_off2 (off) and stickcam7 (on, stick at rest until 161 s)
+  have the same screenshots from 025 to 160. Before that, 006 to 024 (boot movies) differ. An earlier
+  off run (stickcam_off) differed from both in 31 movie and scene shots, so runs vary a little there.
+- Tests: `test_stick_camera.cpp` 7 of 7, the menu's 8 of 8 (one new).
+
+**Not tested:** a real pad's right stick (PC or Switch), boss and lock-on cameras (modes 15 to 17, which end in the
+same function), ceilings, web aiming, cutscene changes with the view turned. Fixed cameras (other modes)
+keep the game's view.
+
 ## 2026-12-22: switch-test7 read, RENDER AHEAD stays on
 
 Owner's log, one launch with the row changed by hand: clocks CPU 1020, GPU 307, memory 1331 MHz in all

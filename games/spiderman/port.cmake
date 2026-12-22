@@ -69,9 +69,16 @@ set(PORT_STICK_SQUARE ON)
 # 479 of 480, so the last line shows the scene (hidden by a TV's edge on the Dreamcast). The owner
 # chose to cover it (2026-12-21).
 # --render-overlap: two renders in flight (patch 0057), with the RENDER AHEAD row in the port menu.
+# --stick-camera: the right stick turns the camera (port menu, off by default). 0x0C0CA760 is the
+# game's follow camera (mode 3, and the end of modes 15 to 17), called with the camera object: it
+# aims from the 16-bit heading at +0x236 and the pitch at 0x8C20F948 round the focus at +0x104;
+# +0x80 is the update's length in 1/60 s. The easing and the wall checks (0x0C0C8800) come after
+# it. min and max: 9 degrees up from below (lower, the ground pushes the camera into Spider-Man,
+# PC run stickcam2) and 70 down from above; the game's own pitch is 180. Fixed cameras and cutscenes use other modes and keep their own view (docs/design.md).
 set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E
     --sofdec-vtable 0x8C059338 --sofdec-server 0x8C02ABEC:0x0C03CFB0 --letterbox-fill
-    --render-overlap)
+    --render-overlap
+    --stick-camera 0x0C0CA760:yaw=0x236,pitch=0x8C20F948,ticks=0x80,target=0x104,min=-100,max=800)
 
 # Translated units at -O2 -fno-strict-aliasing (ON). Measure it: CTDC-nx gained about 15%,
 # SA-nx nothing.
