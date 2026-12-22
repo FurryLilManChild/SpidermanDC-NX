@@ -1,0 +1,206 @@
+diff --git a/render/include/dream/render/wide_frame.h b/render/include/dream/render/wide_frame.h
+index 7d4e0b9..2c25fe3 100644
+--- a/render/include/dream/render/wide_frame.h
++++ b/render/include/dream/render/wide_frame.h
+@@ -33,6 +33,14 @@ WideFrame wide_frame(std::uint32_t width, std::uint32_t height, float guest_widt
+ const Frame& extend_to_sides(const Frame& in, float guest_width, float guest_height, float left,
+                              float right, Frame& scratch, std::uint32_t* changed = nullptr);
+ 
++// How far a part of a game's HUD between `x0` and `x1` moves from its place in the 4:3 frame to the
++// edge of the 16:9 one it belongs to: the side its centre is on. Whole units, so a picture drawn
++// pixel for pixel stays so (16:9 adds 106.67 each side of 640).
++inline float hud_shift(float x0, float x1, float guest_width) {
++    const float by = std::floor(guest_width / 6.0f);
++    return x0 + x1 < guest_width ? -by : by;
++}
++
+ // The left and right planes of a game's own visibility test, turned out from 4:3 to 16:9. In and
+ // out: the two normals, 3 words each, 4096 to 1.0, both planes through the eye. Half their
+ // difference points across the view and half their sum along it, whatever way the camera looks, so
+diff --git a/render/tests/test_wide_frame.cpp b/render/tests/test_wide_frame.cpp
+index e550174..ced660f 100644
+--- a/render/tests/test_wide_frame.cpp
++++ b/render/tests/test_wide_frame.cpp
+@@ -129,3 +129,14 @@ TEST_CASE("wide frame: everything else is left alone") {
+     CHECK(&extend_to_sides(a, 640, 480, -107, 747, scratch, &n) == &a);
+     CHECK(n == 0);
+ }
++
++TEST_CASE("wide frame: the HUD's parts go to the edge on their own side") {
++    CHECK(hud_shift(19, 75, 640) == -106);    // a health gauge
++    CHECK(hud_shift(476, 540, 640) == 106);   // a compass
++    CHECK(hud_shift(360, 362, 640) == 106);   // a nearly empty bar right of the middle
++    CHECK(hud_shift(530, 510, 640) == 106);   // drawn right to left
++    // Nothing leaves the wide picture that was inside the 4:3 one.
++    const WideFrame f = wide_frame(640, 480, 640.0f);
++    CHECK(0 + hud_shift(0, 10, 640) >= f.left);
++    CHECK(640 + hud_shift(630, 640, 640) <= f.left + f.guest_width);
++}
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index a31cda6..8eecc4e 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -9,6 +9,7 @@
+ // otherwise the frame or time limit), 1 on a fault, 2 on a setup error.
+ #include <algorithm>
+ #include <array>
++#include <bit>
+ #include <map>
+ #include <cctype>
+ #include <chrono>
+@@ -109,6 +110,17 @@ struct WidescreenHook {
+     dream::sh4::GuestFn orig = nullptr;
+ };
+ WidescreenHook g_widescreen;
++
++// SpidermanDC-nx: the HUD at the edges of the 16:9 picture (--hud). While the game's HUD function
++// runs, the x of every strip it submits is moved to the side it is on. In the arguments, because
++// the strips go straight to the Tile Accelerator, where they could not be changed any more.
++struct HudHook {
++    dream::sh4::GuestFn draw = nullptr, middle = nullptr, rect = nullptr, quad = nullptr;
++    bool moving = false;
++    unsigned moved = 0, last = ~0u;  // strips this frame and the last one, for the log
++    int logged = 0;
++};
++HudHook g_hud;
+ }  // namespace
+ #ifdef DREAM_DEV_INTERPRETER
+ #include "dream/runtime/devinterp/interpreter.h"
+@@ -2709,6 +2721,12 @@ void usage(const char* argv0, std::FILE* out) {
+         "                         function that drops objects outside the view, P the address of\n"
+         "                         its left and right plane normals (3 signed 16-bit words each,\n"
+         "                         4096 to 1.0); translate with --call-by-table F\n"
++        "  --hud F:R:Q[:M]        in 16:9, the HUD at the edges of the picture. F is the guest's\n"
++        "                         function that draws all of it, R and Q the ones that submit a\n"
++        "                         rectangle (x, y, w, h in FR4 to FR7) and four corners (x, y, u, v\n"
++        "                         each, in FR4 to FR11 and on the stack), M one inside F that\n"
++        "                         stays in the middle (a timer); translate with --call-by-table\n"
++        "                         for each\n"
+         "  --oit-ab SECONDS       cycle the per-pixel translucency passes (new, old gather, old\n"
+         "                         resolve, both old) every SECONDS of game time, timed apart\n"
+         "  --letterbox-fill       draw a full-width opaque bar that stops one line above the\n"
+@@ -3227,6 +3245,98 @@ void install_widescreen(dream::Memory& m, const std::string& spec) {
+ #endif
+ }
+ 
++#ifdef DREAM_WITH_RENDERER
++// Sets HudHook::moving for one call, also when the guest leaves it by a non-local return.
++struct HudMoving {
++    bool before = g_hud.moving;
++    explicit HudMoving(bool on) { g_hud.moving = on; }
++    ~HudMoving() { g_hud.moving = before; }
++};
++
++void hud_draw(dream::sh4::Ctx& c, dream::Memory& m) {
++    HudHook& h = g_hud;
++    if (!g_widescreen.on) {
++        h.draw(c, m);
++        return;
++    }
++    h.moved = 0;
++    {
++        const HudMoving on(true);
++        h.draw(c, m);
++    }
++    if (h.moved != h.last && h.logged < 20) {
++        ++h.logged;
++        std::printf("hud: %u strips moved to the edges\n", h.moved);
++    }
++    h.last = h.moved;
++}
++
++void hud_middle(dream::sh4::Ctx& c, dream::Memory& m) {
++    const HudMoving off(false);
++    g_hud.middle(c, m);
++}
++
++// x, y, width and height in FR4 to FR7.
++void hud_rect(dream::sh4::Ctx& c, dream::Memory& m) {
++    HudHook& h = g_hud;
++    if (h.moving) {
++        ++h.moved;
++        c.fr[4] += dream::render::hud_shift(c.fr[4], c.fr[4] + c.fr[6], 640.0f);
++    }
++    h.rect(c, m);
++}
++
++// Four corners of x, y, u, v: FR4 to FR11, then the stack.
++void hud_quad(dream::sh4::Ctx& c, dream::Memory& m) {
++    HudHook& h = g_hud;
++    if (h.moving) {
++        ++h.moved;
++        const std::uint32_t at[2] = {c.r[15], c.r[15] + 16};
++        const float x2 = std::bit_cast<float>(m.read32(at[0]));
++        const float x3 = std::bit_cast<float>(m.read32(at[1]));
++        const float by = dream::render::hud_shift(std::min({c.fr[4], c.fr[8], x2, x3}),
++                                                  std::max({c.fr[4], c.fr[8], x2, x3}), 640.0f);
++        c.fr[4] += by;
++        c.fr[8] += by;
++        m.write32(at[0], std::bit_cast<std::uint32_t>(x2 + by));
++        m.write32(at[1], std::bit_cast<std::uint32_t>(x3 + by));
++    }
++    h.quad(c, m);
++}
++#endif
++
++// --hud DRAW:RECT:QUAD[:MIDDLE], with --widescreen.
++void install_hud(dream::Memory& m, const std::string& spec) {
++#ifdef DREAM_WITH_RENDERER
++    HudHook& h = g_hud;
++    std::uint32_t fn[4] = {};
++    const char* p = spec.c_str();
++    for (unsigned i = 0; i < 4 && *p; ++i) {
++        char* end = nullptr;
++        fn[i] = static_cast<std::uint32_t>(std::strtoul(p, &end, 0));
++        p = *end == ':' ? end + 1 : "";
++    }
++    const auto find = [&](std::uint32_t a) { return a ? dream::sh4::find_function(a, &m) : nullptr; };
++    h.draw = find(fn[0]);
++    h.rect = find(fn[1]);
++    h.quad = find(fn[2]);
++    h.middle = find(fn[3]);
++    if (!h.draw || !h.rect || !h.quad || (fn[3] && !h.middle)) {
++        std::printf("hud: --hud %s ignored (needs DRAW:RECT:QUAD[:MIDDLE], all translated)\n",
++                    spec.c_str());
++        return;
++    }
++    dream::sh4::override_function(fn[0], hud_draw);
++    dream::sh4::override_function(fn[1], hud_rect);
++    dream::sh4::override_function(fn[2], hud_quad);
++    if (h.middle)
++        dream::sh4::override_function(fn[3], hud_middle);
++    std::printf("hud: at the edges in 16:9 (%s)\n", spec.c_str());
++#else
++    (void)m, (void)spec;
++#endif
++}
++
+ // Points the six slots of the guest's mwPly table at the functions above, keeping the originals
+ // for what the native player does not take over (and for Destroy, which frees Sofdec's handle).
+ void install_native_sofdec(dream::Memory& m, std::uint32_t table, dream::gdrom::Disc* disc) {
+@@ -3353,6 +3463,7 @@ int main(int argc, char** argv) {
+     bool render_overlap = false;      // SpidermanDC-nx: --render-overlap
+     std::string stick_camera;         // SpidermanDC-nx: --stick-camera (install_stick_camera)
+     std::string widescreen;           // SpidermanDC-nx: --widescreen (install_widescreen)
++    std::string hud;                  // SpidermanDC-nx: --hud (install_hud)
+     bool quick_exit = false;          // SA-nx: --quick-exit, no end-of-run report
+     bool ta_tags = false;             // SA-nx Test 2.3: --ta-tags (TaTagDiag)
+     bool render_thread = true;        // SA-nx: --no-render-thread
+@@ -3514,6 +3625,8 @@ int main(int argc, char** argv) {
+             stick_camera = argv[++i];
+         else if (!std::strcmp(argv[i], "--widescreen") && i + 1 < argc)
+             widescreen = argv[++i];
++        else if (!std::strcmp(argv[i], "--hud") && i + 1 < argc)
++            hud = argv[++i];
+         else if (!std::strcmp(argv[i], "--oit-ab") && i + 1 < argc)
+             oit_ab_s = std::max(0, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--alt-config") && i + 1 < argc)
+@@ -4540,6 +4653,8 @@ int main(int argc, char** argv) {
+                 install_stick_camera(sys.memory, stick_camera, pad_ptr);
+             if (!widescreen.empty())
+                 install_widescreen(sys.memory, widescreen);
++            if (!hud.empty())
++                install_hud(sys.memory, hud);
+             if (!sofdec_server.empty())
+                 install_sofdec_server(sys.memory, sofdec_server);
+             // SA-nx: --idle-skip FUNCTION:CALLER[,CALLER...] (idle_skip.h).

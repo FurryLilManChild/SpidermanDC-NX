@@ -4,6 +4,38 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-22 (later still): the HUD at the edges in 16:9 (patch 0061), switch-test10
+
+The owner, asked where the HUD belongs in 16:9: "move out to the screen edges".
+
+**What it does.** In 16:9 the gauges and the cartridge counter sit at the left edge, the compass and the boss
+bars at the right, 106 of the game's 640 units further out than in 4:3, at the same size. The timer and
+messages ("FOLLOW THE SPIDEY COMPASS") stay in the middle.
+
+**How.** 0x0C0BD400 draws the whole HUD: gauges, counter, compass (0x0C0BA500), timer (0x0C0B8140), boss bars
+(0x0C0BB0A0). Every strip goes through 0x0C18ADC0 (rectangle) or 0x0C18AF60 (four corners); while the HUD
+function runs in 16:9, wrappers on those two move the x arguments to the side the strip is on.
+
+**First try, wrong (hud1: 0 strips moved).** It moved what the HUD call had added to the game's lists, afterwards.
+huddbg's trace: the opaque list goes straight to the Tile Accelerator (0x10000000), and the HUD is drawn
+first in a frame, so the lists start over inside the call.
+
+**Evidence.**
+- hud2 (16:9, 1x): 17 strips moved; against wide5 in play (screenshots 100 to 168), 51 the same, 18 differ, and
+  only inside the HUD's old and new places.
+- Off (4:3): hudoff2 equals narrow2, an older build, in every screenshot in play up to narrow2's last (161). The
+  51 that differ are all in the movies and menus before play, where one build's own runs differ too.
+- Tests: menu and wide frame 16 of 16 (206 checks).
+
+**Not tested:** the timer and the boss bars on screen (their positions are read from the code: the timer's box is x
+277 to 375, the boss bars start at 360). The pause menu darkens only the middle 4:3 area, so its edge now
+crosses the gauges and the compass.
+
+switch-test10: patch 0061 on top of switch-test9's changes. NRO 91,992,153 bytes, SHA-256
+3bb1f72cbe1bc4c3f6435d2afd2f9f5e6a6e19733bbf66110f88a6c37da5d95e, renderer in (`vkCreateInstance`), `--hud` in,
+version 0.1.0, ELF kept in `out/builds/switch-test10`. The toml is unchanged since switch-test8. Built in 11 min
+(the memory guard paused compilers several times). Not run on the Switch yet.
+
 ## 2026-12-22 (later): 16:9 option (patch 0059) and a faster port menu (patch 0060), switch-test9
 
 The owner on switch-test8's right-stick camera: "Initial test felt great, start on widescreen". Then:

@@ -81,11 +81,19 @@ set(PORT_STICK_SQUARE ON)
 # 0x0C169F40. The last two rows, from 0x8C25B45A, are left and right: 3553:2060, exactly the 4:3
 # screen's edge (256 of 276 * 1.6). Without this, walls vanish in the new sides (PC runs outA,
 # outB2: the flags flip on the frames the pieces go).
+# --hud: in 16:9 the HUD goes to the edges (the owner, 2026-12-22). 0x0C0BD400 draws all of it: the
+# health and web gauges, the cartridge counter, the compass (0x0C0BA500), the timer (0x0C0B8140)
+# and the boss bars (0x0C0BB0A0). Every strip goes through 0x0C18ADC0 (a rectangle) or 0x0C18AF60
+# (four corners), which write the vertices straight to the Tile Accelerator or the frame's lists.
+# The timer's box is x 277 to 375 of 640 and stays in the middle; the gauges end at 154 and the
+# boss bars start at 360. Messages such as "FOLLOW THE SPIDEY COMPASS" are drawn elsewhere and
+# stay in the middle too.
 set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E
     --sofdec-vtable 0x8C059338 --sofdec-server 0x8C02ABEC:0x0C03CFB0 --letterbox-fill
     --render-overlap
     --stick-camera 0x0C0CA760:yaw=0x236,pitch=0x8C20F948,ticks=0x80,target=0x104,min=-100,max=800
-    --widescreen 0x0C1756C0:0x8C25B45A)
+    --widescreen 0x0C1756C0:0x8C25B45A
+    --hud 0x0C0BD400:0x0C18ADC0:0x0C18AF60:0x0C0B8140)
 
 # Translated units at -O2 -fno-strict-aliasing (ON). Measure it: CTDC-nx gained about 15%,
 # SA-nx nothing.
@@ -96,7 +104,10 @@ set(PORT_O2_UNITS ON)
 # a hash of its chunk's first function, so free files are left for seeds. The old 40 balanced parts
 # of 4.8 MB needed up to 4.3 GB each under MSVC and stopped a build. The ingame2 seed round (22
 # seeds) rewrites 29 of 256 units, against 40 of 44 balanced ones. Same on both builds.
-# --call-by-table: --widescreen's function has direct callers, which would not see the replacement.
-set(PORT_TRANSLATE_FLAGS --stable-parts --part-bytes 1572864 --call-by-table 0x0C1756C0)
+# --call-by-table: --widescreen's and --hud's functions have direct callers, which would not see the
+# replacement.
+set(PORT_TRANSLATE_FLAGS --stable-parts --part-bytes 1572864 --call-by-table 0x0C1756C0
+    --call-by-table 0x0C0BD400 --call-by-table 0x0C18ADC0 --call-by-table 0x0C18AF60
+    --call-by-table 0x0C0B8140)
 set(PORT_PARTS_SWITCH 256)
 set(PORT_PARTS_PC 256)

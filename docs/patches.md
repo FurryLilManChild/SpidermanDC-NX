@@ -206,3 +206,9 @@ A port still on 51a148c compares against the base's commit before b50786c.
 | Patch | What |
 |---|---|
 | 0060 | `render/menu_canvas.h`: the port menu is composed in ordinary memory over a kept backdrop and panel, redrawn only when something changed, and copied to the staging buffer once. The controls screen is composed in ordinary memory too, but still redrawn every pass. Same picture, bit for bit. One log line per closing (`port menu: N passes, N drawn, ms each`). Applies to every port. |
+
+## The HUD at the edges in 16:9 (0061, SpidermanDC-nx, 2026-12-22)
+
+| Patch | What |
+|---|---|
+| 0061 | `--hud DRAW:RECT:QUAD[:MIDDLE]`, with `--widescreen`: while 16:9 is on and the guest's HUD function DRAW runs, every strip it submits through RECT (x, y, width, height in FR4 to FR7) or QUAD (four corners of x, y, u, v in FR4 to FR11 and on the stack) moves a sixth of the frame's width towards the side its centre is on (`hud_shift` in `render/wide_frame.h`). MIDDLE, a function inside DRAW, is left where it is (a timer). Give each address to the translator's `--call-by-table`. Without the argument the HUD stays in the middle. |
