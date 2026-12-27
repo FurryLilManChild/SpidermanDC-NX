@@ -22,6 +22,7 @@
 | [pc-test-loop.md](pc-test-loop.md) | Who does what: the agent's PC loop (`build_pc.ps1`, `run_pc.ps1`, `read_run.py`), Switch tests by hand; from Chansey's base |
 | [optimization-guide.md](optimization-guide.md) | Profiling on the console and the changes that took the ports from 0.3x to full speed, with numbers |
 | [renderer.md](renderer.md) | Why Vulkan on NVK, the measurements against deko3d, the trigger for a deko3d back end, NVK rules |
+| [pgo.md](pgo.md) | A profile-guided Switch build: record a play session, merge the counts, build with them |
 | [patches.md](patches.md) | Every dream-recomp patch: what, from which port, evidence, switch; SA-nx's work not yet in the base |
 | [game-notes.md](game-notes.md) | Sonic Adventure, Crazy Taxi, Crazy Taxi 2, Zombie Revenge: discs, code, VBR, idle skips, quirks |
 | [changelog.md](changelog.md) | One line per port folded into the base |

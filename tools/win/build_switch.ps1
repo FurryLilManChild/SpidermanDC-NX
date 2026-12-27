@@ -2,9 +2,11 @@
 # other ports build, and stages the SD card's folder:
 #   out\sd\switch\<id>\<id>.nro    out\sd\switch\<id>\<id>.toml (the config with the SD card's paths)
 #   out\<id>-switch.elf            kept for crash offsets
-#   powershell -ExecutionPolicy Bypass -File tools\win\build_switch.ps1 [-Game <id>] [-Release] [-Probe] [-Jobs N] [-Clean]
+#   powershell -ExecutionPolicy Bypass -File tools\win\build_switch.ps1 [-Game <id>] [-Release] [-Record] [-Probe] [-Jobs N] [-Clean]
 #   -Release  a release build (no end-of-run report, no profiler, quick exit); only the launcher's
 #             own unit changes, so it is a few steps on top of a development build
+#   -Record   the recording build of a profile-guided build (docs/pgo.md), in its own build folder
+#             (out\build-switch-record) and staged beside the normal NRO as <id>_record.nro
 #   -Probe    only the deko3d frame probe (tools/frameprobe), staged as frameprobe.nro
 # The disc and 1ST_READ.BIN are game data and are copied by tools\win\stage_switch.ps1, not here.
 #
@@ -16,7 +18,7 @@
 #   the Vulkan SDK      glslc compiles the renderer's shaders on this PC (setup_pc.ps1 installs it)
 #   Visual Studio       the translator runs on this PC, so it is built for it (out\build-host)
 # Logs: out\logs\build_switch*.log
-param([string]$Game = 'spiderman', [switch]$Release, [switch]$Probe, [int]$Jobs = 0, [switch]$Clean)
+param([string]$Game = 'spiderman', [switch]$Release, [switch]$Record, [switch]$Probe, [int]$Jobs = 0, [switch]$Clean)
 . "$PSScriptRoot\common.ps1"
 Start-Log 'build_switch.log' "build_switch $GameId" | Out-Null
 Enter-Heavy 'build_switch'
@@ -24,7 +26,9 @@ trap { Exit-Heavy; break }
 $DevkitPro = 'C:/devkitPro'
 $Nvk = Join-Path $Root '.deps\nvk-sdk'
 $HostDir = Join-Path $Root 'out\build-host'
-$SwitchDir = Join-Path $Root 'out\build-switch'
+$SwitchDir = Join-Path $Root $(if ($Record) { 'out\build-switch-record' } else { 'out\build-switch' })
+if ($Record -and ($Release -or $Probe)) { throw '-Record goes with neither -Release nor -Probe.' }
+$Suffix = if ($Record) { '_record' } else { '' }
 $Sd = Join-Path $Root "out\sd\switch\$SdFolder"
 
 # 1. Everything the build reads, checked first.
@@ -100,6 +104,7 @@ $rc = Invoke-Logged $Cmake @('-S', $Root, '-B', $SwitchDir, '-G', 'Ninja', "-DCM
     '-DDREAM_DEV_INTERPRETER=ON', '-DDREAM_BUILD_TESTS=OFF', '-DDREAM_WERROR=OFF',
     "-DDREAM_TRANSLATE_PARTS=$parts", "-DDREAM_TRANSLATE_EXTRA_FLAGS=$PortTranslateFlags",  # PORT_TRANSLATE_FLAGS
     "-DDREAMBASE_RELEASE=$(if ($Release) { 'ON' } else { 'OFF' })",
+    "-DDREAMBASE_PGO=$(if ($Record) { 'RECORD' })",
     "-DDREAMBASE_GAME=$GameId", "-DDREAMBASE_FRAMEPROBE=$(if ($Probe) { 'ON' } else { 'OFF' })",
     "-DDREAM_HOST_TRANSLATE=$Translate", "-DNVK_SDK=$($Nvk.Replace('\', '/'))") 'build_switch_configure' '^--'
 if ($rc -ne 0) { throw "Configuring the Switch build failed (exit $rc). Logs are in out\logs; tell Claude." }
@@ -128,9 +133,9 @@ if ($Probe) {
     New-Item -ItemType Directory -Force -Path (Join-Path $Sd 'frameprobe') | Out-Null
     Write-Host "Captures go in $Sd\frameprobe (capture-NNN.ta, .vram, .vram.regs)."
 } else {
-    $nro = Join-Path $Sd "$GameId.nro"
+    $nro = Join-Path $Sd "$GameId$Suffix.nro"
     Copy-Item (Join-Path $SwitchDir "games\$GameId\${GameId}_boot.nro") $nro -Force
-    Copy-Item (Join-Path $SwitchDir "games\$GameId\${GameId}_boot.elf") (Join-Path $Root "out\$GameId-switch.elf") -Force
+    Copy-Item (Join-Path $SwitchDir "games\$GameId\${GameId}_boot.elf") (Join-Path $Root "out\$GameId$Suffix-switch.elf") -Force
     # The config pointed at the SD card's layout (relative to sdmc:/switch/<id>/), as build.sh does;
     # other disc versions (games\<id>\<id>_<version>.toml) read 1ST_READ_<VERSION>.BIN.
     $tomls = @(Get-Item (Join-Path $Root "games\$GameId\$GameId.toml")) + @(Get-ChildItem (Join-Path $Root "games\$GameId") -Filter "${GameId}_*.toml")

@@ -4,6 +4,21 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-27 (14:03): switch-test15 built, the recording build for a profile-guided one
+
+`build_switch.ps1 -Record` (new, `docs/pgo.md`): test14's code, counting its branches and writing the counts to
+`logs/pgo/counts_NN.gcfn` once a minute and at the end (`switch/src/pgo_record.cpp`). It is played once; the counts then go into a
+faster build. Its own speed means nothing. **Not run on a Switch yet**; the gain of the later build is unknown.
+
+- `spiderman_record.nro`, 144,289,881 bytes (test14: 96,026,713), sha256 5b7f5b19...; toml unchanged (68bca1dd...). NRO, toml and ELF in
+  `out\builds\switch-test15`. Its build folder `out\build-switch-record` has to stay as it is until the counts are merged.
+- Checked: `vkCreateInstance` in the ELF, no "no renderer" text, version 0.1.0, the recording text, the menu rows of test13 and test14;
+  `gcov_info` is 0x520 bytes in writable data, 164 entries, as many as the `.gcda` names in the NRO.
+- Checked on a small program only: the counts are right after the merge and GCC reads them (`docs/pgo.md`).
+- One game unit (the smallest over 100 KB) with and without counting: code 119,615 to 196,611 bytes, 6.0 s to 7.5 s to compile.
+- Build: 361 steps in 81 min, 3 jobs, compilers paused often. The start and stop memory limits were lifted for this build on the owner's word
+  (1.3 GB available at the start). Largest compiler 1,458 MB.
+
 ## 2026-12-27 (12:13 logs): switch-test13 on the Switch; NATIVE DRAWING saves about 4 ms a frame at stock
 
 `spiderman.log` is test13; `spiderman.prev.log` and `spiderman_report.txt` are still test12's (no quad writer line in the first, the

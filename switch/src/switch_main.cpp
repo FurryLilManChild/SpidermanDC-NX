@@ -60,6 +60,10 @@ extern volatile int dream_port_mem_mhz;
 extern volatile int dream_port_movie;  // 1: the last half second showed movie frames
 extern volatile int dream_port_phase;  // the launcher: 0 playing, 1 menu, 2 ended
 extern void (*dream_port_on_thread)(const char* name);
+#ifdef DREAM_PORT_RECORD
+void pgo_record_start();  // switch/src/pgo_record.cpp: the branch counts of a recording build
+void pgo_record_stop();
+#endif
 extern "C" char __start__;  // libnx's crt0: the start of this module, for crash offsets
 
 namespace {
@@ -800,8 +804,11 @@ int main(int argc, char** argv) {
     // accessible once mapped.
     g_stack_lo = reinterpret_cast<std::uint64_t>(game.stack_mirror);
     g_stack_hi = g_stack_lo + game.stack_sz;
-#ifdef DREAM_PORT_RELEASE
-    const bool profiling = false;  // a release does not sample the game thread
+#ifdef DREAM_PORT_RECORD
+    pgo_record_start();
+#endif
+#if defined(DREAM_PORT_RELEASE) || defined(DREAM_PORT_RECORD)
+    const bool profiling = false;  // a release does not sample the game thread, nor a recording
 #else
     const bool profiling =
         R_SUCCEEDED(threadCreate(&g_prof, profiler, nullptr, nullptr, 0x10000, 0x2B, 0));
@@ -811,6 +818,9 @@ int main(int argc, char** argv) {
         std::printf("[profile] sampling the game thread, written to logs/" DREAM_PORT_ID "_profile.txt\n");
     }
     threadWaitForExit(&game);
+#ifdef DREAM_PORT_RECORD
+    pgo_record_stop();
+#endif
     if (profiling) {
         g_prof_stop = true;
         threadWaitForExit(&g_prof);

@@ -143,6 +143,32 @@ function(dreambase_add_port id)
       set_source_files_properties(${CMAKE_SOURCE_DIR}/switch/src/switch_main.cpp
         PROPERTIES COMPILE_DEFINITIONS DREAM_PORT_RELEASE=1)
     endif()
+    # A profile-guided build, in two steps (docs/pgo.md). RECORD: the game's code and the runtime
+    # count their branches and switch/src/pgo_record.cpp writes the counts to the SD card.
+    set(DREAMBASE_PGO "" CACHE STRING "Profile-guided build: RECORD, or empty")
+    set(_name "${PORT_TITLE} (${PORT_APP})")
+    if(DREAMBASE_PGO STREQUAL "RECORD")
+      set(_name "${PORT_TITLE} RECORDING (${PORT_APP})")
+      # Counters only (no value profiles: their helpers lock), plain adds, and the list of them in a
+      # section of its own instead of a constructor per file.
+      set(_count -fprofile-generate -fno-profile-values -fprofile-update=single -fprofile-info-section=gcov_info)
+      target_compile_options(${id}_boot PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${_count}>)
+      target_compile_options(dream_runtime PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${_count}>)
+      target_sources(${id}_boot PRIVATE ${CMAKE_SOURCE_DIR}/switch/src/pgo_record.cpp)
+      target_link_libraries(${id}_boot PRIVATE gcov)
+      set_property(SOURCE ${CMAKE_SOURCE_DIR}/switch/src/switch_main.cpp ${CMAKE_SOURCE_DIR}/switch/src/pgo_record.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -fno-profile-generate -fno-profile-arcs)
+      set_property(SOURCE ${CMAKE_SOURCE_DIR}/switch/src/switch_main.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS DREAM_PORT_RECORD=1)
+      # The sound processor and the mixer run on their own thread and have no time to spare.
+      set_property(SOURCE ${CMAKE_SOURCE_DIR}/dream-recomp/runtime/src/aica/arm7.cpp
+        ${CMAKE_SOURCE_DIR}/dream-recomp/runtime/src/aica/aica.cpp
+        ${CMAKE_SOURCE_DIR}/dream-recomp/runtime/src/aica/mixer.cpp
+        TARGET_DIRECTORY dream_runtime
+        APPEND PROPERTY COMPILE_OPTIONS -fno-profile-generate -fno-profile-arcs)
+    elseif(DREAMBASE_PGO)
+      message(FATAL_ERROR "DREAMBASE_PGO: RECORD, or empty")
+    endif()
     # The version is a plain variable from port.cmake, never a cache entry: a cached one kept
     # CTDC-nx's build directory at 0.1.0 for its 0.5.0 release.
     set(_icon ${CMAKE_SOURCE_DIR}/switch/icon.jpg)
@@ -150,7 +176,7 @@ function(dreambase_add_port id)
       set(_icon ${CMAKE_SOURCE_DIR}/games/${id}/icon.jpg)
     endif()
     nx_generate_nacp(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${id}.nacp
-      NAME "${PORT_TITLE} (${PORT_APP})"
+      NAME "${_name}"
       AUTHOR "${PORT_AUTHOR}"
       VERSION "${PORT_VERSION}")
     nx_create_nro(${id}_boot NACP ${CMAKE_CURRENT_BINARY_DIR}/${id}.nacp ICON ${_icon})
