@@ -1,0 +1,688 @@
+diff --git a/render/include/dream/render/port_menu.h b/render/include/dream/render/port_menu.h
+index 35a4905..f64052e 100644
+--- a/render/include/dream/render/port_menu.h
++++ b/render/include/dream/render/port_menu.h
+@@ -61,6 +61,8 @@ struct PortOptions {
+     // SpidermanDC-nx: save progress by itself. Counts only where the launcher offers it
+     // (--autosave, which also shows the row).
+     bool autosave = false;
++    // SpidermanDC-nx: the save used last, loaded when the game starts (--autoload, the same way).
++    bool autoload = false;
+     // SpidermanDC-nx: a pass of the game's loop per refresh where it fits (--refresh-wait).
+     bool sixty = false;
+     // SpidermanDC-nx: native code for the guest's hottest drawing function (--quad-writer).
+@@ -79,7 +81,8 @@ struct PortOptions {
+                translucency == o.translucency && scale == o.scale && pacing == o.pacing &&
+                render_ahead == o.render_ahead && camera_stick == o.camera_stick &&
+                camera_speed == o.camera_speed && camera_invert_x == o.camera_invert_x &&
+-               camera_invert_y == o.camera_invert_y && autosave == o.autosave && sixty == o.sixty &&
++               camera_invert_y == o.camera_invert_y && autosave == o.autosave &&
++               autoload == o.autoload && sixty == o.sixty &&
+                native_draw == o.native_draw &&
+                vibration == o.vibration && cheats == o.cheats;
+     }
+@@ -105,6 +108,7 @@ public:
+     bool show_sixty = false;         // SpidermanDC-nx: the 60 FPS row
+     bool show_native_draw = false;   // SpidermanDC-nx: the NATIVE DRAWING row
+     bool show_autosave = false;      // SpidermanDC-nx: the AUTOSAVE row
++    bool show_autoload = false;      // SpidermanDC-nx: the AUTO-LOAD row
+     bool show_vibration = false;     // SpidermanDC-nx: the VIBRATION row
+     // SpidermanDC-nx: the CHEATS page, behind a row of its own when there are any.
+     struct Cheat {
+@@ -154,6 +158,7 @@ private:
+         kResume = 0,
+         kControls,
+         kAutosave,
++        kAutoload,
+         kSixty,
+         kVibration,
+         kCheats,
+@@ -206,6 +211,8 @@ private:
+             return show_sixty;
+         if (row == kAutosave)
+             return show_autosave;
++        if (row == kAutoload)
++            return show_autoload;
+         if (row == kVibration)
+             return show_vibration;
+         if (row == kCheats)
+diff --git a/render/src/port_menu.cpp b/render/src/port_menu.cpp
+index 0a36b69..2c4df66 100644
+--- a/render/src/port_menu.cpp
++++ b/render/src/port_menu.cpp
+@@ -69,6 +69,7 @@ std::string PortOptions::to_text() const {
+     s += "SIXTY=" + std::string(sixty ? "1" : "0") + "\n";
+     s += "NATIVE_DRAW=" + std::string(native_draw ? "1" : "0") + "\n";
+     s += "AUTOSAVE=" + std::string(autosave ? "1" : "0") + "\n";
++    s += "AUTOLOAD=" + std::string(autoload ? "1" : "0") + "\n";
+     s += "VIBRATION=" + std::string(vibration ? "1" : "0") + "\n";
+     s += "CHEATS=" + std::to_string(cheats) + "\n";
+     s += "TRANSLUCENCY=" +
+@@ -106,6 +107,8 @@ PortOptions PortOptions::from_text(std::string_view text) {
+             o.camera_invert_y = v != 0;
+         else if (key == "AUTOSAVE" && to_int(value, v))
+             o.autosave = v != 0;
++        else if (key == "AUTOLOAD" && to_int(value, v))
++            o.autoload = v != 0;
+         else if (key == "SIXTY" && to_int(value, v))
+             o.sixty = v != 0;
+         else if (key == "NATIVE_DRAW" && to_int(value, v))
+@@ -147,7 +150,7 @@ void PortMenu::open(const PortOptions& o, bool can_set_clock) {
+ 
+ const PortMenu::Item PortMenu::kLayout[] = {
+     {-1, "GAME"},      {kResume, nullptr},       {kControls, nullptr},
+-    {kAutosave, nullptr}, {kVibration, nullptr}, {kCheats, nullptr}, {-1, "CAMERA"},
++    {kAutosave, nullptr}, {kAutoload, nullptr}, {kVibration, nullptr}, {kCheats, nullptr}, {-1, "CAMERA"},
+     {kCameraStick, nullptr}, {kCameraSpeed, nullptr}, {kCameraInvertX, nullptr},
+     {kCameraInvertY, nullptr}, {-1, "DISPLAY"}, {kSixty, nullptr},
+     {kFps, nullptr},   {kScreen, nullptr},       {kScale, nullptr},    {kTranslucency, nullptr},
+@@ -222,6 +225,9 @@ void PortMenu::adjust(int delta) {
+         case kAutosave:
+             options_.autosave = !options_.autosave;
+             break;
++        case kAutoload:
++            options_.autoload = !options_.autoload;
++            break;
+         case kCameraStick:
+             options_.camera_stick = !options_.camera_stick;
+             break;
+@@ -384,7 +390,7 @@ std::string PortMenu::panel_look(unsigned width, unsigned height) const {
+ std::string PortMenu::rows_look() const {
+     std::string look = options_.to_text() + std::to_string(row_) + ' ' + std::to_string(snapshots);
+     for (const Cheat& c : cheats) look += c.name + (c.unlock ? "+" : ",");
+-    for (const bool b : {show_snapshot, show_render_ahead, show_camera, show_autosave, show_vibration, show_sixty, show_native_draw, cheat_page_, offer_wide,
++    for (const bool b : {show_snapshot, show_render_ahead, show_camera, show_autosave, show_autoload, show_vibration, show_sixty, show_native_draw, cheat_page_, offer_wide,
+                          clock_})
+         look += b ? '1' : '0';
+     return look;
+@@ -507,6 +513,10 @@ void PortMenu::draw_rows(std::uint32_t* rgba, unsigned pitch, unsigned width, un
+                     ui::row(f, m, p, y, sel, "AUTOSAVE");
+                     ui::value_toggle(f, m, p, y, sel, options_.autosave);
+                     break;
++                case kAutoload:
++                    ui::row(f, m, p, y, sel, "AUTO-LOAD LAST SAVE");
++                    ui::value_toggle(f, m, p, y, sel, options_.autoload);
++                    break;
+                 case kCameraStick:
+                     ui::row(f, m, p, y, sel, "RIGHT STICK CAMERA");
+                     ui::value_toggle(f, m, p, y, sel, options_.camera_stick);
+diff --git a/render/tests/test_port_menu.cpp b/render/tests/test_port_menu.cpp
+index 5820329..901c9f9 100644
+--- a/render/tests/test_port_menu.cpp
++++ b/render/tests/test_port_menu.cpp
+@@ -169,6 +169,27 @@ TEST_CASE("port menu: the autosave row") {
+     }
+ }
+ 
++// SpidermanDC-nx: the AUTO-LOAD row, the same.
++TEST_CASE("port menu: the auto-load row") {
++    CHECK_FALSE(PortOptions::from_text("").autoload);
++    PortOptions on;
++    on.autoload = true;
++    CHECK(PortOptions::from_text(on.to_text()) == on);
++    CHECK_FALSE(on == PortOptions{});
++    for (const bool offered : {false, true}) {
++        PortMenu m;
++        m.show_autoload = offered;
++        m.open(PortOptions{}, false);
++        bool changed = false;
++        for (int i = 0; i < 20; ++i) {
++            m.move(1);
++            m.adjust(1);
++            changed = changed || m.options().autoload;
++        }
++        CHECK(changed == offered);
++    }
++}
++
+ // SpidermanDC-nx: the 60 FPS row.
+ TEST_CASE("port menu: 60 fps is off, and hidden unless offered") {
+     CHECK_FALSE(PortOptions::from_text("").sixty);
+@@ -362,7 +383,7 @@ TEST_CASE("port menu: the canvas shows exactly what draw() draws, and draws only
+         };
+         PortMenu m;
+         m.cheats = {{"A", false, false}, {"B", false, true}};
+-        m.show_camera = m.show_sixty = m.show_native_draw = m.show_vibration = m.show_autosave = m.show_render_ahead = m.offer_wide = m.show_snapshot = true;
++        m.show_camera = m.show_sixty = m.show_native_draw = m.show_vibration = m.show_autosave = m.show_autoload = m.show_render_ahead = m.offer_wide = m.show_snapshot = true;
+         m.open(PortOptions{}, true);
+         MenuCanvas canvas;
+         unsigned rng = 1;
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index bec5cf5..d3636a8 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -63,6 +63,7 @@ void (*dream_port_on_thread)(const char* name) = nullptr;
+ #include "dream/runtime/holly/g2dma.h"
+ #include "dream/runtime/holly/sysblock.h"
+ #include "dream/runtime/cheats.h"
++#include "dream/runtime/maple/autoload.h"
+ #include "dream/runtime/maple/autosave.h"
+ #include "dream/runtime/maple/maple.h"
+ #include "dream/runtime/maple/vibration.h"
+@@ -147,6 +148,19 @@ struct AutosaveHook {
+ };
+ AutosaveHook g_autosave;
+ 
++// SpidermanDC-nx: --autoload (install_autoload). A save goes into the guest's progress at the start,
++// where the guest puts its blank one; the layout is --autosave's.
++struct AutoloadHook {
++    dream::sh4::GuestFn apply = nullptr;
++    dream::maple::MemoryCard* card = nullptr;
++    dream::maple::LastSave last;
++    bool on = false;     // from the port menu
++    bool fresh = false;  // loaded, and the menus not reached yet
++    std::uint32_t boot = 0, demo = 0;
++    std::vector<std::uint8_t> progress;  // the player's, as the menus last had it
++};
++AutoloadHook g_autoload;
++
+ // SpidermanDC-nx: --vibration, the pack in the controller's second slot.
+ dream::maple::VibrationPack* g_vibration = nullptr;
+ 
+@@ -1686,6 +1700,10 @@ struct Live {
+             g_autosave.clock.reset();
+             std::printf("autosave: %s\n", options.autosave ? "on" : "off");
+         }
++        if (g_autoload.on != options.autoload) {
++            g_autoload.on = options.autoload;
++            std::printf("autoload: %s\n", options.autoload ? "on" : "off");
++        }
+         if (options.translucency != logged_translucency_) {
+             logged_translucency_ = options.translucency;
+             std::printf("translucency: %s\n", options.translucency == 1   ? "per strip"
+@@ -1872,6 +1890,7 @@ struct Live {
+         port.show_camera = g_stick_camera.hooked;
+         port.show_sixty = !dream::sh4::refresh_wait().droppable.empty();
+         port.show_autosave = g_autosave.tick != nullptr;
++        port.show_autoload = g_autoload.apply != nullptr;
+         port.show_vibration = g_vibration != nullptr;
+         port.cheats.clear();
+         if (g_cheats.memory)
+@@ -3008,6 +3027,10 @@ void usage(const char* argv0, std::FILE* out) {
+         "  --autosave K=V,...     offer AUTOSAVE in the port menu: the guest's progress goes into one\n"
+         "                         slot of its save file by itself (the keys: install_autosave);\n"
+         "                         translate with --call-by-table for tick and done\n"
++        "  --autoload K=V,...     offer AUTO-LOAD in the port menu: the save used last is in place when\n"
++        "                         the guest starts (the keys: install_autoload); needs --autosave,\n"
++        "                         which says where the saves are; translate with --call-by-table for\n"
++        "                         apply and menus\n"
+         "  --hud F:R:Q[:M]        in 16:9, the HUD at the edges of the picture. F is the guest's\n"
+         "                         function that draws all of it, R and Q the ones that submit a\n"
+         "                         rectangle (x, y, w, h in FR4 to FR7) and four corners (x, y, u, v\n"
+@@ -3610,17 +3633,7 @@ void install_hud(dream::Memory& m, const std::string& spec) {
+ #endif
+ }
+ 
+-// A slot's checksum: its words after the first, each added to the sum so far turned left by one
+-// bit, and the lowest bit set.
+-std::uint32_t autosave_sum(const std::uint8_t* p, std::size_t size) {
+-    std::uint32_t n = 0;
+-    for (std::size_t i = 4; i + 4 <= size; i += 4) {
+-        std::uint32_t w;
+-        std::memcpy(&w, p + i, 4);
+-        n = std::rotl(n, 1) + w;
+-    }
+-    return n | 1u;
+-}
++using dream::maple::slot_sum;
+ 
+ // Making the save file, once a card: the guest's own check and save routines, which read the icon
+ // from the disc and wait for the card, run from the start of the tick function. When the last of
+@@ -3668,7 +3681,7 @@ bool autosave_now(dream::sh4::Ctx& c, dream::Memory& m, bool make) {
+         return std::string(s, strnlen(s, 9));
+     };
+     std::copy(std::begin(kName), std::end(kName), now.begin() + h.name);
+-    const std::uint32_t sum = autosave_sum(now.data(), now.size());
++    const std::uint32_t sum = slot_sum(now.data(), now.size());
+     std::memcpy(now.data(), &sum, 4);
+ 
+     using dream::maple::VmsFile;
+@@ -3700,7 +3713,7 @@ bool autosave_now(dream::sh4::Ctx& c, dream::Memory& m, bool make) {
+     const std::uint8_t* const old = f.bytes.data() + to;
+     std::uint32_t head;
+     std::memcpy(&head, old, 4);
+-    if (head != 0 && head == autosave_sum(old, h.size)) {
++    if (head != 0 && head == slot_sum(old, h.size)) {
+         if (std::memcmp(old + h.name, kName, sizeof kName) != 0) {
+             h.gave_up = true;
+             std::printf("autosave: slot %u holds a save of the player's, left alone\n", h.slot + 1);
+@@ -3814,6 +3827,121 @@ void install_autosave(dream::Memory& m, const std::string& spec, dream::maple::M
+     std::printf("autosave: offered (%s, slot %u)\n", h.file.c_str(), h.slot + 1);
+ }
+ 
++std::vector<std::uint8_t> autoload_progress(dream::Memory& m) {
++    std::vector<std::uint8_t> v(g_autosave.size);
++    for (std::uint32_t i = 0; i < v.size(); i += 4) {
++        const std::uint32_t w = m.read32(g_autosave.block + i);
++        std::memcpy(v.data() + i, &w, 4);
++    }
++    return v;
++}
++void autoload_put(dream::Memory& m, std::uint32_t to, const std::uint8_t* p, std::size_t n) {
++    for (std::size_t i = 0; i < n; ++i) m.write8(to + static_cast<std::uint32_t>(i), p[i]);
++}
++
++// The save into the guest's progress, and with it what else the file holds (copy=: the scores).
++void autoload_now(dream::Memory& m) {
++    AutoloadHook& h = g_autoload;
++    const AutosaveHook& s = g_autosave;
++    const auto c = h.last.choose();
++    dream::maple::VmsFile f;
++    if (c.held == 0 || dream::maple::VmsFile::open(h.card->image(), s.file, f) !=
++                           dream::maple::VmsFile::Found::Ok) {
++        std::printf("autoload: no save on the card\n");
++        return;
++    }
++    if (c.slot < 0) {
++        std::printf("autoload: %u saves and none known as the last used, left to the player\n", c.held);
++        return;
++    }
++    const std::uint8_t* const data = f.bytes.data() + f.data;
++    const std::uint8_t* const slot = data + s.slots + static_cast<std::size_t>(c.slot) * s.size;
++    autoload_put(m, s.block, slot, s.size);
++    h.fresh = true;
++    const std::size_t rest = s.copy[1] - s.buffer;
++    if (s.copy[2] && rest <= f.size && s.copy[2] <= f.size - rest)
++        autoload_put(m, s.copy[0], data + rest, s.copy[2]);
++    const auto text = [&](std::size_t at, std::size_t n) {
++        const char* const p = reinterpret_cast<const char*>(slot + at);
++        return std::string(p, strnlen(p, n));
++    };
++    std::printf("autoload: slot %d (%s), level %s, checkpoint %s, %s\n", c.slot + 1,
++                text(s.name, 9).c_str(), text(s.key, 9).c_str(),
++                text(s.key + 9, s.key_size - 9).c_str(), c.noted ? "the last one used" : "the only one");
++}
++
++// The guest's own "these are the settings now": after its blank progress at the start, and after
++// the player's load.
++void autoload_apply(dream::sh4::Ctx& c, dream::Memory& m) {
++    AutoloadHook& h = g_autoload;
++    if (((c.pr ^ h.boot) & 0x1FFFFFFFu) != 0)
++        h.last.loaded(autoload_progress(m).data());
++    else if (h.on)
++        autoload_now(m);
++    h.progress = autoload_progress(m);
++    h.apply(c, m);
++}
++
++// The guest clears the checkpoint on every way into its menus, and its demo writes a level and a
++// checkpoint of its own. A player's load comes after that; this one came before, so it goes in
++// again at the first entry, and after a demo.
++void autoload_menus_in(dream::sh4::Ctx&, dream::Memory& m) {
++    AutoloadHook& h = g_autoload;
++    if (h.on && (h.fresh || m.read32(h.demo) != 0) && h.progress.size() == g_autosave.size)
++        autoload_put(m, g_autosave.block, h.progress.data(), h.progress.size());
++    else
++        h.progress = autoload_progress(m);
++    h.fresh = false;
++}
++void autoload_menus_out(dream::sh4::Ctx&, dream::Memory& m) {
++    AutoloadHook& h = g_autoload;
++    if (m.read32(h.demo) == 0)
++        return;
++    // Into the demo: whatever the menus changed stays, except for the level and checkpoint.
++    std::vector<std::uint8_t> now = autoload_progress(m);
++    std::copy_n(h.progress.begin() + g_autosave.key, g_autosave.key_size, now.begin() + g_autosave.key);
++    h.progress = std::move(now);
++}
++
++// --autoload KEY=VALUE,...   (after --autosave, whose block, slots and file these are)
++//   apply   the function the guest calls when its progress was replaced, to take over the settings
++//   boot    that call's return address at the start, after the blank progress
++//   menus   the guest's main menu, title and all; demo: a word that is not 0 around its demo
++//   count   how many slots the file has
++void install_autoload(dream::Memory& m, const std::string& spec, const std::string& vmu,
++                      dream::maple::MemoryCard* card) {
++    AutoloadHook& h = g_autoload;
++    const AutosaveHook& s = g_autosave;
++    std::uint32_t apply = 0, menus = 0, count = 0;
++    std::size_t at = 0;
++    while (at < spec.size()) {
++        const std::size_t end = std::min(spec.find(',', at), spec.size());
++        const std::string one = spec.substr(at, end - at);
++        at = end + 1;
++        const auto eq = one.find('=');
++        if (eq == std::string::npos)
++            continue;
++        const std::string key = one.substr(0, eq);
++        const auto v = static_cast<std::uint32_t>(std::strtoul(one.c_str() + eq + 1, nullptr, 0));
++        if (key == "apply") apply = v;
++        else if (key == "boot") h.boot = v;
++        else if (key == "menus") menus = v;
++        else if (key == "demo") h.demo = v;
++        else if (key == "count") count = v;
++    }
++    const auto find = [&](std::uint32_t a) { return a ? dream::sh4::find_function(a, &m) : nullptr; };
++    if (!s.tick || !find(apply) || !find(menus) || !h.boot || !h.demo || !count || count > 64) {
++        std::printf("autoload: not offered (%s)\n", s.tick ? "--autoload is incomplete" : "no --autosave");
++        return;
++    }
++    h.card = card;
++    h.last.open({s.file, s.slots, s.size, count}, vmu + ".last", card->image());
++    card->on_saved = [&h](const std::vector<std::uint8_t>& image) { h.last.saved(image); };
++    dream::sh4::scope_function(m, menus, autoload_menus_in, autoload_menus_out);
++    h.apply = dream::sh4::override_function(apply, autoload_apply);
++    std::printf("autoload: offered (%s, %u slots)\n", s.file.c_str(), count);
++}
++
+ // SpidermanDC-nx: --half-step. A pass that only draws leaves out the guest's logic and its camera's
+ // movement; see half_step.h. The logic function's own wrapper (the autosave) is left out with it.
+ void half_leave_out(dream::sh4::Ctx& c, dream::Memory& m, std::uint32_t self) {
+@@ -4053,6 +4181,7 @@ int main(int argc, char** argv) {
+     std::string quad_writer;          // SpidermanDC-nx: --quad-writer (install_quad_writer)
+     bool vibration = false;           // SpidermanDC-nx: --vibration
+     std::string autosave;             // SpidermanDC-nx: --autosave (install_autosave)
++    std::string autoload;             // SpidermanDC-nx: --autoload (install_autoload)
+     std::string widescreen;           // SpidermanDC-nx: --widescreen (install_widescreen)
+     std::string hud;                  // SpidermanDC-nx: --hud (install_hud)
+     bool quick_exit = false;          // SA-nx: --quick-exit, no end-of-run report
+@@ -4232,6 +4361,8 @@ int main(int argc, char** argv) {
+             cheats_arg = argv[++i];
+         else if (!std::strcmp(argv[i], "--autosave") && i + 1 < argc)
+             autosave = argv[++i];
++        else if (!std::strcmp(argv[i], "--autoload") && i + 1 < argc)
++            autoload = argv[++i];
+         else if (!std::strcmp(argv[i], "--hud") && i + 1 < argc)
+             hud = argv[++i];
+         else if (!std::strcmp(argv[i], "--oit-ab") && i + 1 < argc)
+@@ -5290,6 +5421,9 @@ int main(int argc, char** argv) {
+             }
+             if (!cheats_arg.empty())
+                 install_cheats(sys.memory, cheats_arg);
++            // After the cheats: it sees the menus before the unlocks show there, and after.
++            if (!autoload.empty())
++                install_autoload(sys.memory, autoload, vmu, card_ptr);
+             if (!half_step.empty())
+                 install_half_step(sys.memory, half_step);
+             if (!quad_writer.empty())
+diff --git a/runtime/include/dream/runtime/maple/autoload.h b/runtime/include/dream/runtime/maple/autoload.h
+new file mode 100644
+index 0000000..93c93ef
+--- /dev/null
++++ b/runtime/include/dream/runtime/maple/autoload.h
+@@ -0,0 +1,141 @@
++// SpidermanDC-nx: which save to load at the start (--autoload in the launcher). The slots of the
++// guest's save file and the player's last used one, noted in a small file beside the card.
++#pragma once
++
++#include <bit>
++#include <cinttypes>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "dream/runtime/maple/autosave.h"
++
++namespace dream::maple {
++
++// A slot's checksum, kept in its first word: the words after it, each added to the sum so far
++// turned left by one bit, and the lowest bit set. So a slot whose first word is 0 is empty.
++inline std::uint32_t slot_sum(const std::uint8_t* p, std::size_t size) {
++    std::uint32_t n = 0;
++    for (std::size_t i = 4; i + 4 <= size; i += 4) {
++        std::uint32_t w;
++        std::memcpy(&w, p + i, 4);
++        n = std::rotl(n, 1) + w;
++    }
++    return n | 1u;
++}
++
++class LastSave {
++public:
++    struct Layout {
++        std::string file;           // on the card
++        std::size_t first = 0;      // offset of the first slot in the file's data
++        std::size_t size = 0;       // of a slot
++        unsigned count = 0;
++    };
++    struct Choice {
++        int slot = -1;       // -1: none, or the player's to choose
++        unsigned held = 0;   // slots with a save in them
++        bool noted = false;  // the last one used, not just the only one
++    };
++
++    // `note`: the file to keep, empty for none.
++    void open(const Layout& layout, const std::string& note,
++              const std::vector<std::uint8_t>& card) {
++        const std::lock_guard lock(mutex_);
++        layout_ = layout;
++        note_ = note;
++        read(card, sums_);
++        std::ifstream in(note_);
++        std::string line;
++        unsigned slot = 0;
++        std::uint32_t sum = 0;
++        if (std::getline(in, line) &&
++            std::sscanf(line.c_str(), "slot %u sum %8" SCNx32, &slot, &sum) == 2 && slot >= 1 &&
++            slot <= layout_.count && sum != 0)
++            slot_ = static_cast<int>(slot) - 1, sum_ = sum;
++    }
++
++    // The card's file was written, by the guest or the autosave: a slot that changed is the last
++    // one used. Any thread. A file caught half way through a save of the guest's says nothing; the
++    // rest of it brings another call.
++    void saved(const std::vector<std::uint8_t>& card) {
++        const std::lock_guard lock(mutex_);
++        std::vector<std::uint32_t> now;
++        if (!read(card, now))
++            return;
++        for (std::size_t i = 0; i < now.size(); ++i)
++            if (now[i] != 0 && (i >= sums_.size() || now[i] != sums_[i])) {
++                write(static_cast<int>(i), now[i]);
++                break;
++            }
++        sums_ = std::move(now);
++    }
++
++    // The guest's progress is now these bytes: the slot they came from is the last one used.
++    void loaded(const std::uint8_t* progress) {
++        const std::lock_guard lock(mutex_);
++        std::uint32_t head;
++        std::memcpy(&head, progress, 4);
++        if (head == 0 || head != slot_sum(progress, layout_.size) || matches(slot_, head))
++            return;
++        for (int i = 0; i < static_cast<int>(sums_.size()); ++i)
++            if (matches(i, head))
++                return write(i, head);
++    }
++
++    // The last one used while it still holds what it held then, else the only one there is.
++    Choice choose() const {
++        const std::lock_guard lock(mutex_);
++        Choice c;
++        int only = -1;
++        for (std::size_t i = 0; i < sums_.size(); ++i)
++            if (sums_[i] != 0)
++                ++c.held, only = static_cast<int>(i);
++        c.noted = matches(slot_, sum_);
++        c.slot = c.noted ? slot_ : c.held == 1 ? only : -1;
++        return c;
++    }
++
++private:
++    bool matches(int slot, std::uint32_t sum) const {
++        return sum != 0 && slot >= 0 && slot < static_cast<int>(sums_.size()) &&
++               sums_[static_cast<std::size_t>(slot)] == sum;
++    }
++    // False, with nothing in `out`, when the card has no such file or it is not whole.
++    bool read(const std::vector<std::uint8_t>& card, std::vector<std::uint32_t>& out) const {
++        out.clear();
++        VmsFile f;
++        if (VmsFile::open(card, layout_.file, f) != VmsFile::Found::Ok ||
++            f.size < layout_.first + layout_.count * layout_.size)
++            return false;
++        for (unsigned i = 0; i < layout_.count; ++i) {
++            const std::uint8_t* const p = f.bytes.data() + f.data + layout_.first + i * layout_.size;
++            std::uint32_t head;
++            std::memcpy(&head, p, 4);
++            out.push_back(head != 0 && head == slot_sum(p, layout_.size) ? head : 0);
++        }
++        return true;
++    }
++    void write(int slot, std::uint32_t sum) {
++        slot_ = slot, sum_ = sum;
++        if (note_.empty())
++            return;
++        char line[48];
++        std::snprintf(line, sizeof line, "slot %d sum %08" PRIx32 "\n", slot + 1, sum);
++        std::ofstream(note_, std::ios::binary | std::ios::trunc) << line;
++    }
++
++    mutable std::mutex mutex_;  // saved() runs on the card's writer
++    Layout layout_;
++    std::string note_;
++    std::vector<std::uint32_t> sums_;  // per slot, 0 when empty or damaged
++    int slot_ = -1;
++    std::uint32_t sum_ = 0;
++};
++
++}  // namespace dream::maple
+diff --git a/runtime/include/dream/runtime/maple/maple.h b/runtime/include/dream/runtime/maple/maple.h
+index a3d50be..c496db9 100644
+--- a/runtime/include/dream/runtime/maple/maple.h
++++ b/runtime/include/dream/runtime/maple/maple.h
+@@ -6,6 +6,7 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <functional>
+ #include <future>
+ #include <memory>
+ #include <string>
+@@ -160,6 +161,8 @@ public:
+     // power went between the two.
+     void vblank() override;
+     void flush();
++    // SpidermanDC-nx: called with the image after its file was written, on the thread that wrote it.
++    std::function<void(const std::vector<std::uint8_t>&)> on_saved;
+     // A write is waiting or under way: the guest may be in the middle of a save of its own.
+     bool busy() const noexcept { return dirty_; }
+     // Replaces one block, saved by the next vblank().
+diff --git a/runtime/src/maple/maple.cpp b/runtime/src/maple/maple.cpp
+index 2ed3bd4..602488d 100644
+--- a/runtime/src/maple/maple.cpp
++++ b/runtime/src/maple/maple.cpp
+@@ -118,8 +118,12 @@ void MemoryCard::vblank() {
+     if (path_.empty())
+         return;
+     try {
+-        writing_ = std::async(std::launch::async,
+-                              [path = path_, image = flash_] { return write_file(path, image); });
++        writing_ = std::async(std::launch::async, [path = path_, image = flash_, then = on_saved] {
++            const bool ok = write_file(path, image);
++            if (ok && then)
++                then(image);
++            return ok;
++        });
+         dirty_ = false;
+     } catch (const std::system_error&) {
+         flush();  // no thread to be had
+@@ -133,6 +137,8 @@ void MemoryCard::flush() {
+     if (save()) {
+         dirty_ = false;
+         ++saves;
++        if (on_saved)
++            on_saved(flash_);
+     } else {
+         quiet_frames_ = 0;  // try again after another quiet stretch
+     }
+diff --git a/runtime/tests/test_memcard.cpp b/runtime/tests/test_memcard.cpp
+index 4356491..8347b36 100644
+--- a/runtime/tests/test_memcard.cpp
++++ b/runtime/tests/test_memcard.cpp
+@@ -10,6 +10,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "dream/runtime/maple/autoload.h"
+ #include "dream/runtime/maple/autosave.h"
+ #include "dream/runtime/maple/maple.h"
+ 
+@@ -307,3 +308,82 @@ TEST_CASE("a save is due at once for the key, later for the rest, never for noth
+     k.reset();
+     CHECK(k.due(b, 8, 2, 2, 12.0));
+ }
++
++// SpidermanDC-nx: --autoload's choice of save. The 700 bytes of put_file() hold a 20-byte head and
++// four slots of 40 bytes.
++TEST_CASE("the last used save is known across runs, by saving and by loading") {
++    using dream::maple::LastSave;
++    using dream::maple::VmsFile;
++    const auto dir = temp_dir();
++    const std::string path = (dir / "card.bin").string(), note = path + ".last";
++    const LastSave::Layout layout{"TESTFILE.DAT", 20, 40, 4};
++    MemoryCard c;
++    c.format();
++    REQUIRE(c.save_as(path));
++    const auto slot = [](std::uint8_t fill) {
++        std::vector<std::uint8_t> v(40, fill);
++        const std::uint32_t n = dream::maple::slot_sum(v.data(), v.size());
++        std::memcpy(v.data(), &n, 4);
++        return v;
++    };
++    const auto put = [&](unsigned i, const std::vector<std::uint8_t>& v) {
++        VmsFile f;
++        REQUIRE(VmsFile::open(c.image(), "TESTFILE.DAT", f) == VmsFile::Found::Ok);
++        std::copy(v.begin(), v.end(), f.bytes.begin() + static_cast<std::ptrdiff_t>(f.data + 20 + i * 40));
++        f.seal();
++        for (std::size_t b = 0; b < 3; ++b) c.write_block(f.blocks[b], f.bytes.data() + b * 512);
++        c.flush();
++    };
++    const auto next_run = [&] {
++        LastSave l;
++        l.open(layout, note, c.image());
++        return l.choose();
++    };
++    CHECK(next_run().held == 0);  // no file on the card
++    CHECK(next_run().slot == -1);
++    put_file(c, 0);
++    CHECK(next_run().held == 0);  // a file with nothing in it
++    put(2, slot(7));
++    CHECK(next_run().slot == 2);  // the only one, without a note
++    CHECK_FALSE(next_run().noted);
++    put(0, slot(5));
++    CHECK(next_run().held == 2);
++    CHECK(next_run().slot == -1);  // two, and no note: the player's choice
++
++    LastSave l;
++    l.open(layout, note, c.image());
++    c.on_saved = [&l](const std::vector<std::uint8_t>& image) { l.saved(image); };
++    put(3, slot(9));
++    CHECK(next_run().slot == 3);
++    CHECK(next_run().noted);
++    l.loaded(slot(5).data());
++    CHECK(next_run().slot == 0);
++    auto bad = slot(7);
++    bad[30] ^= 1;
++    l.loaded(bad.data());  // not a save
++    l.loaded(slot(77).data());  // not one on this card
++    CHECK(next_run().slot == 0);
++    // By the writer thread too.
++    {
++        VmsFile f;
++        REQUIRE(VmsFile::open(c.image(), "TESTFILE.DAT", f) == VmsFile::Found::Ok);
++        const auto v = slot(8);
++        std::copy(v.begin(), v.end(), f.bytes.begin() + static_cast<std::ptrdiff_t>(f.data + 20 + 2 * 40));
++        f.seal();
++        for (std::size_t b = 0; b < 3; ++b) c.write_block(f.blocks[b], f.bytes.data() + b * 512);
++        for (unsigned i = 0; i < MemoryCard::kQuietFrames; ++i) c.vblank();
++        c.flush();
++        CHECK(next_run().slot == 2);
++    }
++    // The noted slot emptied: two others are left, so nothing is chosen.
++    put(2, std::vector<std::uint8_t>(40, 0));
++    CHECK(next_run().held == 2);
++    CHECK(next_run().slot == -1);
++    // A damaged save does not count.
++    put(3, bad);
++    CHECK(next_run().held == 1);
++    CHECK(next_run().slot == 0);
++    c.on_saved = nullptr;
++    std::ofstream(note, std::ios::trunc) << "slot 9999 sum zz";
++    CHECK(next_run().slot == 0);
++}

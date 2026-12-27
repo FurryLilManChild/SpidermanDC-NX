@@ -4,6 +4,32 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-27: AUTO-LOAD LAST SAVE (0071), switch-test14
+
+The owner asked for it: the save used last in place when the game starts, stopping at the main menu, off by default. switch-test14
+is switch-test13 plus this row, so the helicopter chase A/B (NATIVE DRAWING) is still to do, on this build. The recording
+build for PGO moves to switch-test15: recording slows the game and would spoil that A/B.
+
+- **Where**: at the start 0x0C06AB20 copies a blank progress and calls 0x0C0C5360, which takes the settings from it. The load
+  screen copies a slot, the scores, and calls the same function. The save goes in just before the first call; no guest code
+  runs that would not run anyway. The scores in memory are blank then, so the load screen's merge has nothing to add.
+- **Which save**: `<card>.last` beside the card holds the slot and its checksum, written when a save changes a slot (the autosave
+  too, on the card's writer thread) and when the player loads one. No note: the only save there is; with several, none.
+- **Fault found by the comparison**: the checkpoint was lost, so CONTINUE would have begun the level again (al_a8 against al_h8:
+  "Re_Start_Death" without its first letter). The game clears it before each entry to its menus, and the demo writes its
+  own. The progress goes in again at the first entry and after a demo.
+- **By hand against auto-load**, 219 words (progress, settings, scores, controls) at the main menu: one differs in each pair, a
+  running counter. b_hand and b_auto (slot 2: other level, checkpoint, difficulty, costume, volumes, scores), al_h8 and b_a8 (slot 8).
+- al_cont: the menu opens on CONTINUE with the saved costume and it starts the level. b_demo: checkpoint back after the
+  demo. b_both: an autosave in play moves the note to slot 8, b_next loads it. al_two: two saves, no note, "left to the player".
+- 0 unmapped accesses and 0 error lines in every run. Unit tests: card 12 cases, 109,420 checks; menu 21 cases, 236.
+- Seen on the way, not from this change: the attract demo shows its characters on black, with no level behind them (b_demo).
+  boot4, the first run with a picture (2026-12-21), shows the same. Not looked into: a frame capture and a look at the original first.
+- **switch-test14**: NRO 96,026,713 bytes, SHA-256 45847bec2a156350cfd08f3716fc9844f38d5885ebdf3542c3211855a66d9441,
+  vkCreateInstance in it, no "no renderer" text, version 0.1.0, the row and its argument in it. Copy with the ELF in
+  `out\builds\switch-test14`. Not run on a Switch yet.
+- Memory: 1.0 GB available after the owner closed Firefox and Discord; they lifted the limits for this build.
+
 ## 2026-12-22 (17:20): switch-test13 on the PC: the writer had left out most of its work
 
 - **Unit tests**: runtime 16 cases, 18,481 checks; menu 20 cases, 231. All pass.

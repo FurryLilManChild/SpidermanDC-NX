@@ -96,6 +96,13 @@ set(PORT_STICK_SQUARE ON)
 # SPIDRMAN.DAT is the 2,596 bytes at 0x8C28040C: 512 of header, eight such slots, and the high
 # scores of 0x8C20F290. 0x8C20F648 is set in the demo; 0x8C20F64C from one main menu entry
 # that is not the story. 0x0C18FFA0 looks at the card, 0x0C18F800 is the game's Card_Save.
+# --autoload: AUTO-LOAD LAST SAVE in the port menu, off by default (the owner, 2026-12-27: the save used
+# last, stopping at the main menu). At the start 0x0C06AB20 copies the blank progress and calls 0x0C0C5360,
+# which takes the settings from it, returning to 0x0C06AB52; the load screen does the same after
+# copying a slot (0x0C0E674C), the scores from the file with it. The main menu 0x0C0E8EA0 then offers CONTINUE for the
+# byte at +120 and takes the costume at +124. It works the level out from the
+# finished ones, but the checkpoint is cleared before each entry (0x8C20F899), and the demo it starts after
+# 900 frames (0x8C20F648 set) writes its own.
 # --refresh-wait: 0x0C0B12A0 spins until 0x8C202D98, the refresh counter, has gone up by R4 (12% of
 # the console's samples in switch-test7); the clock jumps instead. The level loop 0x0C062780 calls it once a
 # pass, returning to 0x0C062936, and the picture flip waits for a refresh of its own: so 30 a second.
@@ -134,6 +141,7 @@ set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E
     --widescreen 0x0C1756C0:0x8C25B45A
     --hud 0x0C0BD400:0x0C18ADC0:0x0C18AF60:0x0C0B8140
     --autosave tick=0x0C062060,done=0x0C0C73A0,block=0x8C20F88C,size=188,key=4,keysize=59,name=63,file=SPIDRMAN.DAT,slots=512,slot=7,first=l1a1_t,skip=0x8C20F648,skip=0x8C20F64C,check=0x0C18FFA0,save=0x0C18F800,buffer=0x8C28040C,copy=0x8C20F290:0x8C280BEC:578
+    --autoload apply=0x0C0C5360,boot=0x0C06AB52,menus=0x0C0E8EA0,demo=0x8C20F648,count=8
     --refresh-wait 0x0C0B12A0:0x8C202D98:0x0C062936
     --half-step tick=0x0C062060,draw=0x0C062220,view=0x0C169F40,camera=0x0C0A81A0@0x8C20F960,counter=0x8C202D98,scene=0x8C200F38+424,block=0x8C20F964,blockpos=4,blockpos=72,blockmatrix=52,blockfar=300,list=0x8C205B34,list=0x8C2021CC,list=0x8C200F38,list=0x8C200F3C,list=0x8C2021D0,list=0x8C200F24,list=0x8C200F28,list=0x8C200AEC,list=0x8C2021D8,list=0x8C200B14,next=28,pos=4,angles=16,id=60,far=0x12C000,super=2@352,pose=0x0C064360,model=27,models=0x8C205B44,modelsize=64,parts=16,scratch=0x8C002000+0x6000,own=4@384
     --vibration
@@ -148,7 +156,7 @@ set(PORT_O2_UNITS ON)
 # a hash of its chunk's first function, so free files are left for seeds. The old 40 balanced parts
 # of 4.8 MB needed up to 4.3 GB each under MSVC and stopped a build. The ingame2 seed round (22
 # seeds) rewrites 29 of 256 units, against 40 of 44 balanced ones. Same on both builds.
-# --call-by-table: --widescreen's, --hud's, --autosave's, --cheats', --half-step's and --quad-writer's functions have direct callers, which would not see the
+# --call-by-table: --widescreen's, --hud's, --autosave's, --autoload's, --cheats', --half-step's and --quad-writer's functions have direct callers, which would not see the
 # replacement.
 set(PORT_TRANSLATE_FLAGS --stable-parts --part-bytes 1572864 --call-by-table 0x0C1756C0
     --call-by-table 0x0C0BD400 --call-by-table 0x0C18ADC0 --call-by-table 0x0C18AF60
@@ -156,6 +164,6 @@ set(PORT_TRANSLATE_FLAGS --stable-parts --part-bytes 1572864 --call-by-table 0x0
     --call-by-table 0x0C0E8EA0 --call-by-table 0x0C0E69C0 --call-by-table 0x0C0E5FC0
     --call-by-table 0x0C190200 --call-by-table 0x0C0E4CA0 --call-by-table 0x0C0B12A0
     --call-by-table 0x0C062220 --call-by-table 0x0C169F40 --call-by-table 0x0C0A81A0
-    --call-by-table 0x0C064360 --call-by-table 0x0C18CB20)
+    --call-by-table 0x0C064360 --call-by-table 0x0C18CB20 --call-by-table 0x0C0C5360)
 set(PORT_PARTS_SWITCH 256)
 set(PORT_PARTS_PC 256)
