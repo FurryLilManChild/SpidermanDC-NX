@@ -4,6 +4,33 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-27 (12:13 logs): switch-test13 on the Switch; NATIVE DRAWING saves about 4 ms a frame at stock
+
+`spiderman.log` is test13; `spiderman.prev.log` and `spiderman_report.txt` are still test12's (no quad writer line in the first, the
+same 104,772 calls in the second), so test13 has no count of untranslated calls. Clocks 1020/307/1331 for all play (the GPU was raised in a
+menu for one reading and put back). 60 FPS off, 480p to line 1361, then 720p. AUTOSAVE was off, so **the log does not name
+the levels**; the scenes are as heavy as test12's chase (render thread up to 16.7 ms a picture, 18.2 there).
+
+Five-second readings of play with 125 or more passes: 40 with NATIVE DRAWING on, 26 off (off at line 603, on at 875, off at 1048, on at 1343).
+
+| | On | Off |
+|---|---|---|
+| Speed under 0.97x | 0 of 40 | 0 of 26 |
+| Heaviest reading, game thread work a pass (33.4 ms is the limit) | 26.0 ms | 33.1 ms (28.9 a second, 0.97x) |
+
+- **The gain**: 24 off readings each against the nearest on reading (same calls a picture, same render thread time): drawing 4.1 ms less,
+  all game thread work 4.3 ms less. A fit over all 66: drawing -4.2 (+-0.5), work -4.5 (+-0.4). The estimate was 37 to 40 ms down to 27 to 32.
+- **0070** (no repeated presents): present 1.4 (+-0.2) ms a pass less than test12's L3A readings at the same render thread time. The game's
+  own work is the same with the writer off (-0.1 +-0.4), so the 71 seeds show no gain there,
+  though the interpreter went from 6.0% of the game thread's awake samples to under 1%. test12 to test13 on, both: about 6 ms.
+- **Profile** (pc_fast, awake samples, writer on and off mixed): the mesh transform 0x0C1713E0 21.4%, store queue and TA intake 10.8%, system
+  calls 8.9%, 0x0C177DC0 7.8%, 0x0C18CB20 translated 7.2% (the off stretches) and native 1.0%, 0x0C16CDC2 and 0x0C1931F0 3.0% each,
+  unwinding 1.2%. Translated game code is 65.9% in all.
+- **What is left**: with it on, 7 of 198 seconds under 29 pictures: two have a 443 ms gap, three follow a load, two are
+  at 720p (28 and 27 pictures, the game thread waiting for the render 4 and 11%).
+
+Method: `t13.py`, `sec13.py`, `pf13.py` (scratch). Levels differ between readings, so this is matched by load, not the same scene twice.
+
 ## 2026-12-27: AUTO-LOAD LAST SAVE (0071), switch-test14
 
 The owner asked for it: the save used last in place when the game starts, stopping at the main menu, off by default. switch-test14
