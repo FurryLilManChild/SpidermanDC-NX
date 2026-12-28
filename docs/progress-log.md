@@ -4,6 +4,17 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-27 (22:51): switch-test16 built with the recording, and the Switch button icons
+
+`build_switch.ps1 -ProfileDir out\pgo\test15`: test14's code compiled with the counts of the owner's session, plus patch 0072. **Not run on a
+Switch yet; the gain is unknown.** To be compared with test14 at 1020/307 in the same level.
+
+- `spiderman.nro`, 106,983,513 bytes (test14: 96,026,713), sha256 b7addb4a...; toml unchanged (68bca1dd...). NRO, toml and ELF in `out\builds\switch-test16`.
+- Checked: `vkCreateInstance` in the ELF, no "no renderer" text, version 0.1.0, no recording code, the new row and its argument. Code 95.2 to 106.1 MB.
+- Counts: 6 functions of 24,950 lost theirs, all in `boot_main.cpp` and changed by 0072 (setup, options, the menu); no game function.
+- Build: 361 steps in 33 min, 3 jobs, no compiler paused (2.9 GB available after a restart). Largest compiler 1,205 MB.
+- The PC build with 0072 finished too; no PC run, by the owner's choice, so **the icons have not been seen in the game**.
+
 ## 2026-12-27 (21:43 logs): the recording is in, test14 holds 30 in the chase at stock, button icons written
 
 Logs in `out\logs_kept\test15` (`spiderman.log` test15, `spiderman.prev.log` test14).
