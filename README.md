@@ -22,7 +22,7 @@ stock clocks, and every change that gets there is written so it can go back into
 
 - Runs at the game's own 30 frames a second at the Switch's stock clocks, helicopter chase included
   (switch-test14 at 1020/307 MHz; switch-test16 needs about half the CPU time for the same scenes).
-- Port menu options, all off to start with: 60 FPS (best with raised clocks), 16:9 with the HUD at the
+- Port menu options, all off to start with: 60 FPS (raise the GPU clock to 614 MHz), 16:9 with the HUD at the
   edges, right stick camera, autosave, auto-load, Switch button icons, cheats and unlocks. Also
   resolution, translucency, vibration and clocks.
 - Movies play through a native decoder at full speed.

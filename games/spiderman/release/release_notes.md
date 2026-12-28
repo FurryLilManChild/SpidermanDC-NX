@@ -8,10 +8,10 @@ Spider-Man (Dreamcast, 2001) as a native Nintendo Switch program, made by static
 ## What it does
 
 - Runs at the game's own 30 frames a second at the Switch's stock clocks.
-- Optional 60 FPS (best with raised clocks), 16:9 with the HUD at the edges, and higher resolutions.
+- Optional 60 FPS (raise the GPU clock to 614 MHz in the port menu for it), 16:9 with the HUD at the edges, and higher resolutions.
 - Right stick camera, vibration, Switch button icons, cheats and unlocks.
 - Autosave to its own slot, and auto-load of the last save.
-- Every enhancement is a row in the port menu (Minus) and starts off.
+- Everything is a row in the port menu (Minus). Vibration starts on, the enhancements start off.
 
 ## Install
 

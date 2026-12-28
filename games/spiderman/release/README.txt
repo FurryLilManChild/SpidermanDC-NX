@@ -20,8 +20,8 @@ makes the game's button pictures match.
 
 THE PORT MENU (Minus)
 60 FPS, 16:9, resolution, right stick camera, autosave, auto-load, vibration,
-cheats and unlocks, and clocks. The enhancements start off; the game starts as it was
-on the Dreamcast. 60 FPS works best with raised clocks.
+cheats and unlocks, and clocks. Vibration starts on, the enhancements start off, so the
+game starts as it was on the Dreamcast. For 60 FPS, raise the GPU clock to 614 MHz (handheld runs at 307).
 
 UPDATING
 Replace spiderman.nro and spiderman.toml. Keep the save folder: it holds your memory card.

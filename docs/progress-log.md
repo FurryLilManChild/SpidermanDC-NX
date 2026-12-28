@@ -4,6 +4,23 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-28 (00:55): 1.0.0 built and packed, not yet run on a Switch
+
+The owner's word for 1.0 came with a second session on switch-test16. Logs in `out\logs_kept\test16b` (`spiderman.log`).
+
+- About 35 minutes, L5A5 to the start of L7A1. No error, crash file, overflowed render or late movie picture; 18 autosaves, each under 0.3 ms.
+- 60 FPS on, 1280x720 in game, seconds of play at 59 or 60: CPU 1020 / GPU 614 MHz 242 of 245; 1224/614 97 of 102; 1224/768 258 of 264;
+  1581/768 586 of 622. **GPU at 307 is not enough for it**: 1785/307 44 of 74, 1020/307 0 of 9 (speed 0.73x). So the texts now ask for GPU 614.
+- Odd: two gaps of 355 and 379 ms, one after the other, in an L6A3 scripted scene (lines 4156, 4171; game thread 10 to 17% busy, present 11 and 6%). Cause not known.
+  Level starts have single gaps of 174 to 283 ms.
+- Not in any log: play past the start of L7A1.
+- **1.0.0**: `build_switch.ps1 -Release -ProfileDir out\pgo\test15`, 16 steps, 1 min; the same 6 functions without counts as test16. `spiderman.nro` 106,963,033 bytes,
+  sha256 7a4ee440...; toml unchanged (68bca1dd...). Checked: `vkCreateInstance`, no "no renderer", no profiler or recording text, NACP version 1.0.0,
+  the owner's box art as the icon (their choice, 2026-12-28). NRO, toml and ELF in `out\builds\v1.0.0`.
+- `out\release\SpidermanDC-nx-1.0.0-switch.zip`, 39,073,364 bytes, sha256 0136d3d1..., five files, with `release_notes_1.0.0.md`.
+- Fixed in the texts: vibration starts on; they said every option starts off.
+- **Waiting for the owner's clean-install test on the Switch**, then they publish.
+
 ## 2026-12-27 (23:15 logs): test16 takes about half the CPU time, 60 FPS holds at the stock CPU clock
 
 Logs in `out\logs_kept\test16`. test16 (`spiderman.log`) against test14 (`out\logs_kept\test15\spiderman.prev.log`), both in

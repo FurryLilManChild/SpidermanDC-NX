@@ -11,8 +11,8 @@ set(PORT_TITLE "Spider-Man")
 set(PORT_SD_FOLDER "SpidermanDC-nx")
 # The port menu's header. Empty: PORT_TITLE in capitals.
 set(PORT_BANNER "")
-# Shown in the homebrew menu. Development builds stay 0.1.0 until a release number is picked.
-set(PORT_VERSION "0.1.0")
+# Shown in the homebrew menu. 1.0.0 since 2026-12-28 (the owner); 0.1.0 marks a development build.
+set(PORT_VERSION "1.0.0")
 
 # The CPU clock a fresh install starts at, in MHz (0: the system's own 1020). Written to the
 # options file only when none exists. 1224 is the smallest step above stock and what every
