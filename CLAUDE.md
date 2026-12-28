@@ -108,9 +108,13 @@ tools/                   win/ PC and Switch scripts (-Game spiderman is the defa
 docs/                    design.md, upstream.md, progress-log.md (this port's), the base's guides
 ```
 
-## State (2026-12-20)
+## State (2026-12-27)
 
-- Kickoff done: repo set up, base copied (6706e12, plus the PC test loop from 235de60), disc read
-  and extracted, toml written. `docs/design.md`'s open decisions wait for the owner; none of them
-  blocks PC boot runs.
-- Next: the PC boot loop (step 2), run by Claude with `build_pc.ps1` and `run_pc.ps1`.
+- The game plays on the Switch. switch-test16 (compiled with the owner's recorded session, docs/pgo.md)
+  is the current build; the owner is playing it through. Results in `docs/progress-log.md`.
+- **1.0 waits for the owner's word.** Then: set `PORT_VERSION` to `1.0.0` in port.cmake, run
+  `tools\win\build_switch.ps1 -Release -ProfileDir out\pgo\test15`, check the NRO, run
+  `tools\win\package_release.ps1`, and the owner does a clean-install test on the Switch before
+  publishing. Texts: `games/spiderman/release/`. `out\pgo\test15` is not in git: do not delete it.
+- Patches 0051 to 0072 go to DreamBase-NX next (`docs/base-candidates.md`), in a session of its own
+  there; the base is at 235de60.

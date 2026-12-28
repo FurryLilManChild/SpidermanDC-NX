@@ -4,6 +4,30 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-27 (23:15 logs): test16 takes about half the CPU time, 60 FPS holds at the stock CPU clock
+
+Logs in `out\logs_kept\test16`. test16 (`spiderman.log`) against test14 (`out\logs_kept\test15\spiderman.prev.log`), both in
+L3A3 with the CPU at 1020 MHz, 60 FPS off, full readings only. Game thread work per pass of the game (33.4 ms is the limit), grouped by the
+meshes drawn per picture:
+
+| Meshes a picture | test14 | test16 | Readings |
+|---|---|---|---|
+| 50 to 130 | 15.1 ms | 7.3 ms | 9, 3 |
+| 130 to 200 | 18.1 | 8.5 | 5, 2 |
+| 200 to 240 | 21.6 | 9.8 | 7, 8 |
+| 240 to 300 | 23.6 | 11.7 | 5, 2 |
+| over 300 | 29.3 | 12.7 | 1, 1 |
+
+- So the profile-guided build about halves the game thread's work. Not the same route, one session each, and the GPU was at 614 MHz here (307 in test14);
+  the table is CPU work only. Every one of the 16 readings ran at 1.00x.
+- **60 FPS at CPU 1020**: 427 seconds of play in L3A3 and L5A3 to L5A5, 369 of them at 59 or 60; 24 at 20 (scripted scenes). GPU 614 MHz and
+  1280x720 in game. **Not measured: 60 FPS with the GPU at 307**, where a picture that takes 7 ms at 614 could take about twice that (a guess).
+- Levels played: L3A3, L5A1 to L5A5. No errors in the log, no crash file. No end-of-run report was written (the report in the folder is
+  test15's), as when the game is closed from HOME.
+- Button icons: `button icons: B A Y X`, so the option ran; the owner reported no problem with them.
+- **Ready for 1.0, not built**: `tools/win/package_release.ps1` and `games/spiderman/release/`. Tried: it refuses test16 (development build, version
+  0.1.0), and `-Trial` packs exactly five files. The README is brought up to date.
+
 ## 2026-12-27 (22:51): switch-test16 built with the recording, and the Switch button icons
 
 `build_switch.ps1 -ProfileDir out\pgo\test15`: test14's code compiled with the counts of the owner's session, plus patch 0072. **Not run on a

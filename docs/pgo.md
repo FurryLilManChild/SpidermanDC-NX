@@ -22,3 +22,9 @@ recording's stays for more recordings.
 Checked without a console (2026-12-27): a small program built with these flags and libgcov's own writer, run in an
 ARM64 interpreter written for it, gave a stream whose merged counts were right (143 and 857 of 1,000 for a branch
 taken when `i % 7 == 3`), and GCC read them back. On the Switch (test15): 6.5 MB written once a minute, 45 ms to collect and 148 ms to write.
+
+## Result
+
+SpidermanDC-nx, 2026-12-27: one 33-minute recording over six levels. The build that uses it (switch-test16) takes about half the game thread
+time of the same code without it (switch-test14) in the same level at 1020 MHz, for example 21.6 to 9.8 ms a pass at 200 to 240 meshes a
+picture. The NRO grew from 96 to 107 MB. Numbers in docs/progress-log.md.
