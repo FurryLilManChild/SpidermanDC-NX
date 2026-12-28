@@ -142,6 +142,7 @@ set(PORT_LAUNCH_ARGS --whole-game --idle-skip 0x0C019EE0:0x0C01BD3A@8=0x0C016C9E
     --hud 0x0C0BD400:0x0C18ADC0:0x0C18AF60:0x0C0B8140
     --autosave tick=0x0C062060,done=0x0C0C73A0,block=0x8C20F88C,size=188,key=4,keysize=59,name=63,file=SPIDRMAN.DAT,slots=512,slot=7,first=l1a1_t,skip=0x8C20F648,skip=0x8C20F64C,check=0x0C18FFA0,save=0x0C18F800,buffer=0x8C28040C,copy=0x8C20F290:0x8C280BEC:578
     --autoload apply=0x0C0C5360,boot=0x0C06AB52,menus=0x0C0E8EA0,demo=0x8C20F648,count=8
+    --button-icons a=5cd00fe76dba1a3b,b=e54e310bb69ef3a5,x=b9a33a5d15d566f6,y=894455bdf87070b7
     --refresh-wait 0x0C0B12A0:0x8C202D98:0x0C062936
     --half-step tick=0x0C062060,draw=0x0C062220,view=0x0C169F40,camera=0x0C0A81A0@0x8C20F960,counter=0x8C202D98,scene=0x8C200F38+424,block=0x8C20F964,blockpos=4,blockpos=72,blockmatrix=52,blockfar=300,list=0x8C205B34,list=0x8C2021CC,list=0x8C200F38,list=0x8C200F3C,list=0x8C2021D0,list=0x8C200F24,list=0x8C200F28,list=0x8C200AEC,list=0x8C2021D8,list=0x8C200B14,next=28,pos=4,angles=16,id=60,far=0x12C000,super=2@352,pose=0x0C064360,model=27,models=0x8C205B44,modelsize=64,parts=16,scratch=0x8C002000+0x6000,own=4@384
     --vibration

@@ -71,6 +71,7 @@ numbers, marked as such.
 | Disc | GD-ROM through a CHD worker thread, 256-sector LRU with read-ahead | emulated drive, native reads | SA-nx: disc reads up to 11% of the game thread before the cache | check `SPEECH.STR` and movie streaming in the first Switch profile |
 | 60 FPS (TRIAL) | Patch 0067, `--half-step`: the game's own drawing runs twice for each pass of its logic, half way and in place | **native** hooks round the translated logic and drawing | PC: 2.25 ms a drawing, 0.5 ms the logic; Switch not measured | webs, effects and the HUD at 60 if the trial is kept |
 | Vibration, autosave, cheats, auto-load | Patches 0062, 0063 and 0071 | **emulation** of the pack's protocol, native motors; autosave, cheats and auto-load work on the game's own memory; auto-load runs at the start and in the menus only | not measured | switch-test11, auto-load in switch-test14 |
+| Switch button icons | Patch 0072, `--button-icons`: four of the game's pictures replaced as they are uploaded | **native** | one hash for each small texture uploaded, none a frame | see them in the game |
 | Port menu | Minus on the Switch, F1 on the PC, the base's 0049 look; redrawn only on a change (patch 0060) | native | none in play | names and rows from port.cmake |
 
 ## How each piece is planned, and what it borrows

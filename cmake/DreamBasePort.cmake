@@ -145,7 +145,7 @@ function(dreambase_add_port id)
     endif()
     # A profile-guided build, in two steps (docs/pgo.md). RECORD: the game's code and the runtime
     # count their branches and switch/src/pgo_record.cpp writes the counts to the SD card.
-    set(DREAMBASE_PGO "" CACHE STRING "Profile-guided build: RECORD, or empty")
+    set(DREAMBASE_PGO "" CACHE STRING "Profile-guided build: RECORD, USE, or empty")
     set(_name "${PORT_TITLE} (${PORT_APP})")
     if(DREAMBASE_PGO STREQUAL "RECORD")
       set(_name "${PORT_TITLE} RECORDING (${PORT_APP})")
@@ -166,8 +166,16 @@ function(dreambase_add_port id)
         ${CMAKE_SOURCE_DIR}/dream-recomp/runtime/src/aica/mixer.cpp
         TARGET_DIRECTORY dream_runtime
         APPEND PROPERTY COMPILE_OPTIONS -fno-profile-generate -fno-profile-arcs)
+    elseif(DREAMBASE_PGO STREQUAL "USE")
+      # The merged counts lie beside the object files (build_switch.ps1 -Profile puts them there).
+      # partial-training: code the session never reached keeps its normal optimization. The two inline
+      # limits hold the size down: 65% of a frame is spread over hundreds of big translated functions.
+      set(_use -fprofile-use -fprofile-correction -fno-profile-values -fprofile-partial-training
+        -Wno-missing-profile -Wno-error=coverage-mismatch -fno-diagnostics-show-caret --param=max-inline-insns-auto=64 --param=inline-unit-growth=12)
+      target_compile_options(${id}_boot PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_use}>")
+      target_compile_options(dream_runtime PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_use}>")
     elseif(DREAMBASE_PGO)
-      message(FATAL_ERROR "DREAMBASE_PGO: RECORD, or empty")
+      message(FATAL_ERROR "DREAMBASE_PGO: RECORD, USE, or empty")
     endif()
     # The version is a plain variable from port.cmake, never a cache entry: a cached one kept
     # CTDC-nx's build directory at 0.1.0 for its 0.5.0 release.

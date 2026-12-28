@@ -1,0 +1,657 @@
+diff --git a/render/CMakeLists.txt b/render/CMakeLists.txt
+index a0fd88a..3b2d03c 100644
+--- a/render/CMakeLists.txt
++++ b/render/CMakeLists.txt
+@@ -19,6 +19,7 @@ add_library(dream_render STATIC
+   src/guard_band.cpp  # CT2-nx
+   src/wide_frame.cpp  # SpidermanDC-nx
+   src/menu_canvas.cpp  # SpidermanDC-nx
++  src/button_icons.cpp  # SpidermanDC-nx
+ )
+ target_include_directories(dream_render PUBLIC include)
+ target_link_libraries(dream_render PUBLIC dream::runtime)
+@@ -27,7 +28,7 @@ add_library(dream::render ALIAS dream_render)
+ 
+ # The device-independent half is tested on every runner, with or without a GPU.
+ if(DREAM_BUILD_TESTS)
+-  add_executable(dream_render_tests tests/test_display_list.cpp tests/test_texture.cpp tests/test_framebuffer.cpp tests/test_tsp.cpp tests/test_background.cpp tests/test_fog.cpp tests/test_overlay.cpp tests/test_input.cpp tests/test_input_menu.cpp tests/test_port_menu.cpp tests/test_guard_band.cpp tests/test_wide_frame.cpp ${DREAM_ROOT}/runtime/tests/test_main.cpp)
++  add_executable(dream_render_tests tests/test_display_list.cpp tests/test_texture.cpp tests/test_framebuffer.cpp tests/test_tsp.cpp tests/test_background.cpp tests/test_fog.cpp tests/test_overlay.cpp tests/test_input.cpp tests/test_input_menu.cpp tests/test_port_menu.cpp tests/test_guard_band.cpp tests/test_wide_frame.cpp tests/test_button_icons.cpp ${DREAM_ROOT}/runtime/tests/test_main.cpp)
+   target_link_libraries(dream_render_tests PRIVATE dream::render)
+   target_include_directories(dream_render_tests SYSTEM PRIVATE ${DREAM_ROOT}/third_party/doctest)
+   dream_target_defaults(dream_render_tests)
+diff --git a/render/include/dream/render/button_icons.h b/render/include/dream/render/button_icons.h
+new file mode 100644
+index 0000000..1fd83a6
+--- /dev/null
++++ b/render/include/dream/render/button_icons.h
+@@ -0,0 +1,47 @@
++// SpidermanDC-nx: a game's pictures of the Dreamcast's buttons, replaced by the host's. The player
++// sees the button they have to press: on a Switch the Dreamcast's A is bound to the bottom button,
++// which is B there. A picture is known by its pixels (icon_hash), so it is found wherever the game
++// puts it, and the label follows the player's own bindings.
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "dream/render/input.h"
++#include "dream/render/texture.h"
++
++namespace dream::render {
++
++struct ButtonIcon {
++    std::uint64_t hash = 0;
++    PadControl control = PadControl::A;
++};
++// What the texture cache looks for: a picture, and the label drawn in its place.
++struct IconLabel {
++    std::uint64_t hash = 0;
++    std::string label;
++    bool operator==(const IconLabel& o) const { return hash == o.hash && label == o.label; }
++};
++
++// "a=<16 hex digits>,b=...": a binding file's control names. False when any part cannot be read.
++bool parse_button_icons(std::string_view spec, std::vector<ButtonIcon>& out);
++
++// The name printed on a Switch controller for a pad binding (SDL's positional name), or empty for
++// one with no label we draw: the picture then stays the game's own.
++std::string switch_button_name(const Binding& b);
++
++// The labels for a player's pad. A control bound to nothing we can draw is left out.
++std::vector<IconLabel> icon_labels(const std::vector<ButtonIcon>& icons, const DeviceBindings& pad);
++
++// Whether a texture can be one at all: small, square and not from palette memory.
++bool may_be_icon(const TextureInfo& info);
++// FNV-1a over the decoded picture as 15-bit colour. Alpha is left out: games tell opaque black from
++// see-through in their own ways.
++std::uint64_t icon_hash(const std::vector<std::uint32_t>& pixels);
++
++// A dark round button with a white label, `size` pixels square, smooth edges, RGBA8888.
++std::vector<std::uint32_t> draw_button_icon(std::string_view label, unsigned size);
++
++}  // namespace dream::render
+diff --git a/render/include/dream/render/port_menu.h b/render/include/dream/render/port_menu.h
+index f64052e..9579f34 100644
+--- a/render/include/dream/render/port_menu.h
++++ b/render/include/dream/render/port_menu.h
+@@ -63,6 +63,8 @@ struct PortOptions {
+     bool autosave = false;
+     // SpidermanDC-nx: the save used last, loaded when the game starts (--autoload, the same way).
+     bool autoload = false;
++    // SpidermanDC-nx: the host's button pictures for the guest's (--button-icons, the same way).
++    bool button_icons = false;
+     // SpidermanDC-nx: a pass of the game's loop per refresh where it fits (--refresh-wait).
+     bool sixty = false;
+     // SpidermanDC-nx: native code for the guest's hottest drawing function (--quad-writer).
+@@ -82,7 +84,7 @@ struct PortOptions {
+                render_ahead == o.render_ahead && camera_stick == o.camera_stick &&
+                camera_speed == o.camera_speed && camera_invert_x == o.camera_invert_x &&
+                camera_invert_y == o.camera_invert_y && autosave == o.autosave &&
+-               autoload == o.autoload && sixty == o.sixty &&
++               autoload == o.autoload && button_icons == o.button_icons && sixty == o.sixty &&
+                native_draw == o.native_draw &&
+                vibration == o.vibration && cheats == o.cheats;
+     }
+@@ -109,6 +111,7 @@ public:
+     bool show_native_draw = false;   // SpidermanDC-nx: the NATIVE DRAWING row
+     bool show_autosave = false;      // SpidermanDC-nx: the AUTOSAVE row
+     bool show_autoload = false;      // SpidermanDC-nx: the AUTO-LOAD row
++    bool show_button_icons = false;  // SpidermanDC-nx: the SWITCH BUTTON ICONS row
+     bool show_vibration = false;     // SpidermanDC-nx: the VIBRATION row
+     // SpidermanDC-nx: the CHEATS page, behind a row of its own when there are any.
+     struct Cheat {
+@@ -159,6 +162,7 @@ private:
+         kControls,
+         kAutosave,
+         kAutoload,
++        kButtonIcons,
+         kSixty,
+         kVibration,
+         kCheats,
+@@ -213,6 +217,8 @@ private:
+             return show_autosave;
+         if (row == kAutoload)
+             return show_autoload;
++        if (row == kButtonIcons)
++            return show_button_icons;
+         if (row == kVibration)
+             return show_vibration;
+         if (row == kCheats)
+diff --git a/render/include/dream/render/vk/texture_cache.h b/render/include/dream/render/vk/texture_cache.h
+index 1d651b8..3db7fdc 100644
+--- a/render/include/dream/render/vk/texture_cache.h
++++ b/render/include/dream/render/vk/texture_cache.h
+@@ -8,11 +8,14 @@
+ // is a far worse failure than decoding one again.
+ #pragma once
+ 
++#include <atomic>
+ #include <cstdint>
++#include <mutex>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+ 
++#include "dream/render/button_icons.h"
+ #include "dream/render/texture.h"
+ #include "dream/render/vk/context.h"
+ #include "dream/render/vk/resources.h"
+@@ -65,6 +68,11 @@ public:
+     // by the caller every frame. 0 leaves stride textures at their power-of-two pitch.
+     void set_stride_width(std::uint32_t texels) noexcept { stride_width_ = texels; }
+ 
++    // SpidermanDC-nx: pictures of buttons to draw the host's own in place of (button_icons.h); none
++    // by default. From any thread: the next begin_frame takes it up.
++    void set_button_icons(std::vector<IconLabel> icons);
++    std::atomic<std::uint32_t> icons_replaced{0};
++
+     // A 1x1 opaque white texture, bound when a polygon's own texture could not be decoded. The
+     // shader is told not to sample, but Vulkan still wants a valid set bound, and a white texel
+     // means a stray sample changes nothing.
+@@ -115,6 +123,9 @@ private:
+     std::unordered_map<std::uint32_t, VkSampler> samplers_;
+     Entry fallback_{};
+     std::uint32_t stride_width_ = 0;
++    std::vector<IconLabel> icons_, icons_next_;
++    std::mutex icons_mutex_;              // icons_next_
++    std::atomic<bool> icons_new_{false};
+     const std::uint8_t* vram_ = nullptr;
+     std::size_t vram_size_ = 0;
+     std::uint32_t palette_[1024]{};
+diff --git a/render/src/button_icons.cpp b/render/src/button_icons.cpp
+new file mode 100644
+index 0000000..ccb8a56
+--- /dev/null
++++ b/render/src/button_icons.cpp
+@@ -0,0 +1,174 @@
++// SpidermanDC-nx: see button_icons.h.
++#include "dream/render/button_icons.h"
++
++#include <algorithm>
++#include <cmath>
++#include <iterator>
++#include <numbers>
++
++namespace dream::render {
++namespace {
++
++struct Point {
++    float x, y;
++};
++struct Stroke {
++    Point a, b;
++};
++
++// A half circle bulging right, from (x, top) to (x, bottom), as short strokes.
++void bowl(std::vector<Stroke>& out, float x, float top, float bottom, float reach) {
++    constexpr int kSteps = 10;
++    const float cy = (top + bottom) / 2.0f, ry = (bottom - top) / 2.0f;
++    Point last{x, top};
++    for (int i = 1; i <= kSteps; ++i) {
++        const float t = std::numbers::pi_v<float> * static_cast<float>(i) / kSteps;
++        const Point p{x + reach * std::sin(t), cy - ry * std::cos(t)};
++        out.push_back({last, p});
++        last = p;
++    }
++}
++
++// One character's strokes in a box 1 wide and 1 high.
++std::vector<Stroke> strokes(char c) {
++    std::vector<Stroke> s;
++    switch (c) {
++        case 'A':
++            return {{{0, 1}, {0.5f, 0}}, {{0.5f, 0}, {1, 1}}, {{0.2f, 0.65f}, {0.8f, 0.65f}}};
++        case 'B':
++            s = {{{0, 0}, {0, 1}}, {{0, 0}, {0.55f, 0}}, {{0, 0.47f}, {0.6f, 0.47f}}, {{0, 1}, {0.6f, 1}}};
++            bowl(s, 0.55f, 0.0f, 0.47f, 0.35f);
++            bowl(s, 0.6f, 0.47f, 1.0f, 0.4f);
++            return s;
++        case 'X':
++            return {{{0, 0}, {1, 1}}, {{1, 0}, {0, 1}}};
++        case 'Y':
++            return {{{0, 0}, {0.5f, 0.5f}}, {{1, 0}, {0.5f, 0.5f}}, {{0.5f, 0.5f}, {0.5f, 1}}};
++        case 'L':
++            return {{{0, 0}, {0, 1}}, {{0, 1}, {0.9f, 1}}};
++        case 'R':
++            s = {{{0, 0}, {0, 1}}, {{0, 0}, {0.55f, 0}}, {{0, 0.52f}, {0.55f, 0.52f}}, {{0.45f, 0.52f}, {1, 1}}};
++            bowl(s, 0.55f, 0.0f, 0.52f, 0.4f);
++            return s;
++        case 'Z':
++            return {{{0, 0}, {1, 0}}, {{1, 0}, {0, 1}}, {{0, 1}, {1, 1}}};
++        case '+':
++            return {{{0, 0.5f}, {1, 0.5f}}, {{0.5f, 0}, {0.5f, 1}}};
++        case '-':
++            return {{{0, 0.5f}, {1, 0.5f}}};
++        default:
++            return s;
++    }
++}
++
++float distance(Point p, const Stroke& s) {
++    const float dx = s.b.x - s.a.x, dy = s.b.y - s.a.y;
++    const float len = dx * dx + dy * dy;
++    const float t =
++        len > 0.0f ? std::clamp(((p.x - s.a.x) * dx + (p.y - s.a.y) * dy) / len, 0.0f, 1.0f) : 0.0f;
++    return std::hypot(p.x - s.a.x - t * dx, p.y - s.a.y - t * dy);
++}
++
++struct ButtonName {
++    const char* code;
++    const char* label;
++};
++// SDL's positional names, as window_switch.cpp reads them.
++constexpr ButtonName kNames[] = {{"a", "B"},          {"b", "A"},           {"x", "Y"},
++                                 {"y", "X"},          {"start", "+"},       {"back", "-"},
++                                 {"leftshoulder", "L"}, {"rightshoulder", "R"},
++                                 {"lefttrigger", "ZL"}, {"righttrigger", "ZR"}};
++
++}  // namespace
++
++bool parse_button_icons(std::string_view spec, std::vector<ButtonIcon>& out) {
++    out.clear();
++    while (!spec.empty()) {
++        const std::size_t comma = spec.find(',');
++        const std::string_view part = spec.substr(0, comma);
++        spec = comma == std::string_view::npos ? std::string_view{} : spec.substr(comma + 1);
++        const std::size_t eq = part.find('=');
++        ButtonIcon icon;
++        if (eq == std::string_view::npos || part.size() - eq != 17 ||
++            !pad_control_from_key(part.substr(0, eq), icon.control))
++            return false;
++        for (const char c : part.substr(eq + 1)) {
++            const int digit = c >= '0' && c <= '9'   ? c - '0'
++                              : c >= 'a' && c <= 'f' ? c - 'a' + 10
++                                                     : -1;
++            if (digit < 0)
++                return false;
++            icon.hash = icon.hash << 4 | static_cast<std::uint64_t>(digit);
++        }
++        out.push_back(icon);
++    }
++    return !out.empty();
++}
++
++std::string switch_button_name(const Binding& b) {
++    if (b.source == BindSource::Button || b.source == BindSource::Axis)
++        for (const ButtonName& n : kNames)
++            if (b.code == n.code)
++                return n.label;
++    return {};
++}
++
++std::vector<IconLabel> icon_labels(const std::vector<ButtonIcon>& icons, const DeviceBindings& pad) {
++    std::vector<IconLabel> out;
++    for (const ButtonIcon& i : icons)
++        if (std::string label = switch_button_name(pad[i.control]); !label.empty())
++            out.push_back({i.hash, std::move(label)});
++    return out;
++}
++
++bool may_be_icon(const TextureInfo& info) {
++    return info.width == info.height && info.width >= 16 && info.width <= 64 && !info.indexed() &&
++           !info.vq && !info.mipmapped;
++}
++
++std::uint64_t icon_hash(const std::vector<std::uint32_t>& pixels) {
++    std::uint64_t h = 0xCBF29CE484222325ull;
++    for (const std::uint32_t p : pixels) {
++        const std::uint32_t c = (p >> 3 & 31u) << 10 | (p >> 11 & 31u) << 5 | (p >> 19 & 31u);
++        h = (h ^ (c & 0xFFu)) * 0x100000001B3ull;
++        h = (h ^ (c >> 8)) * 0x100000001B3ull;
++    }
++    return h;
++}
++
++std::vector<std::uint32_t> draw_button_icon(std::string_view label, unsigned size) {
++    std::vector<std::uint32_t> out(static_cast<std::size_t>(size) * size);
++    const float n = static_cast<float>(std::max<std::size_t>(label.size(), 1));
++    // The label's box, in units of the icon's width; two letters share it.
++    const float high = n > 1.0f ? 0.36f : 0.44f;
++    const float wide = n > 1.0f ? 0.24f : 0.36f;
++    const float gap = 0.12f;
++    const float pen = n > 1.0f ? 0.042f : 0.052f;  // half a stroke's width
++    const float left = 0.5f - (n * wide + (n - 1.0f) * gap) / 2.0f;
++    std::vector<Stroke> pen_strokes;
++    for (std::size_t i = 0; i < label.size(); ++i)
++        for (Stroke s : strokes(label[i])) {
++            for (Point* p : {&s.a, &s.b}) {
++                p->x = left + static_cast<float>(i) * (wide + gap) + p->x * wide;
++                p->y = 0.5f - high / 2.0f + p->y * high;
++            }
++            pen_strokes.push_back(s);
++        }
++    const float px = 1.0f / static_cast<float>(size);
++    const auto cover = [px](float outside) { return std::clamp(0.5f - outside / px, 0.0f, 1.0f); };
++    for (unsigned y = 0; y < size; ++y)
++        for (unsigned x = 0; x < size; ++x) {
++            const Point p{(static_cast<float>(x) + 0.5f) * px, (static_cast<float>(y) + 0.5f) * px};
++            const float r = std::hypot(p.x - 0.5f, p.y - 0.5f);
++            float ink = 1.0f;
++            for (const Stroke& s : pen_strokes) ink = std::min(ink, distance(p, s));
++            // A light rim keeps the dark button readable over a dark picture.
++            const float white = std::max(cover(ink - pen), 0.75f * cover(0.44f - r));
++            const auto grey = static_cast<std::uint32_t>(std::lround(40.0f + 210.0f * white));
++            const auto alpha = static_cast<std::uint32_t>(std::lround(255.0f * cover(r - 0.48f)));
++            out[static_cast<std::size_t>(y) * size + x] = alpha << 24 | grey << 16 | grey << 8 | grey;
++        }
++    return out;
++}
++
++}  // namespace dream::render
+diff --git a/render/src/port_menu.cpp b/render/src/port_menu.cpp
+index 2c4df66..05a7b3e 100644
+--- a/render/src/port_menu.cpp
++++ b/render/src/port_menu.cpp
+@@ -70,6 +70,7 @@ std::string PortOptions::to_text() const {
+     s += "NATIVE_DRAW=" + std::string(native_draw ? "1" : "0") + "\n";
+     s += "AUTOSAVE=" + std::string(autosave ? "1" : "0") + "\n";
+     s += "AUTOLOAD=" + std::string(autoload ? "1" : "0") + "\n";
++    s += "BUTTON_ICONS=" + std::string(button_icons ? "1" : "0") + "\n";
+     s += "VIBRATION=" + std::string(vibration ? "1" : "0") + "\n";
+     s += "CHEATS=" + std::to_string(cheats) + "\n";
+     s += "TRANSLUCENCY=" +
+@@ -109,6 +110,8 @@ PortOptions PortOptions::from_text(std::string_view text) {
+             o.autosave = v != 0;
+         else if (key == "AUTOLOAD" && to_int(value, v))
+             o.autoload = v != 0;
++        else if (key == "BUTTON_ICONS" && to_int(value, v))
++            o.button_icons = v != 0;
+         else if (key == "SIXTY" && to_int(value, v))
+             o.sixty = v != 0;
+         else if (key == "NATIVE_DRAW" && to_int(value, v))
+@@ -153,6 +156,7 @@ const PortMenu::Item PortMenu::kLayout[] = {
+     {kAutosave, nullptr}, {kAutoload, nullptr}, {kVibration, nullptr}, {kCheats, nullptr}, {-1, "CAMERA"},
+     {kCameraStick, nullptr}, {kCameraSpeed, nullptr}, {kCameraInvertX, nullptr},
+     {kCameraInvertY, nullptr}, {-1, "DISPLAY"}, {kSixty, nullptr},
++    {kButtonIcons, nullptr},
+     {kFps, nullptr},   {kScreen, nullptr},       {kScale, nullptr},    {kTranslucency, nullptr},
+     {kRenderAhead, nullptr}, {kNativeDraw, nullptr},
+     {kPacing, nullptr}, {-1, "SOUND"},           {kVolume, nullptr},   {-1, "SYSTEM"},
+@@ -225,6 +229,9 @@ void PortMenu::adjust(int delta) {
+         case kAutosave:
+             options_.autosave = !options_.autosave;
+             break;
++        case kButtonIcons:
++            options_.button_icons = !options_.button_icons;
++            break;
+         case kAutoload:
+             options_.autoload = !options_.autoload;
+             break;
+@@ -390,7 +397,7 @@ std::string PortMenu::panel_look(unsigned width, unsigned height) const {
+ std::string PortMenu::rows_look() const {
+     std::string look = options_.to_text() + std::to_string(row_) + ' ' + std::to_string(snapshots);
+     for (const Cheat& c : cheats) look += c.name + (c.unlock ? "+" : ",");
+-    for (const bool b : {show_snapshot, show_render_ahead, show_camera, show_autosave, show_autoload, show_vibration, show_sixty, show_native_draw, cheat_page_, offer_wide,
++    for (const bool b : {show_snapshot, show_render_ahead, show_camera, show_autosave, show_autoload, show_button_icons, show_vibration, show_sixty, show_native_draw, cheat_page_, offer_wide,
+                          clock_})
+         look += b ? '1' : '0';
+     return look;
+@@ -513,6 +520,10 @@ void PortMenu::draw_rows(std::uint32_t* rgba, unsigned pitch, unsigned width, un
+                     ui::row(f, m, p, y, sel, "AUTOSAVE");
+                     ui::value_toggle(f, m, p, y, sel, options_.autosave);
+                     break;
++                case kButtonIcons:
++                    ui::row(f, m, p, y, sel, "SWITCH BUTTON ICONS");
++                    ui::value_toggle(f, m, p, y, sel, options_.button_icons);
++                    break;
+                 case kAutoload:
+                     ui::row(f, m, p, y, sel, "AUTO-LOAD LAST SAVE");
+                     ui::value_toggle(f, m, p, y, sel, options_.autoload);
+diff --git a/render/src/vk/texture_cache.cpp b/render/src/vk/texture_cache.cpp
+index 4555c86..28bfcec 100644
+--- a/render/src/vk/texture_cache.cpp
++++ b/render/src/vk/texture_cache.cpp
+@@ -67,7 +67,20 @@ void TextureCache::retire(Entry&& e) {
+         retired_.push_back({frame_, std::move(e)});
+ }
+ 
++void TextureCache::set_button_icons(std::vector<IconLabel> icons) {
++    const std::lock_guard<std::mutex> lock(icons_mutex_);
++    icons_next_ = std::move(icons);
++    icons_new_.store(true, std::memory_order_release);
++}
++
+ void TextureCache::begin_frame(std::uint32_t in_flight) {
++    if (icons_new_.exchange(false, std::memory_order_acquire)) {
++        const std::lock_guard<std::mutex> lock(icons_mutex_);
++        if (icons_ != icons_next_) {
++            icons_ = icons_next_;
++            invalidate();  // the pictures already uploaded are the old ones
++        }
++    }
+     ++frame_;
+     // The caller has waited for frame_ - in_flight, and the frames finish in order.
+     std::size_t kept = 0;
+@@ -287,7 +300,22 @@ VkDescriptorSet TextureCache::get(VkCommandBuffer cmd, std::uint32_t tcw, std::u
+         entries_.emplace(key, std::move(e));
+         return VK_NULL_HANDLE;
+     }
+-    if (!upload(cmd, e, pixels)) {
++    const TextureInfo guest = e.info;
++    if (!icons_.empty() && may_be_icon(e.info)) {
++        const std::uint64_t h = icon_hash(pixels);
++        for (const IconLabel& i : icons_)
++            if (i.hash == h) {
++                // Twice the size, for the higher resolutions: the guest's coordinates are 0 to 1.
++                e.info.width *= 2;
++                e.info.height *= 2;
++                pixels = draw_button_icon(i.label, e.info.width);
++                icons_replaced.fetch_add(1, std::memory_order_relaxed);
++                break;
++            }
++    }
++    const bool uploaded = upload(cmd, e, pixels);
++    e.info = guest;  // where it lies in video memory, for invalidate_range
++    if (!uploaded) {
+         ++failed;
+         entries_.emplace(key, std::move(e));
+         return VK_NULL_HANDLE;
+diff --git a/render/tests/test_button_icons.cpp b/render/tests/test_button_icons.cpp
+new file mode 100644
+index 0000000..60dba58
+--- /dev/null
++++ b/render/tests/test_button_icons.cpp
+@@ -0,0 +1,62 @@
++// SpidermanDC-nx: the host's button pictures (button_icons.h).
++#include "dream/render/button_icons.h"
++
++#include <doctest.h>
++
++using namespace dream::render;
++
++TEST_CASE("button icons: the argument") {
++    std::vector<ButtonIcon> v;
++    REQUIRE(parse_button_icons("a=5cd00fe76dba1a3b,y=00000000000000ff", v));
++    REQUIRE(v.size() == 2);
++    CHECK(v[0].hash == 0x5CD00FE76DBA1A3Bull);
++    CHECK(v[0].control == PadControl::A);
++    CHECK(v[1].hash == 0xFFull);
++    CHECK(v[1].control == PadControl::Y);
++    for (const char* bad : {"", "a", "a=12", "q=5cd00fe76dba1a3b", "a=5cd00fe76dba1a3g",
++                            "a=5cd00fe76dba1a3b,b"})
++        CHECK_FALSE(parse_button_icons(bad, v));
++}
++
++TEST_CASE("button icons: labels follow the bindings") {
++    const std::vector<ButtonIcon> icons = {
++        {1, PadControl::A}, {2, PadControl::B}, {3, PadControl::X}, {4, PadControl::Y}};
++    Bindings b = Bindings::defaults();
++    std::vector<IconLabel> l = icon_labels(icons, b.gamepad);
++    REQUIRE(l.size() == 4);
++    // By place: the Dreamcast's A is the bottom button, the Switch's B.
++    CHECK(l[0].label == "B");
++    CHECK(l[1].label == "A");
++    CHECK(l[2].label == "Y");
++    CHECK(l[3].label == "X");
++    REQUIRE(Binding::parse("button:b", b.gamepad[PadControl::A]));
++    REQUIRE(Binding::parse("axis:righttrigger+", b.gamepad[PadControl::B]));
++    b.gamepad[PadControl::X] = Binding{};
++    REQUIRE(Binding::parse("button:dpup", b.gamepad[PadControl::Y]));
++    l = icon_labels(icons, b.gamepad);
++    REQUIRE(l.size() == 2);  // nothing to draw for the other two: the game's own pictures stay
++    CHECK(l[0].label == "A");
++    CHECK(l[1].label == "ZR");
++}
++
++TEST_CASE("button icons: the hash ignores alpha and the low bits") {
++    const std::uint64_t h = icon_hash({0xFF000000u, 0xFF0000F8u});
++    CHECK(h == icon_hash({0x00000000u, 0x000000FFu}));
++    CHECK(h != icon_hash({0xFF000000u, 0xFFF80000u}));
++}
++
++TEST_CASE("button icons: the drawing") {
++    std::vector<std::vector<std::uint32_t>> seen;
++    for (const char* label : {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "-"}) {
++        const std::vector<std::uint32_t> p = draw_button_icon(label, 64);
++        REQUIRE(p.size() == 64u * 64u);
++        CHECK((p[0] >> 24) == 0u);              // outside the button
++        CHECK(p[8 * 64 + 32] == 0xFF282828u);  // its face
++        std::size_t white = 0;
++        for (unsigned y = 16; y < 48; ++y)
++            for (unsigned x = 12; x < 52; ++x) white += (p[y * 64 + x] & 0xFFu) > 200u;
++        CHECK(white > 60u);
++        for (const auto& other : seen) CHECK(p != other);
++        seen.push_back(p);
++    }
++}
+diff --git a/render/tests/test_port_menu.cpp b/render/tests/test_port_menu.cpp
+index 901c9f9..e98c954 100644
+--- a/render/tests/test_port_menu.cpp
++++ b/render/tests/test_port_menu.cpp
+@@ -190,6 +190,27 @@ TEST_CASE("port menu: the auto-load row") {
+     }
+ }
+ 
++// SpidermanDC-nx: the SWITCH BUTTON ICONS row, the same.
++TEST_CASE("port menu: the button icons row") {
++    CHECK_FALSE(PortOptions::from_text("").button_icons);
++    PortOptions on;
++    on.button_icons = true;
++    CHECK(PortOptions::from_text(on.to_text()) == on);
++    CHECK_FALSE(on == PortOptions{});
++    for (const bool offered : {false, true}) {
++        PortMenu m;
++        m.show_button_icons = offered;
++        m.open(PortOptions{}, false);
++        bool changed = false;
++        for (int i = 0; i < 20; ++i) {
++            m.move(1);
++            m.adjust(1);
++            changed = changed || m.options().button_icons;
++        }
++        CHECK(changed == offered);
++    }
++}
++
+ // SpidermanDC-nx: the 60 FPS row.
+ TEST_CASE("port menu: 60 fps is off, and hidden unless offered") {
+     CHECK_FALSE(PortOptions::from_text("").sixty);
+@@ -383,7 +404,7 @@ TEST_CASE("port menu: the canvas shows exactly what draw() draws, and draws only
+         };
+         PortMenu m;
+         m.cheats = {{"A", false, false}, {"B", false, true}};
+-        m.show_camera = m.show_sixty = m.show_native_draw = m.show_vibration = m.show_autosave = m.show_autoload = m.show_render_ahead = m.offer_wide = m.show_snapshot = true;
++        m.show_camera = m.show_sixty = m.show_native_draw = m.show_vibration = m.show_autosave = m.show_autoload = m.show_button_icons = m.show_render_ahead = m.offer_wide = m.show_snapshot = true;
+         m.open(PortOptions{}, true);
+         MenuCanvas canvas;
+         unsigned rng = 1;
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index d3636a8..1ad8867 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -262,6 +262,7 @@ CheatHook g_cheats;
+ 
+ #include "dream/render/background.h"
+ #include "dream/render/wide_frame.h"
++#include "dream/render/button_icons.h"
+ #include "dream/render/display_list.h"
+ #include "dream/render/framebuffer.h"
+ #include "dream/render/input_menu.h"
+@@ -1700,6 +1701,7 @@ struct Live {
+             g_autosave.clock.reset();
+             std::printf("autosave: %s\n", options.autosave ? "on" : "off");
+         }
++        update_button_icons();
+         if (g_autoload.on != options.autoload) {
+             g_autoload.on = options.autoload;
+             std::printf("autoload: %s\n", options.autoload ? "on" : "off");
+@@ -1891,6 +1893,7 @@ struct Live {
+         port.show_sixty = !dream::sh4::refresh_wait().droppable.empty();
+         port.show_autosave = g_autosave.tick != nullptr;
+         port.show_autoload = g_autoload.apply != nullptr;
++        port.show_button_icons = !button_icons.empty();
+         port.show_vibration = g_vibration != nullptr;
+         port.cheats.clear();
+         if (g_cheats.memory)
+@@ -2089,6 +2092,23 @@ struct Live {
+         menu.mark_saved();
+         bindings_dirty = true;
+         window.set_bindings(menu.bindings());
++        update_button_icons();
++    }
++
++    // SpidermanDC-nx: --button-icons. After a change of the row or of the pad's bindings.
++    std::vector<dream::render::ButtonIcon> button_icons;
++    std::vector<dream::render::IconLabel> icon_labels_;
++    void update_button_icons() {
++        std::vector<dream::render::IconLabel> now;
++        if (options.button_icons)
++            now = dream::render::icon_labels(button_icons, window.bindings().gamepad);
++        if (now == icon_labels_)
++            return;
++        icon_labels_ = now;
++        std::printf("button icons:");
++        for (const dream::render::IconLabel& i : now) std::printf(" %s", i.label.c_str());
++        std::printf("%s\n", now.empty() ? " the game's own" : "");
++        renderer.textures().set_button_icons(std::move(now));
+     }
+ 
+     // A missing file is the ordinary first run, not a fault: the defaults are the layout the
+@@ -2106,6 +2126,7 @@ struct Live {
+             std::printf("bindings: %s\n", bindings_path.c_str());
+         }
+         window.set_bindings(b);
++        update_button_icons();
+     }
+ 
+     bool save_bindings() const {
+@@ -3031,6 +3052,8 @@ void usage(const char* argv0, std::FILE* out) {
+         "                         the guest starts (the keys: install_autoload); needs --autosave,\n"
+         "                         which says where the saves are; translate with --call-by-table for\n"
+         "                         apply and menus\n"
++        "  --button-icons K=H,... offer SWITCH BUTTON ICONS in the port menu: K is a, b, x or y and H the\n"
++        "                         hash of the guest's picture of it (dream/render/button_icons.h)\n"
+         "  --hud F:R:Q[:M]        in 16:9, the HUD at the edges of the picture. F is the guest's\n"
+         "                         function that draws all of it, R and Q the ones that submit a\n"
+         "                         rectangle (x, y, w, h in FR4 to FR7) and four corners (x, y, u, v\n"
+@@ -4183,6 +4206,7 @@ int main(int argc, char** argv) {
+     std::string autosave;             // SpidermanDC-nx: --autosave (install_autosave)
+     std::string autoload;             // SpidermanDC-nx: --autoload (install_autoload)
+     std::string widescreen;           // SpidermanDC-nx: --widescreen (install_widescreen)
++    std::string button_icons;         // SpidermanDC-nx: --button-icons
+     std::string hud;                  // SpidermanDC-nx: --hud (install_hud)
+     bool quick_exit = false;          // SA-nx: --quick-exit, no end-of-run report
+     bool ta_tags = false;             // SA-nx Test 2.3: --ta-tags (TaTagDiag)
+@@ -4361,6 +4385,8 @@ int main(int argc, char** argv) {
+             cheats_arg = argv[++i];
+         else if (!std::strcmp(argv[i], "--autosave") && i + 1 < argc)
+             autosave = argv[++i];
++        else if (!std::strcmp(argv[i], "--button-icons") && i + 1 < argc)
++            button_icons = argv[++i];
+         else if (!std::strcmp(argv[i], "--autoload") && i + 1 < argc)
+             autoload = argv[++i];
+         else if (!std::strcmp(argv[i], "--hud") && i + 1 < argc)
+@@ -4967,6 +4993,11 @@ int main(int argc, char** argv) {
+         // After the window, because resolving a binding's name to a code needs SDL initialised.
+         live->bindings_path =
+             bindings_file_set ? bindings_file : dream::render::vk::default_bindings_path();
++        if (!button_icons.empty() &&
++            !dream::render::parse_button_icons(button_icons, live->button_icons)) {
++            live->button_icons.clear();
++            std::printf("button icons: --button-icons ignored (cannot be read)\n");
++        }
+         live->load_bindings();
+         // SA-nx: the port menu's options.
+ #ifdef __SWITCH__

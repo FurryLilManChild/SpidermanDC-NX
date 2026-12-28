@@ -4,6 +4,23 @@ Newest first. One entry per session, with evidence: what broke, the cause, the f
 and the PC run names (`out\pc_runs\<name>\`). The base's own history is in DreamBase-NX's
 `docs/progress-log.md`.
 
+## 2026-12-27 (21:43 logs): the recording is in, test14 holds 30 in the chase at stock, button icons written
+
+Logs in `out\logs_kept\test15` (`spiderman.log` test15, `spiderman.prev.log` test14).
+
+- **The recording** (test15, 2,007 s, CPU 1020 then 1581 and 1785): levels L3A3, L1A2, L1A3, L3A5, L4A1 and L5A1, then L1A2 and L1A3 with 60 FPS on.
+  `[record] counts: 6478752 bytes from 164 source files, collected in 45 ms, written in 148 ms`. Merged with `tools/pgo_merge.py` into
+  `out\pgo\test15`: 164 files, 24,950 functions, 6,891 of them ran, highest counter 2,947,386,935.
+- **test14 at stock (1020/307), level L3A3** (AUTOSAVE names it), 60 FPS off: 30 readings of play, heaviest 29.3 ms of game thread work a pass
+  (33.4 is the limit), 140 of 149 seconds at 29 or 30. The 9 others: six follow a load (gaps of 350 ms), 20, 24 and 27 alone. Two readings under 0.97x (0.84, 0.96).
+- **AUTO-LOAD works**: `autoload: slot 1 (m), level l4a1_t`, then at the next launch `slot 8 (AUTOSAVE), level l3a3_t, checkpoint Re_Start_Death`; the owner confirms.
+- **The build that uses the counts**: `build_switch.ps1 -ProfileDir out\pgo\test15` (docs/pgo.md). Tried on one game unit: counts read, 119,615 to
+  145,996 bytes. Not built whole; the gain is unknown.
+- **SWITCH BUTTON ICONS** (0072, off by default; the owner's request). The Dreamcast's A is on the Switch's B by place, so the game's pictures name the
+  wrong button. The game keeps four: A and B in `BITS.PSX`, X and Y in `SHELL.PSX`, 32x32, put in video memory as ARGB1555. The renderer knows them by a hash of
+  the pixels and draws a Switch button with the label of what the player has bound. Unit tests: 33 cases, 533 checks; the hashes come out the same from
+  the C++ code; both changed units pass the Switch compiler. **Not seen in the game yet**, on the PC or the Switch. Words in the game's text ("Press Trigger R") are not changed.
+
 ## 2026-12-27 (14:03): switch-test15 built, the recording build for a profile-guided one
 
 `build_switch.ps1 -Record` (new, `docs/pgo.md`): test14's code, counting its branches and writing the counts to

@@ -2,11 +2,13 @@
 # other ports build, and stages the SD card's folder:
 #   out\sd\switch\<id>\<id>.nro    out\sd\switch\<id>\<id>.toml (the config with the SD card's paths)
 #   out\<id>-switch.elf            kept for crash offsets
-#   powershell -ExecutionPolicy Bypass -File tools\win\build_switch.ps1 [-Game <id>] [-Release] [-Record] [-Probe] [-Jobs N] [-Clean]
+#   powershell -ExecutionPolicy Bypass -File tools\win\build_switch.ps1 [-Game <id>] [-Release] [-Record | -ProfileDir <folder>] [-Probe] [-Jobs N] [-Clean]
 #   -Release  a release build (no end-of-run report, no profiler, quick exit); only the launcher's
 #             own unit changes, so it is a few steps on top of a development build
 #   -Record   the recording build of a profile-guided build (docs/pgo.md), in its own build folder
 #             (out\build-switch-record) and staged beside the normal NRO as <id>_record.nro
+#   -ProfileDir  build with the counts tools\pgo_merge.py wrote to <folder>, in
+#             out\build-switch-pgo, staged as the normal NRO
 #   -Probe    only the deko3d frame probe (tools/frameprobe), staged as frameprobe.nro
 # The disc and 1ST_READ.BIN are game data and are copied by tools\win\stage_switch.ps1, not here.
 #
@@ -18,7 +20,7 @@
 #   the Vulkan SDK      glslc compiles the renderer's shaders on this PC (setup_pc.ps1 installs it)
 #   Visual Studio       the translator runs on this PC, so it is built for it (out\build-host)
 # Logs: out\logs\build_switch*.log
-param([string]$Game = 'spiderman', [switch]$Release, [switch]$Record, [switch]$Probe, [int]$Jobs = 0, [switch]$Clean)
+param([string]$Game = 'spiderman', [switch]$Release, [switch]$Record, [string]$ProfileDir, [switch]$Probe, [int]$Jobs = 0, [switch]$Clean)
 . "$PSScriptRoot\common.ps1"
 Start-Log 'build_switch.log' "build_switch $GameId" | Out-Null
 Enter-Heavy 'build_switch'
@@ -26,8 +28,9 @@ trap { Exit-Heavy; break }
 $DevkitPro = 'C:/devkitPro'
 $Nvk = Join-Path $Root '.deps\nvk-sdk'
 $HostDir = Join-Path $Root 'out\build-host'
-$SwitchDir = Join-Path $Root $(if ($Record) { 'out\build-switch-record' } else { 'out\build-switch' })
-if ($Record -and ($Release -or $Probe)) { throw '-Record goes with neither -Release nor -Probe.' }
+$SwitchDir = Join-Path $Root $(if ($Record) { 'out\build-switch-record' } elseif ($ProfileDir) { 'out\build-switch-pgo' } else { 'out\build-switch' })
+if ($Record -and ($Release -or $Probe -or $ProfileDir)) { throw '-Record goes with none of -Release, -Probe and -ProfileDir.' }
+if ($ProfileDir) { $ProfileDir = (Resolve-Path $ProfileDir).Path }
 $Suffix = if ($Record) { '_record' } else { '' }
 $Sd = Join-Path $Root "out\sd\switch\$SdFolder"
 
@@ -98,13 +101,31 @@ $env:DEVKITA64 = "$DevkitPro/devkitA64"
 $parts = (Get-PortValue 'PORT_PARTS_SWITCH') | Select-Object -First 1
 if (-not $parts) { $parts = 32 }
 if ($Clean -and (Test-Path $SwitchDir)) { Remove-Item $SwitchDir -Recurse -Force }
+if ($ProfileDir) {
+    # GCC looks for each file's counts beside its object file. ninja does not know about them, so with
+    # a different profile the object files they belong to go first.
+    $counts = @(Get-ChildItem $ProfileDir -Recurse -Filter *.gcda | Sort-Object FullName)
+    if (-not $counts.Count) { throw "No .gcda files in $ProfileDir (tools\pgo_merge.py writes them)." }
+    $id = (($counts | Get-FileHash -Algorithm SHA256).Hash -join '')
+    $stamp = Join-Path $SwitchDir 'profile.stamp'
+    $same = (Test-Path $stamp) -and [IO.File]::ReadAllText($stamp) -eq $id
+    foreach ($c in $counts) {
+        $to = Join-Path $SwitchDir $c.FullName.Substring($ProfileDir.Length + 1)
+        $obj = [IO.Path]::ChangeExtension($to, '.obj')
+        if (-not $same -and (Test-Path $obj)) { Remove-Item $obj }
+        New-Item -ItemType Directory -Force -Path (Split-Path $to) | Out-Null
+        Copy-Item $c.FullName $to -Force
+    }
+    [IO.File]::WriteAllText($stamp, $id)
+    Write-Host "Profile: $($counts.Count) files from $ProfileDir"
+}
 $Toolchain = (Join-Path $Root 'switch\cmake\switch-windows.cmake').Replace('\', '/')
 $rc = Invoke-Logged $Cmake @('-S', $Root, '-B', $SwitchDir, '-G', 'Ninja', "-DCMAKE_MAKE_PROGRAM=$Ninja",
     "-DCMAKE_TOOLCHAIN_FILE=$Toolchain", '-DCMAKE_BUILD_TYPE=Release',
     '-DDREAM_DEV_INTERPRETER=ON', '-DDREAM_BUILD_TESTS=OFF', '-DDREAM_WERROR=OFF',
     "-DDREAM_TRANSLATE_PARTS=$parts", "-DDREAM_TRANSLATE_EXTRA_FLAGS=$PortTranslateFlags",  # PORT_TRANSLATE_FLAGS
     "-DDREAMBASE_RELEASE=$(if ($Release) { 'ON' } else { 'OFF' })",
-    "-DDREAMBASE_PGO=$(if ($Record) { 'RECORD' })",
+    "-DDREAMBASE_PGO=$(if ($Record) { 'RECORD' } elseif ($ProfileDir) { 'USE' })",
     "-DDREAMBASE_GAME=$GameId", "-DDREAMBASE_FRAMEPROBE=$(if ($Probe) { 'ON' } else { 'OFF' })",
     "-DDREAM_HOST_TRANSLATE=$Translate", "-DNVK_SDK=$($Nvk.Replace('\', '/'))") 'build_switch_configure' '^--'
 if ($rc -ne 0) { throw "Configuring the Switch build failed (exit $rc). Logs are in out\logs; tell Claude." }
@@ -122,6 +143,10 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 $rc = Invoke-Logged $Cmake @('--build', $SwitchDir, '--target', $target, '--parallel', "$Jobs") 'build_switch'
 $sw.Stop()
 Write-Log 'build_switch.log' ("== build time {0:N0} s" -f $sw.Elapsed.TotalSeconds)
+if ($ProfileDir) {
+    $lost = @(Select-String -Path (Join-Path $Root 'out\logs\build_switch*.log') -Pattern "function '(.+?)' does not match" | ForEach-Object { $_.Matches[0].Value } | Sort-Object -Unique).Count
+    Write-Host "Functions whose counts did not fit the source: $lost"
+}
 if ($rc -ne 0) { throw "Build failed (exit $rc) after $([int]$sw.Elapsed.TotalMinutes) min. Logs are in out\logs; tell Claude." }
 
 # 5. Stage.

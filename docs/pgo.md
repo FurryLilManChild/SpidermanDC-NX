@@ -11,11 +11,13 @@ same source with one play session between them.
    `[record] counts: N bytes from N source files`.
 3. **Merge**: `tools/pgo_merge.py` turns the streams into `.gcda` files and fills in the run count and the highest counter,
    which the stream form leaves at 0.
-4. **Build with it** (not written yet): `-fprofile-use -fprofile-correction -fno-profile-values
-   -fprofile-partial-training`, so code the session never reached is still optimised as before.
+4. **Build with it**: `build_switch.ps1 -ProfileDir out\pgo\<name>`, staged as the normal NRO. Code the session never
+   reached is still optimised as before (`-fprofile-partial-training`). The script says how many functions lost their counts.
 
-The source must not change between 1 and 4: a function whose branches changed loses its counts. Keep
-`out\build-switch-record`.
+A function whose branches changed since the recording loses its counts ("does not match its profile data"). A source file at
+another path or a function on another line does not, though GCC warns about every function ("source locations have changed"): one
+game unit compiled both ways gave the same instructions. So this build has its own folder, `out\build-switch-pgo`, and the
+recording's stays for more recordings.
 
 Checked without a console (2026-12-27): a small program built with these flags and libgcov's own writer, run in an
 ARM64 interpreter written for it, gave a stream whose merged counts were right (143 and 857 of 1,000 for a branch
