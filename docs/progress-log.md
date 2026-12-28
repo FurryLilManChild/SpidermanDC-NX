@@ -19,7 +19,8 @@ The owner's word for 1.0 came with a second session on switch-test16. Logs in `o
   the owner's box art as the icon (their choice, 2026-12-28). NRO, toml and ELF in `out\builds\v1.0.0`.
 - `out\release\SpidermanDC-nx-1.0.0-switch.zip`, 39,073,364 bytes, sha256 0136d3d1..., five files, with `release_notes_1.0.0.md`.
 - Fixed in the texts: vibration starts on; they said every option starts off.
-- **Waiting for the owner's clean-install test on the Switch**, then they publish.
+- **Clean-install test on the Switch: passed, by the owner's report (2026-12-28).** No logs of it were copied, so there is no log line behind this.
+- History checked before going public: no game data, largest blob 315 KB, no personal details, only the noreply author.
 
 ## 2026-12-27 (23:15 logs): test16 takes about half the CPU time, 60 FPS holds at the stock CPU clock
 

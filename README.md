@@ -3,8 +3,8 @@
 <p align=center>A native port of the Dreamcast version of Spider-Man (USA, 2001) to the Nintendo Switch and PC, by static recompilation of your own disc.</p>
 
 > [!NOTE]
-> **In testing, not released yet.** The game plays on the Switch from start screen to late levels; a
-> full playthrough is under way. The repository holds no game files and no code generated from the
+> **1.0.0.** Downloads are on the Releases page. The game plays on the Switch from start screen to late
+> levels; a full playthrough is still under way. The repository holds no game files and no code generated from the
 > game. You need your own disc to build anything.
 
 ## What it is

@@ -110,8 +110,8 @@ docs/                    design.md, upstream.md, progress-log.md (this port's), 
 
 ## State (2026-12-28)
 
-- **1.0.0 is built and packed** (`out\release`, ELF in `out\builds\v1.0.0`), made from switch-test16's code. It waits for the
-  owner's clean-install test on the Switch; then they publish. Results in `docs/progress-log.md`.
+- **1.0.0 is built and packed** (`out\release`, ELF in `out\builds\v1.0.0`), made from switch-test16's code. The owner's
+  clean-install test on the Switch passed (2026-12-28); they publish it as `v1.0.0`. Results in `docs/progress-log.md`.
 - A rebuild: `tools\win\build_switch.ps1 -Release -ProfileDir out\pgo\test15`, then `tools\win\package_release.ps1`. Texts:
   `games/spiderman/release/`. `out\pgo\test15` is not in git: do not delete it. The box art as the icon is the owner's choice.
 - Patches 0051 to 0072 go to DreamBase-NX next (`docs/base-candidates.md`), in a session of its own
